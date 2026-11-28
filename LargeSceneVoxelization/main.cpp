@@ -1,4 +1,7 @@
 #include "SceneVoxelization.h"
+#if LSV_HAS_SLANG
+#include "SlangBakeProjection.h"
+#endif
 #include <charconv>
 #include <iostream>
 #include <string>
@@ -24,6 +27,7 @@ int main(int argc, char* argv[]) {
     bool visibleMaterial = false;
     bool visibilityBitmask = false;
     bool detailedTimings = false;
+    bool useSlangProjection = false;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -48,6 +52,13 @@ int main(int argc, char* argv[]) {
                 resolution = n;
                 hasCubicResolution = true;
             }
+        } else if (arg == "--projection-backend") {
+            const std::string_view backend = i + 1 < argc ? argv[++i] : "";
+            if (backend != "cpu" && backend != "slang") {
+                std::cerr << "--projection-backend requires cpu or slang.\n";
+                return 1;
+            }
+            useSlangProjection = backend == "slang";
         } else if (arg == "-s" && i + 1 < argc) {
             sampleFrequency = (uint32_t)std::stoul(argv[++i]);
         } else if ((arg == "-l" || arg == "--lod-levels") && i + 1 < argc) {
@@ -101,6 +112,7 @@ int main(int argc, char* argv[]) {
                   << "  -r <N>            Cubic grid resolution, rounded up to a power of two (default: 512)\n"
                   << "  --min-resolution <R>  Fit the scene using R or 2R cells per axis (R must be a power of two)\n"
                   << "  -s <N>            Ray samples per octahedral direction (default: 1024)\n"
+                  << "  --projection-backend <cpu|slang>  Ellipsoid projection backend (default: cpu)\n"
                   << "  -l, --lod-levels <N>  Additional coarse LOD levels (0 = leaves only)\n"
                   << "  --lod-mode <mode>     approximate or brute-force (default: approximate)\n"
                   << "  --max-polygons-per-node <N>  Per-node cap; 0 = unlimited\n"
@@ -144,6 +156,7 @@ int main(int argc, char* argv[]) {
     else
         std::cout << "  Resolution:  " << resolution << std::endl;
     std::cout << "  Samples:     " << sampleFrequency << std::endl;
+    std::cout << "  Projection:  " << (useSlangProjection ? "slang" : "cpu") << std::endl;
     std::cout << "  Octa SPP:    " << OCTA_SAMPLES_PER_TEXEL << std::endl;
     std::cout << "  LOD levels:  " << lodLevels << std::endl;
     std::cout << "  LOD mode:    "
@@ -162,18 +175,21 @@ int main(int argc, char* argv[]) {
 
     auto start = std::chrono::steady_clock::now();
 
-    SceneVoxelization voxelizer(config);
-    voxelizer.setTmpDir(tmpDir);
-    voxelizer.setNumThreads(numThreads);
-    voxelizer.setKeepTemp(keepTemp);
-
     bool ok = false;
     try {
-    if (useInMemory) {
-        ok = voxelizer.process(inputPath, outputPath);
-    } else {
-        ok = voxelizer.processDisk(inputPath, outputPath);
-    }
+        SceneVoxelization::PrimitiveProjector projector;
+        if (useSlangProjection) {
+#if LSV_HAS_SLANG
+            projector = makeSlangProjector(sampleFrequency);
+#else
+            throw std::runtime_error("Slang projection is unavailable in this build. Rebuild with LSV_ENABLE_SLANG=ON and the Slang SDK.");
+#endif
+        }
+        SceneVoxelization voxelizer(config, std::move(projector));
+        voxelizer.setTmpDir(tmpDir);
+        voxelizer.setNumThreads(numThreads);
+        voxelizer.setKeepTemp(keepTemp);
+        ok = useInMemory ? voxelizer.process(inputPath, outputPath) : voxelizer.processDisk(inputPath, outputPath);
     } catch (const std::exception& error) {
         std::cerr << "Voxelization failed: " << error.what() << std::endl;
         return 1;

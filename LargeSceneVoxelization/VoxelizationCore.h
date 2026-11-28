@@ -85,6 +85,7 @@ struct AnalysisOptions
     bool computeSplittingError = false;
     bool computeNdf = false;
     BakeTiming::Worker* timings = nullptr; // Optional caller-owned, per-worker statistics.
+    bool deferPrimitiveProjection = false; // The baker fills this map in a batch before parent aggregation.
 };
 
 struct ProjectionValidation

@@ -34,6 +34,7 @@ struct AnalyzeContext
     std::vector<VisibleMaterialFile::Data>* visibleMaterials = nullptr;
     std::vector<VisibilityMask::Data>* visibilityMasks = nullptr;
     bool detailedTimings = false;
+    bool deferPrimitiveProjection = false;
 };
 
 inline void analyzeNode(
@@ -67,6 +68,7 @@ inline void analyzeNode(
     options.visibleMaterial = ctx.visibleMaterials != nullptr;
     options.visibilityBitmask = ctx.visibilityMasks != nullptr;
     options.timings = timings;
+    options.deferPrimitiveProjection = ctx.deferPrimitiveProjection;
 
     const auto result = VoxelizationCore::analyzeNode(
         node, analysisContext, options);

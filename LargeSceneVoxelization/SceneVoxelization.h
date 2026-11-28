@@ -21,6 +21,9 @@
 #include <fstream>
 #include <iostream>
 #include <filesystem>
+#include <functional>
+#include <numeric>
+#include <span>
 #include <string>
 
 enum class LODBuildMode {
@@ -54,7 +57,9 @@ struct VoxelizationConfig {
 // No tile subdivision — one full octree over the scene.
 class SceneVoxelization {
 public:
-    SceneVoxelization(const VoxelizationConfig& cfg) : mConfig(cfg) {}
+    using PrimitiveProjector = std::function<void(std::span<VoxelData>, std::span<const PolygonGenerator::BFSNodeInfo>)>;
+    SceneVoxelization(const VoxelizationConfig& cfg, PrimitiveProjector projector = {})
+        : mConfig(cfg), mProjectPrimitives(std::move(projector)) {}
 
     // ---- Configuration setters for disk-backed pipeline ----
     void setTmpDir(const std::string& dir)   { mTmpDir = dir; }
@@ -154,6 +159,7 @@ public:
         std::vector<BakeTiming::Worker> timingWorkers(mConfig.detailedTimings ? 1 : 0);
         auto* timings = mConfig.detailedTimings ? &timingWorkers[0] : nullptr;
         BakeTiming::Scope analyzeTimer(timings ? &timings->wall : nullptr);
+        const size_t firstLeaf = gen.gBuffer.size() - gen.mOctreeNodeCounts.back();
         for (int nodeIdx = (int)gen.gBuffer.size() - 1; nodeIdx >= 0; nodeIdx--) {
             uint level = gen.mBFSOrder[nodeIdx].level;
 
@@ -183,6 +189,7 @@ public:
                 debugOptions.visibleMaterial = mConfig.visibleMaterial || mConfig.visibilityBitmask;
                 debugOptions.visibilityBitmask = mConfig.visibilityBitmask;
                 debugOptions.timings = timings;
+                debugOptions.deferPrimitiveProjection = bool(mProjectPrimitives);
 
                 const auto debugResult = VoxelizationCore::analyzeNode(
                     debugNode, debugContext, debugOptions);
@@ -197,6 +204,9 @@ public:
                     std::cerr << "  [Analyze] ERROR: " << debugResult.error << std::endl;
                     gen.gBuffer[nodeIdx].init();
                 }
+                // Reverse BFS reaches the first leaf immediately before it starts reading children for LODs.
+                if (size_t(nodeIdx) == firstLeaf)
+                    projectLevel(gen.gBuffer, gen.mBFSOrder, gen.mOctreeNodeCounts, mMaxDepth);
                 continue;
 #if 0 // Legacy inline leaf analysis; now implemented by VoxelizationCore.
 
@@ -465,6 +475,14 @@ public:
 
 private:
     VoxelizationConfig mConfig;
+    PrimitiveProjector mProjectPrimitives;
+
+    void projectLevel(std::span<VoxelData> data, std::span<const PolygonGenerator::BFSNodeInfo> order,
+                      std::span<const uint32_t> levelCounts, uint32_t level) const {
+        if (!mProjectPrimitives) return;
+        const size_t first = std::accumulate(levelCounts.begin(), levelCounts.begin() + level, size_t(0));
+        mProjectPrimitives(data.subspan(first, levelCounts[level]), order.subspan(first, levelCounts[level]));
+    }
     GridData mGrid;
     uint mMaxDepth = 0;
     uint mGeneratedLodLevels = 0;
@@ -1030,15 +1048,15 @@ inline bool SceneVoxelization::processDisk(
         mBaseColorTextures, mSpecularTextures, mMetallicTextures, mNormalMapTextures,
         mVisibleMaterials.empty() ? nullptr : &mVisibleMaterials,
         mVisibilityMasks.empty() ? nullptr : &mVisibilityMasks,
-        mConfig.detailedTimings
+        mConfig.detailedTimings, bool(mProjectPrimitives)
     };
     stage.next("Analyze leaves");
     AnalyzePhase::execute(mergeResult, actx, mNumThreads);
+    auto& octree = *mergeResult.octree;
+    projectLevel(octree.gBuffer, octree.bfsOrder, octree.levelNodeCounts, mMaxDepth);
     stage.stop();
 
     // ---- Phase 4: Parent LOD generation ----
-    auto& octree = *mergeResult.octree;
-
     if (mConfig.lodMode == LODBuildMode::Approximate) {
         std::cout << "\n=== Phase 4: Approximate Parent Aggregation ===" << std::endl;
         stage.next("Approximate parent aggregation");
@@ -1084,6 +1102,7 @@ inline bool SceneVoxelization::processDisk(
                     actx,
                     mNumThreads,
                     "LOD " + std::to_string(lod));
+                projectLevel(octree.gBuffer, octree.bfsOrder, octree.levelNodeCounts, targetLevel);
             } else {
                 std::cerr << "  [LOD " << lod << "] merge produced no nodes."
                           << std::endl;

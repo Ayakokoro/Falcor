@@ -1419,7 +1419,7 @@ AnalysisResult analyzeNode(const NodeData& node,
             result.voxelData,
             range,
             node.polygons,
-            std::max(1u, options.sampleFrequency), timings);
+            std::max(1u, options.sampleFrequency), timings, options.deferPrimitiveProjection);
     }
 
     if (options.computeProjectionValidation)
