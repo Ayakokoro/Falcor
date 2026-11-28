@@ -13,6 +13,9 @@
 #include "AnalyzePhase.h"
 #include "OctreeBuilder.h"
 #include "../Source/RenderPasses/Voxelization/VoxelizationMetadata.h"
+#include <array>
+#include <bit>
+#include <limits>
 #include <vector>
 #include <memory>
 #include <fstream>
@@ -30,6 +33,7 @@ struct VoxelizationConfig {
     bool visibilityBitmask = false;
     bool detailedTimings = false;
     uint baseResolution = 512;     // N = 2^D
+    uint minResolution = 0;        // When set, each axis uses R or 2R cells.
     uint sampleFrequency = 1024;   // rays per octahedral direction
 
     // Match Falcor's SceneBuilder::Flags::UseSpecGlossMaterials behavior.
@@ -74,17 +78,7 @@ public:
 
         stage.next("Grid setup");
         // Compute grid from all instances' world-space bounds
-        setupGrid(scene);
-
-        uint resolution = std::max({mGrid.voxelCount.x, mGrid.voxelCount.y, mGrid.voxelCount.z});
-        if (resolution > (1u << PolygonGenerator::NODE_KEY_MAX_DEPTH)) {
-            std::cerr << "Grid resolution " << resolution
-                      << " exceeds nodeKey capacity (max "
-                      << (1u << PolygonGenerator::NODE_KEY_MAX_DEPTH) << ")" << std::endl;
-            return false;
-        }
-        mMaxDepth = 0;
-        while ((1u << mMaxDepth) < resolution) mMaxDepth++;
+        if (!setupGrid(scene)) return false;
 
         stage.next("Load textures");
         loadTextures(scene.materials);
@@ -100,9 +94,6 @@ public:
                       << "pipeline. Remove --in-memory for exact LOD passes." << std::endl;
             return false;
         }
-
-        std::cout << "Grid: " << mGrid.voxelCount.x << "^3  voxelSize=" << mGrid.voxelSize.x
-                  << "  maxDepth=" << mMaxDepth << std::endl;
 
         // ---- Phase 1: Hierarchical clip (leaf-only polygon storage) ----
         stage.next("Clip (in-memory)");
@@ -545,7 +536,28 @@ private:
 
     // ---- Grid setup ----
 
-    void setupGrid(const InstancedScene& scene) {
+    static uint3 chooseGridShape(const float3& extent) {
+        std::array<int, 3> axes{0, 1, 2};
+        std::sort(axes.begin(), axes.end(), [&](int a, int b) { return extent[a] > extent[b]; });
+
+        // Try a cube, then double the longest axis, then the two longest axes.
+        // A strict comparison keeps the smaller cell count when volumes tie.
+        uint3 shape(1), bestShape(1);
+        double bestVolume = std::numeric_limits<double>::infinity();
+        for (int doubled = 0; doubled <= 2; ++doubled) {
+            if (doubled > 0) shape[axes[doubled - 1]] = 2;
+            const float3 lengths = extent / float3(shape);
+            const double side = std::max({lengths.x, lengths.y, lengths.z});
+            const double volume = (side * shape.x) * (side * shape.y) * (side * shape.z);
+            if (volume < bestVolume) {
+                bestShape = shape;
+                bestVolume = volume;
+            }
+        }
+        return bestShape;
+    }
+
+    bool setupGrid(const InstancedScene& scene) {
         float3 sceneMin(1e30f), sceneMax(-1e30f);
 
         for (const auto& inst : scene.instances) {
@@ -574,17 +586,34 @@ private:
         std::cout << "  [Grid] bounds min=(" << sceneMin.x << "," << sceneMin.y << "," << sceneMin.z
                   << ") max=(" << sceneMax.x << "," << sceneMax.y << "," << sceneMax.z << ")" << std::endl;
 
-        uint N = mConfig.baseResolution;
-        N--; N |= N >> 1; N |= N >> 2; N |= N >> 4;
-        N |= N >> 8; N |= N >> 16; N++;
-        mGrid.voxelCount = uint3(N, N, N);
+        constexpr uint maxResolution = 1u << PolygonGenerator::NODE_KEY_MAX_DEPTH;
+        const uint minimum = mConfig.minResolution;
+        const uint requested = minimum ? minimum : mConfig.baseResolution;
+        if (requested == 0 || requested > maxResolution || (minimum && !std::has_single_bit(minimum))) {
+            std::cerr << "Grid resolution must be in [1, " << maxResolution
+                      << "], and minimum resolution must be a power of two." << std::endl;
+            return false;
+        }
+        uint3 count(std::bit_ceil(requested));
+        if (minimum && minimum < maxResolution) count *= chooseGridShape(diag);
 
-        float maxDim = std::max(diag.z, std::max(diag.x, diag.y));
-        float s = maxDim / (float)N;
-        mGrid.voxelSize = float3(s);
-        mGrid.gridMin = center - 0.5f * s * float3(N);
+        const float3 cellWidths = diag / float3(count);
+        const float spacing = std::max({cellWidths.x, cellWidths.y, cellWidths.z});
+        if (!(spacing > 0.f) || !std::isfinite(spacing)) {
+            std::cerr << "Cannot voxelize scene bounds with zero or non-finite extent." << std::endl;
+            return false;
+        }
+        mGrid.voxelCount = count;
+        mGrid.voxelSize = float3(spacing);
+        mGrid.gridMin = center - 0.5f * spacing * float3(count);
 
-        std::cout << "  [Grid] N=" << N << " maxDim=" << maxDim << " voxelSize=" << s << std::endl;
+        // The renderer visits children of the cubic root, including for a fitted single-cell grid.
+        uint rootSize = std::max({count.x, count.y, count.z});
+        if (minimum) rootSize = std::max(rootSize, 2u);
+        mMaxDepth = std::bit_width(rootSize) - 1;
+        std::cout << "Grid: " << count.x << " x " << count.y << " x " << count.z
+                  << "  voxelSize=" << spacing << "  maxDepth=" << mMaxDepth << std::endl;
+        return true;
     }
 
     void loadTextures(const std::vector<MaterialData>& materials) {
@@ -955,17 +984,7 @@ inline bool SceneVoxelization::processDisk(
               << "  Materials: " << scene.materials.size() << std::endl;
 
     stage.next("Grid setup");
-    setupGrid(scene);
-
-    uint32_t resolution = std::max({mGrid.voxelCount.x, mGrid.voxelCount.y, mGrid.voxelCount.z});
-    if (resolution > (1u << PolygonGenerator::NODE_KEY_MAX_DEPTH)) {
-        std::cerr << "Grid resolution " << resolution
-                  << " exceeds nodeKey capacity (max "
-                  << (1u << PolygonGenerator::NODE_KEY_MAX_DEPTH) << ")" << std::endl;
-        return false;
-    }
-    mMaxDepth = 0;
-    while ((1u << mMaxDepth) < resolution) mMaxDepth++;
+    if (!setupGrid(scene)) return false;
 
     stage.next("Load textures");
     loadTextures(scene.materials);
@@ -980,9 +999,6 @@ inline bool SceneVoxelization::processDisk(
         mConfig.lodMode == LODBuildMode::Approximate ? "approximate" : "brute-force";
     std::cout << "  LODs: " << generatedLodLevels
               << " additional levels, mode=" << lodModeName << std::endl;
-
-    std::cout << "Grid: " << mGrid.voxelCount.x << "^3  voxelSize=" << mGrid.voxelSize.x
-              << "  maxDepth=" << mMaxDepth << std::endl;
 
     // ---- Phase 1: Multi-threaded clip → shard files ----
     std::cout << "\n=== Phase 1: Multi-threaded Clip ===" << std::endl;

@@ -156,6 +156,9 @@ if(BUILD_TESTING)
     add_test(NAME InspectorUnit COMMAND InspectorTests)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME GridLayoutPipeline
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_grid_layout.py
+                $<TARGET_FILE:LargeSceneVoxelization> ${CMAKE_CURRENT_BINARY_DIR}/grid-layout-pipeline)
         add_test(NAME VisibilityPipeline
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_visibility_pipeline.py
                 $<TARGET_FILE:LargeSceneVoxelization> ${CMAKE_CURRENT_BINARY_DIR}/visibility-pipeline

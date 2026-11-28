@@ -1,5 +1,15 @@
 example use
 
+## 按场景比例设置网格
+
+`--min-resolution R` 指定最短轴的体素数，R 必须是正的 2 的幂。每轴使用 R 或 2R 个立方体体素。烘焙器按场景的世界空间包围盒选择留白最少的网格。例如 R 为 512 时，比例为 1∶1∶2 的场景使用 `512 × 512 × 1024`，接近立方体的场景可使用 `512 × 512 × 512`。超过 2∶1 的场景会在短轴上留白。日志中的 `Grid` 给出实际 XYZ 体素数、体素边长和树深。
+
+```powershell
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\SimplePlane\simpleplane.fbx" -o "..\resource\SimplePlane_fitted.bin" --min-resolution 512
+```
+
+`-r N` 选择原有的立方网格。两种模式生成的 `.bin` 均可由 `RayMarchingPass` 直接读取。
+
 ## CPU 烘焙计时
 
 默认打印 `[Timing]` 各阶段的实际经过时间（`wall`，单位秒）：场景/纹理加载、

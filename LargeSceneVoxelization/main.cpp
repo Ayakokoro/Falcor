@@ -1,6 +1,8 @@
 #include "SceneVoxelization.h"
+#include <charconv>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <chrono>
 #include <thread>
 
@@ -8,6 +10,8 @@ int main(int argc, char* argv[]) {
     std::string inputPath;
     std::string outputPath;
     uint32_t resolution = 512;
+    uint32_t minResolution = 0;
+    bool hasCubicResolution = false;
     uint32_t sampleFrequency = 1024;
     uint32_t lodLevels = 0;
     LODBuildMode lodMode = LODBuildMode::Approximate;
@@ -25,8 +29,25 @@ int main(int argc, char* argv[]) {
         std::string arg = argv[i];
         if (arg == "-o" && i + 1 < argc) {
             outputPath = argv[++i];
-        } else if (arg == "-r" && i + 1 < argc) {
-            resolution = (uint32_t)std::stoul(argv[++i]);
+        } else if (arg == "-r" || arg == "--min-resolution") {
+            const std::string_view value = i + 1 < argc ? argv[++i] : "";
+            uint32_t n = 0;
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), n);
+            constexpr uint32_t maxResolution = 1u << PolygonGenerator::NODE_KEY_MAX_DEPTH;
+            if (error != std::errc{} || end != value.data() + value.size() || n == 0 || n > maxResolution) {
+                std::cerr << arg << " requires an integer in [1, " << maxResolution << "].\n";
+                return 1;
+            }
+            if (arg == "--min-resolution") {
+                if ((n & (n - 1)) != 0) {
+                    std::cerr << "--min-resolution requires a power of two.\n";
+                    return 1;
+                }
+                minResolution = n;
+            } else {
+                resolution = n;
+                hasCubicResolution = true;
+            }
         } else if (arg == "-s" && i + 1 < argc) {
             sampleFrequency = (uint32_t)std::stoul(argv[++i]);
         } else if ((arg == "-l" || arg == "--lod-levels") && i + 1 < argc) {
@@ -68,11 +89,17 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (hasCubicResolution && minResolution != 0) {
+        std::cerr << "Specify either -r or --min-resolution.\n";
+        return 1;
+    }
+
     if (inputPath.empty()) {
         std::cout << "Usage: LargeSceneVoxelization <input.fbx> [options]\n\n"
                   << "Options:\n"
                   << "  -o <path>         Output file (default: <input>_voxelized.bin)\n"
-                  << "  -r <N>            Grid resolution (default: 512)\n"
+                  << "  -r <N>            Cubic grid resolution, rounded up to a power of two (default: 512)\n"
+                  << "  --min-resolution <R>  Fit the scene using R or 2R cells per axis (R must be a power of two)\n"
                   << "  -s <N>            Ray samples per octahedral direction (default: 1024)\n"
                   << "  -l, --lod-levels <N>  Additional coarse LOD levels (0 = leaves only)\n"
                   << "  --lod-mode <mode>     approximate or brute-force (default: approximate)\n"
@@ -99,6 +126,7 @@ int main(int argc, char* argv[]) {
 
     VoxelizationConfig config;
     config.baseResolution = resolution;
+    config.minResolution = minResolution;
     config.visibleMaterial = visibleMaterial;
     config.visibilityBitmask = visibilityBitmask;
     config.sampleFrequency = sampleFrequency;
@@ -111,7 +139,10 @@ int main(int argc, char* argv[]) {
     std::cout << "=== LargeSceneVoxelization ===" << std::endl;
     std::cout << "  Input:       " << inputPath << std::endl;
     std::cout << "  Output:      " << outputPath << std::endl;
-    std::cout << "  Resolution:  " << resolution << std::endl;
+    if (minResolution)
+        std::cout << "  Min resolution: " << minResolution << " (scene-fitted grid)" << std::endl;
+    else
+        std::cout << "  Resolution:  " << resolution << std::endl;
     std::cout << "  Samples:     " << sampleFrequency << std::endl;
     std::cout << "  Octa SPP:    " << OCTA_SAMPLES_PER_TEXEL << std::endl;
     std::cout << "  LOD levels:  " << lodLevels << std::endl;
