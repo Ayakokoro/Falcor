@@ -1011,10 +1011,38 @@ inline bool SceneVoxelization::processDisk(
 
     // ---- Phase 1: Multi-threaded clip → shard files ----
     std::cout << "\n=== Phase 1: Clip ===" << std::endl;
-    stage.next("Clip leaves");
-    auto clipResult = ClipPhase::executeLevel(
-        scene, mGrid, mMaxDepth, mMaxDepth,
-        mTmpDir, mNumThreads, "clip", mConfig.detailedTimings, mClipper);
+    const uint32_t exactLevels = mConfig.lodMode == LODBuildMode::BruteForce ? generatedLodLevels : 0;
+    std::vector<ClipPhase::LevelTarget> targets{{mMaxDepth, "clip"}};
+    for (uint32_t lod = 1; lod <= exactLevels; ++lod)
+        targets.push_back({mMaxDepth - lod, "clip_lod_" + std::to_string(lod)});
+
+    // Coarse CPU shards may wait on disk while finer levels are analyzed.
+    // Release any unconsumed shards if a later merge or analysis fails.
+    struct PendingShards {
+        std::vector<ClipPhase::ClipResult> levels;
+        ~PendingShards() {
+            for (const auto& level : levels)
+                if (!level.shardFiles.empty()) ClipPhase::removeShards(level);
+        }
+    } pending;
+    if (!mClipper) {
+        stage.next(exactLevels ? "Clip leaves + exact LODs" : "Clip leaves");
+        pending.levels = ClipPhase::executeLevels(scene, mGrid, mMaxDepth, targets,
+                                                  mTmpDir, mNumThreads, mConfig.detailedTimings);
+    } else {
+        pending.levels.resize(targets.size());
+    }
+    auto clipsFor = [&](uint32_t lod) -> ClipPhase::ClipResult& {
+        auto& result = pending.levels.at(lod);
+        if (mClipper) {
+            stage.next(lod == 0 ? "Clip leaves" : "Clip LOD " + std::to_string(lod));
+            const auto& target = targets[lod];
+            result = ClipPhase::executeLevel(scene, mGrid, mMaxDepth, target.level, mTmpDir,
+                                             mNumThreads, target.phaseName, mConfig.detailedTimings, mClipper);
+        }
+        return result;
+    };
+    auto& clipResult = clipsFor(0);
     if (clipResult.shardFiles.empty()) {
         std::cerr << "Clip phase produced no output." << std::endl;
         return false;
@@ -1025,6 +1053,7 @@ inline bool SceneVoxelization::processDisk(
     stage.next("Merge leaves + build octree");
     auto mergeResult = MergePhase::execute(
         clipResult, mTmpDir, mMaxDepth, mConfig.maxPolygonsPerNode);
+    clipResult = {}; // MergePhase has removed this level's shards.
     if (mergeResult.totalLeaves == 0) {
         std::cerr << "Merge phase produced no leaves." << std::endl;
         return false;
@@ -1055,22 +1084,16 @@ inline bool SceneVoxelization::processDisk(
     } else if (generatedLodLevels > 0) {
         std::cout << "\n=== Phase 4: Brute-Force Parent LODs ===" << std::endl;
 
-        // Each exact LOD is deliberately an independent scene scan.  Its
-        // shard/index/polygon files have a unique directory and are released
-        // before the next level starts, keeping peak memory per level.
-        for (uint32_t lod = 1; lod <= generatedLodLevels; lod++) {
-            uint32_t targetLevel = mMaxDepth - lod;
+        // Merge and analyze one level at a time against the tree built from leaves.
+        for (uint32_t lod = 1; lod <= exactLevels; lod++) {
+            uint32_t targetLevel = targets[lod].level;
             std::string suffix = "lod_" + std::to_string(lod);
-            std::string clipPhaseName = "clip_" + suffix;
             fs::path levelMergeDir = fs::path(mTmpDir) / ("merge_" + suffix);
 
             std::cout << "\n--- Exact LOD " << lod
                       << " (tree level " << targetLevel << ") ---" << std::endl;
 
-            stage.next("Clip LOD " + std::to_string(lod));
-            auto lodClipResult = ClipPhase::executeLevel(
-                scene, mGrid, mMaxDepth, targetLevel,
-                mTmpDir, mNumThreads, clipPhaseName, mConfig.detailedTimings, mClipper);
+            auto& lodClipResult = clipsFor(lod);
 
             if (lodClipResult.shardFiles.empty()) {
                 std::cerr << "  [LOD " << lod << "] clip produced no shards."
@@ -1082,6 +1105,7 @@ inline bool SceneVoxelization::processDisk(
             auto lodMergeResult = MergePhase::executeLevel(
                 lodClipResult, levelMergeDir, mMaxDepth, targetLevel,
                 mConfig.maxPolygonsPerNode);
+            lodClipResult = {};
 
             stage.next("Analyze LOD " + std::to_string(lod));
             if (lodMergeResult.totalNodes > 0) {

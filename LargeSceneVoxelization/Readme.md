@@ -10,6 +10,16 @@ example use
 
 `-r N` 选择原有的立方网格。两种模式生成的 `.bin` 均可由 `RayMarchingPass` 直接读取。
 
+## 用 CPU 一次裁剪多个精确 LOD
+
+在磁盘模式下，`--clip-backend cpu --lod-mode brute-force -l N` 让每个实例三角形只遍历一次八叉树，同时写出叶层和请求的 N 个粗层。每个节点直接使用原三角形裁剪，并按该层的尺度写出顶点。随后按层合并和分析，可以与 Slang 投影、可见材质及掩码一起使用。例如在 `LargeSceneVoxelization` 目录运行
+
+```powershell
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\Metropolis\Metropolis.glb" --min-resolution 128 -t 16 -s 256 -l 2 --lod-mode brute-force --clip-backend cpu --projection-backend slang --visibility-bitmask --tmp-dir ".\build\metropolis-tmp" --clean -o ".\build\metropolis.bin"
+```
+
+每个工作线程为每个目标层保留 64 KiB 分片写缓冲。裁剪结束时，各层尚未合并的分片同时占用临时磁盘空间。合并器一次读取一层，完成后释放该层分片。`--keep-temp` 可保留每层合并后的索引和多边形供检查。`[Clip] CPU scene scans` 给出遍历次数、层数和处理的实例三角形数。
+
 ## 用 Slang 裁剪三角形并烘焙投影、可见材质和掩码
 
 在 `LargeSceneVoxelization` 目录构建和运行：
@@ -24,7 +34,7 @@ cmake --build build --config Release --target LargeSceneVoxelization
 
 `--clip-backend slang` 单独启用 GPU 裁剪。CPU 将三角形变换到体素坐标，对包围盒较大的三角形先剔除空八分区。GPU 对每个候选单元沿八叉树路径执行裁剪和面积判定，返回按原绕序排列的顶点。每批最多处理 32,768 个候选，跨越多个批次的三角形会继续处理。裁剪专用的设备缓冲为 5.5 MiB，另有共 5.5 MiB 的上传和回读缓冲。场景、磁盘合并索引及分析阶段分别使用自己的内存。
 
-磁盘模式会分批写出叶层裁剪结果，`--lod-mode brute-force` 对每个请求的粗层独立裁剪。`--in-memory` 模式逐层标记占用并保存叶层多边形。两种模式都支持矩形网格，并沿用各自的面顺序及 `--max-polygons-per-node` 上限。日志中的 `[Slang clip]` 给出本层的输入三角形、候选单元、输出多边形和批次数。
+Slang 裁剪在磁盘模式下使用相同的 64 KiB 缓冲器写出 GPU 回读结果，`--lod-mode brute-force` 对每个请求的粗层独立裁剪。`--in-memory` 模式逐层标记占用并保存叶层多边形。两种模式都支持矩形网格，并沿用各自的面顺序及 `--max-polygons-per-node` 上限。日志中的 `[Slang clip]` 给出本层的输入三角形、候选单元、输出多边形和批次数。
 
 `--projection-backend slang` 独立启用 GPU 节点分析。GPU 为每个实心节点计算三张各含 16 个方向系数的表。椭球投影使用 `-s` 指定的射线采样数。多边形可见投影在每个采样方向的 64 × 64 栅格上合并覆盖，同一像素只计一次。多边形总投影按面积与法线累加，保留重叠表面的贡献。CPU 负责场景加载、纹理采样、基础 ABSDF 和椭球拟合。
 
@@ -39,7 +49,7 @@ cmake --build build --config Release --target LargeSceneVoxelization
 
 默认打印 `[Timing]` 各阶段的实际经过时间（`wall`，单位秒）：场景/纹理加载、
 Clip、Merge（叶层包含建树）、Analyze、父级生成、写文件与清理。
-`brute-force` 的每个 LOD 分别计时；Merge 原有的读取、排序、写入细分计时也会保留。
+CPU 精确多层裁剪用 `Clip leaves + exact LODs` 报告一次遍历的总耗时。各层的 Merge 和 Analyze 分别计时，Merge 另列读取、排序和写入耗时。
 
 在现有命令后增加 `--timings`，开启 Analyze 热点与线程统计。例如从 `LargeSceneVoxelization` 目录运行：
 
@@ -176,7 +186,7 @@ cmake --build build --config Release --target VoxelizationCore VoxelizationInspe
 .\build\Release\LargeSceneVoxelization.exe "..\Scene\Old tree\OldTree.fbx" -o "..\resource\OldTree_lod2.bin" -r 128 -s 256 -t 2 -l 2 --lod-mode approximate
 
 # 在 brute-force 模式下额外生成 2 层父节点 LOD。
-# 每一层都会独立重扫全部三角形，并执行 Clip -> Merge -> Analyze。
+# CPU 裁剪一次遍历写出三层，各层独立执行 Merge 和 Analyze。
 # brute-force 使用默认的 disk-backed 流程，不要附加 --in-memory。
 .\build\Release\LargeSceneVoxelization.exe "..\Scene\Old tree\OldTree.fbx" -o "..\resource\OldTree_exact_lod2.bin" -r 128 -s 256 -t 2 -l 2 --lod-mode brute-force --tmp-dir ".\tmp_oldtree_exact" --clean
 

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <stdexcept>
 
 namespace MergePhase {
 
@@ -173,6 +174,9 @@ inline LevelMergeResult executeLevel(
         }
     }
 
+    if (inputPolygons != clipResult.totalPolygonsClipped)
+        throw std::runtime_error("Incomplete clipping shards for tree level " + std::to_string(targetLevel));
+
     std::cout << "  [Merge] Collected " << refs.size()
               << " polygon entry references" << std::endl;
     std::cout << "  [Merge] Loaded " << payloadArena.size()
@@ -197,10 +201,8 @@ inline LevelMergeResult executeLevel(
               << "..." << std::endl;
 
     std::ofstream polyOut(polygonsDatPath, std::ios::binary | std::ios::trunc);
-    if (!polyOut) {
-        std::cerr << "  [Merge] ERROR: cannot create " << polygonsDatPath << std::endl;
-        return {};
-    }
+    if (!polyOut) throw std::runtime_error("Cannot create merged polygon file: " + polygonsDatPath.string());
+    polyOut.exceptions(std::ios::badbit | std::ios::failbit);
 
     std::vector<PolygonSerializer::NodeIndex> nodeIndices;
 
@@ -290,6 +292,8 @@ inline LevelMergeResult executeLevel(
 
     {
         std::ofstream idxOut(nodesIdxPath, std::ios::binary | std::ios::trunc);
+        if (!idxOut) throw std::runtime_error("Cannot create merged node index: " + nodesIdxPath.string());
+        idxOut.exceptions(std::ios::badbit | std::ios::failbit);
         PolygonSerializer::NodesIdxHeader idxHdr;
         idxHdr.leafCount = nodeIndices.size();
         idxHdr.maxDepth  = maxDepth;
@@ -312,11 +316,7 @@ inline LevelMergeResult executeLevel(
     std::cout << "." << std::endl;
 
     // Cleanup shard files (always deleted after merge).
-    for (auto& shardPath : clipResult.shardFiles)
-        fs::remove(shardPath);
-    std::error_code ec;
-    if (!clipResult.shardDir.empty())
-        fs::remove_all(clipResult.shardDir, ec);
+    ClipPhase::removeShards(clipResult);
 
     LevelMergeResult result;
     result.nodesIdxPath = nodesIdxPath;

@@ -1,6 +1,4 @@
 """Compare Slang triangle clipping with the production CPU clipper. Requires a GPU."""
-import base64
-import json
 from pathlib import Path
 import re
 import struct
@@ -8,6 +6,7 @@ import subprocess
 import sys
 
 from test_visibility_pipeline import comparable_memory_legacy, extension, legacy, scratch_directory
+from test_multilevel_clip import instanced_scene
 
 
 def compare_level(cpu, gpu, lod, depth):
@@ -87,24 +86,6 @@ def boundary_scene(root):
                      'v -2 0 -0.5\nv 2 0.875 0.5\nv -1 -0.75 0.125\n'
                      'v -2 0 0\nv 2 0 0\nv 0 0 0\n'
                      'usemtl red\nf 1 2 3\nusemtl blue\nf 4 5 6\nf 7 8 9\n', encoding='ascii')
-    return scene
-
-
-def instanced_scene(root):
-    # Three transformed instances touch the same voxel. With two workers,
-    # the first shard contains instances 0 and 2, and fills a cap of two.
-    scene = root / 'instances.gltf'
-    positions = struct.pack('<9f', 0, 0, 0, 1, 0, 0, 0, 1, 0)
-    uri = 'data:application/octet-stream;base64,' + base64.b64encode(positions).decode('ascii')
-    scene.write_text(json.dumps({
-        'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0, 1, 2]}],
-        'nodes': [{'mesh': 0, 'translation': [0, 0, i * 0.2]} for i in range(3)],
-        'meshes': [{'primitives': [{'attributes': {'POSITION': 0}}]}],
-        'buffers': [{'uri': uri, 'byteLength': len(positions)}],
-        'bufferViews': [{'buffer': 0, 'byteLength': len(positions)}],
-        'accessors': [{'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3',
-                       'min': [0, 0, 0], 'max': [1, 1, 0]}],
-    }), encoding='ascii')
     return scene
 
 

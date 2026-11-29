@@ -206,6 +206,9 @@ if(BUILD_TESTING)
     add_test(NAME InspectorUnit COMMAND InspectorTests)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME CpuMultilevelClipPipeline
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_multilevel_clip.py
+                $<TARGET_FILE:LargeSceneVoxelization> ${CMAKE_CURRENT_BINARY_DIR}/cpu-multilevel-clip-pipeline)
         option(LSV_TEST_SLANG_GPU "Run the Slang integration tests on a physical GPU" OFF)
         if(LSV_ENABLE_SLANG AND LSV_TEST_SLANG_GPU)
             add_test(NAME SlangClipPipeline

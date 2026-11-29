@@ -11,6 +11,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
+#include <numeric>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 #include <atomic>
@@ -64,20 +67,27 @@ inline Triangle makeTriangle(const MeshGeometry& mesh, const glm::mat4& worldM, 
     return tri;
 }
 
-// ---- Recursive hierarchical clip, writes one selected tree level ----
-// Identical algorithm to SceneVoxelization::clipHierarchical, but outputs
-// to a binary stream instead of mNodePolygonMap.  The traversal still starts
-// at the root for every triangle, but stops as soon as targetLevel is reached.
-// This is what lets the caller run one independent pass per exact LOD level.
-// Returns the number of node polygon entries written.
+struct LevelTarget {
+    uint32_t level;
+    std::string phaseName;
+};
 
-// TODO:Maybe cause stack overflow
-static uint64_t clipHierarchicalToStream(
-    uint32_t meshID, uint32_t materialID, uint32_t triangleID, uint32_t instanceIdx,
-    Triangle& tri, const AABBInt& triAABB, const int3& nodeCell,
-    uint32_t level, uint32_t maxDepth,
-    uint32_t targetLevel,
-    std::ostream& out)
+inline void removeShards(const ClipResult& result) noexcept {
+    std::error_code ignored;
+    for (const auto& path : result.shardFiles) {
+        if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ignored)))
+            std::filesystem::remove(path, ignored);
+    }
+    if (std::filesystem::is_directory(std::filesystem::symlink_status(result.shardDir, ignored)))
+        std::filesystem::remove(result.shardDir, ignored); // Only removes an empty directory.
+}
+
+// Evaluate each box against the original triangle. A rejected ancestor prunes
+// its subtree, irrespective of whether that ancestor is an output level.
+static void clipHierarchicalToShards(
+    const TriangleRef& ref, Triangle& tri, const AABBInt& triAABB,
+    const int3& nodeCell, uint32_t level, uint32_t maxDepth,
+    const std::vector<PolygonSerializer::BufferedShardWriter*>& writersByLevel)
 {
     uint32_t scale = 1u << (maxDepth - level);
     float3 minPoint = float3(nodeCell) * (float)scale;
@@ -85,31 +95,17 @@ static uint64_t clipHierarchicalToStream(
 
     Polygon polygon = VoxelizationUtility::BoxClipTriangle(minPoint, maxPoint, tri);
     if (polygon.count < 3 || polygon.calcArea() <= 1e-8f)
-        return 0;
+        return;
 
-    float invScale = 1.0f / (float)scale;
-    for (uint32_t vi = 0; vi < polygon.count; vi++)
-        polygon.vertices[vi] *= invScale;
-
-    polygon.normal = {tri.TBN[0].z, tri.TBN[1].z, tri.TBN[2].z};
-    polygon.triRef.meshID      = meshID;
-    polygon.triRef.triangleID  = triangleID;
-    polygon.triRef.materialID  = materialID;
-    polygon.triRef.instanceIdx = instanceIdx;
-
-    uint64_t written = 0;
-
-    if (level == targetLevel) {
-        uint64_t nodeKey = PolygonGenerator::makeNodeKey(level, nodeCell);
-        PolygonSerializer::writeShardEntry(out, nodeKey, polygon);
-        written = 1;
-
-        // This pass owns only one tree level.  Do not descend to finer
-        // levels; the next exact LOD pass will rescan the scene separately.
-        return written;
+    if (auto* writer = writersByLevel[level]) {
+        float invScale = 1.0f / (float)scale;
+        for (uint32_t vi = 0; vi < polygon.count; vi++)
+            polygon.vertices[vi] *= invScale;
+        polygon.normal = {tri.TBN[0].z, tri.TBN[1].z, tri.TBN[2].z};
+        polygon.triRef = ref;
+        writer->append(PolygonGenerator::makeNodeKey(level, nodeCell), polygon);
     }
-
-    if (level >= maxDepth) return written;
+    if (level + 1 == writersByLevel.size()) return;
 
     int childScale = (int)(scale >> 1);
     for (uint32_t ci = 0; ci < 8; ci++) {
@@ -122,211 +118,207 @@ static uint64_t clipHierarchicalToStream(
             triAABB.yMax < childMin.y || triAABB.yMin > childMax.y ||
             triAABB.zMax < childMin.z || triAABB.zMin > childMax.z)
             continue;
-
-        written += clipHierarchicalToStream(
-            meshID, materialID, triangleID, instanceIdx,
-            tri, triAABB, childCell, level + 1, maxDepth, targetLevel, out);
+        clipHierarchicalToShards(ref, tri, triAABB, childCell, level + 1, maxDepth, writersByLevel);
     }
-    return written;
 }
 
-// ---- Per-thread worker ----
+inline uint32_t workerCount(const InstancedScene& scene, uint32_t requested) {
+    if (requested == 0) requested = std::thread::hardware_concurrency();
+    return std::max(1u, std::min(requested, static_cast<uint32_t>(scene.instances.size())));
+}
 
 struct ThreadStats {
-    uint64_t entriesWritten = 0;
+    std::vector<uint64_t> entriesByTarget;
+    size_t openedShards = 0;
     uint64_t trianglesProcessed = 0;
+    uint32_t instances = 0;
     double wall = 0;
 };
 
 static void clipWorker(
-    uint32_t threadId,
-    const InstancedScene& scene,
-    const GridData& grid,
-    uint32_t maxDepth,
-    uint32_t targetLevel,
-    const std::filesystem::path& clipDir,
-    const std::vector<uint32_t>& assignedInstances,
-    std::atomic<uint64_t>& globalTriangleCounter,
-    std::atomic<uint32_t>& completedCounter,
-    ThreadStats& stats)
+    uint32_t threadId, uint32_t numThreads, const InstancedScene& scene, const GridData& grid,
+    uint32_t maxDepth, uint32_t deepest, const std::vector<ClipResult>& results,
+    std::atomic<uint64_t>& progress, const std::atomic<bool>& cancelled, ThreadStats& stats)
 {
     BakeTiming::Scope workerTimer(&stats.wall);
-    std::filesystem::path shardPath = clipDir / ("thread_" + PolygonSerializer::pad4(threadId) + ".bin");
-    std::ofstream out(shardPath, std::ios::binary);
-    if (!out) {
-        std::cerr << "  [Clip] ERROR: cannot open shard file " << shardPath << std::endl;
-        completedCounter.fetch_add(1, std::memory_order_release);
-        return;
+    std::vector<PolygonSerializer::BufferedShardWriter> writers;
+    writers.reserve(results.size());
+    std::vector<PolygonSerializer::BufferedShardWriter*> writersByLevel(deepest + 1, nullptr);
+    // Keep a bounded number of persistent streams, including when baking every
+    // level on a many-core machine. The shard order and worker count stay fixed.
+    const bool reopenBetweenFlushes = results.size() * numThreads > 256;
+    for (const auto& result : results) {
+        writers.emplace_back(result.shardFiles[threadId], threadId, reopenBetweenFlushes);
+        ++stats.openedShards;
+        writersByLevel[result.targetLevel] = &writers.back();
     }
+    const float3 invVoxelSize(1.0f / grid.voxelSize.x,
+                              1.0f / grid.voxelSize.y,
+                              1.0f / grid.voxelSize.z);
 
-    // Write header with placeholder entryCount
-    PolygonSerializer::ShardHeader hdr;
-    hdr.threadId = threadId;
-    hdr.entryCount = 0;
-    PolygonSerializer::writeShardHeader(out, hdr);
-
-    float3 invVoxelSize(1.0f / grid.voxelSize.x,
-                         1.0f / grid.voxelSize.y,
-                         1.0f / grid.voxelSize.z);
-
-    uint64_t entryCount = 0;
-    uint64_t triCount = 0;
-
-    for (uint32_t instIdx : assignedInstances) {
-        const MeshInstance& inst = scene.instances[instIdx];
-        const MeshGeometry& mesh = scene.meshes[inst.meshID];
-        const glm::mat4& worldM = inst.transform;
-        uint32_t matID = mesh.materialID;
-
-        for (uint32_t localTid = 0; localTid < (uint32_t)mesh.triangles.size(); localTid++) {
-            Triangle tri = makeTriangle(mesh, worldM, localTid, grid.gridMin, invVoxelSize);
-
-            entryCount += clipHierarchicalToStream(
-                inst.meshID, matID, localTid, instIdx,
-                tri, tri.calcAABBInt(),
-                int3(0, 0, 0), 0, maxDepth, targetLevel, out);
-
-            triCount++;
-            globalTriangleCounter.fetch_add(1, std::memory_order_relaxed);
+    // Round-robin order matches the original single-level CPU shards.
+    for (size_t i = threadId; i < scene.instances.size(); i += numThreads) {
+        const auto instIdx = static_cast<uint32_t>(i);
+        const auto& instance = scene.instances[i];
+        const auto& mesh = scene.meshes[instance.meshID];
+        ++stats.instances;
+        for (size_t start = 0; start < mesh.triangles.size(); start += 1024) {
+            if (cancelled.load(std::memory_order_relaxed)) return;
+            const size_t end = std::min(start + 1024, mesh.triangles.size());
+            for (size_t t = start; t < end; ++t) {
+                const auto triangleID = static_cast<uint32_t>(t);
+                Triangle tri = makeTriangle(mesh, instance.transform, triangleID, grid.gridMin, invVoxelSize);
+                const TriangleRef ref{instance.meshID, triangleID, mesh.materialID, instIdx};
+                clipHierarchicalToShards(ref, tri, tri.calcAABBInt(), int3(0), 0, maxDepth, writersByLevel);
+            }
+            stats.trianglesProcessed += end - start;
+            progress.fetch_add(end - start, std::memory_order_relaxed);
         }
     }
-
-    // Patch entryCount in header
-    PolygonSerializer::patchShardEntryCount(out, entryCount);
-    out.close();
-
-    stats.entriesWritten = entryCount;
-    stats.trianglesProcessed = triCount;
-    completedCounter.fetch_add(1, std::memory_order_release);
-
-    std::cout << "  [Clip] Thread " << threadId
-              << " done: " << triCount << " triangles, "
-              << entryCount << " level-" << targetLevel
-              << " polygon entries" << std::endl;
+    for (auto& writer : writers)
+        stats.entriesByTarget.push_back(writer.finish());
 }
 
-// ---- Main entry point ----
-
-inline ClipResult executeLevel(
-    const InstancedScene& scene,
-    const GridData& grid,
-    uint32_t maxDepth,
-    uint32_t targetLevel,
-    const std::filesystem::path& tmpDir,
-    uint32_t numThreads,
-    const std::string& phaseName,
-    bool detailedTimings = false,
-    const ClipBackend& clipper = {})
+// Results and their shard files retain target order and worker order respectively.
+inline std::vector<ClipResult> executeLevels(
+    const InstancedScene& scene, const GridData& grid, uint32_t maxDepth,
+    const std::vector<LevelTarget>& targets, const std::filesystem::path& tmpDir,
+    uint32_t numThreads, bool detailedTimings = false)
 {
-    namespace fs = std::filesystem;
-    if (targetLevel > maxDepth) {
-        std::cerr << "  [Clip] ERROR: target level " << targetLevel
-                  << " exceeds maxDepth " << maxDepth << std::endl;
-        return {};
+    if (targets.empty() || maxDepth > PolygonGenerator::NODE_KEY_MAX_DEPTH)
+        throw std::invalid_argument("Invalid CPU clip targets or tree depth.");
+    numThreads = workerCount(scene, numThreads);
+    std::vector<ClipResult> results;
+    uint32_t deepest = 0;
+    for (const auto& target : targets) {
+        const auto dir = (tmpDir / target.phaseName).lexically_normal();
+        if (target.level > maxDepth || std::any_of(results.begin(), results.end(), [&](const ClipResult& r) {
+                return r.targetLevel == target.level || r.shardDir == dir;
+            }))
+            throw std::invalid_argument("CPU clip targets need distinct levels and shard directories within the tree depth.");
+        ClipResult result;
+        result.shardDir = dir;
+        result.targetLevel = target.level;
+        for (uint32_t t = 0; t < numThreads; ++t)
+            result.shardFiles.push_back(dir / ("thread_" + PolygonSerializer::pad4(t) + ".bin"));
+        results.push_back(std::move(result));
+        deepest = std::max(deepest, target.level);
     }
 
-    fs::path clipDir = tmpDir / phaseName;
-    fs::create_directories(clipDir);
-
-    uint32_t numInstances = (uint32_t)scene.instances.size();
-    if (numThreads == 0)
-        numThreads = std::max(1u, std::thread::hardware_concurrency());
-    numThreads = std::min(numThreads, numInstances);
-    if (numThreads == 0) numThreads = 1;
-
-    if (clipper) {
-        const auto path = clipDir / "thread_0000.bin";
-        std::ofstream out(path, std::ios::binary);
-        out.exceptions(std::ios::badbit | std::ios::failbit);
-        PolygonSerializer::writeShardHeader(out, {});
-        uint64_t count = 0;
-        clipper(scene, grid, maxDepth, targetLevel, numThreads, [&](const int3& cell, const Polygon& polygon) {
-            PolygonSerializer::writeShardEntry(out, PolygonGenerator::makeNodeKey(targetLevel, cell), polygon);
-            ++count;
-        });
-        PolygonSerializer::patchShardEntryCount(out, count);
-        out.close();
-        return {{path}, clipDir, count, targetLevel};
-    }
-
-    // Round-robin instance allocation across threads
-    std::vector<std::vector<uint32_t>> assignments(numThreads);
-    for (uint32_t i = 0; i < numInstances; i++)
-        assignments[i % numThreads].push_back(i);
-
-    // Compute total triangle count for progress reporting
     uint64_t totalTriangles = 0;
-    for (const auto& mesh : scene.meshes) {
-        uint32_t instanceCount = 0;
-        for (const auto& inst : scene.instances)
-            if (inst.meshID == mesh.meshID) instanceCount++;
-        totalTriangles += (uint64_t)mesh.triangles.size() * instanceCount;
-    }
+    for (const auto& instance : scene.instances)
+        totalTriangles += scene.meshes[instance.meshID].triangles.size();
+    std::cout << "  [Clip] Spawning " << numThreads << " threads for " << scene.instances.size()
+              << " instances, " << totalTriangles << " total triangles" << std::endl;
 
-    std::cout << "  [Clip] Spawning " << numThreads << " threads for "
-              << numInstances << " instances, "
-              << totalTriangles << " total triangles" << std::endl;
-
-    std::atomic<uint64_t> globalCounter{0};
-    std::atomic<uint32_t> completedCounter{0};
+    std::atomic<uint64_t> progress{0};
+    std::atomic<bool> cancelled{false};
     std::vector<ThreadStats> stats(numThreads);
-    std::vector<std::thread> threads;
-
-    for (uint32_t t = 0; t < numThreads; t++) {
-        threads.emplace_back(clipWorker, t,
-        std::cref(scene), std::cref(grid), maxDepth,
-            targetLevel,
-            std::cref(clipDir),
-            std::cref(assignments[t]),
-            std::ref(globalCounter),
-            std::ref(completedCounter),
-            std::ref(stats[t]));
-    }
-
-    // Progress reporting loop — exits when all threads have completed
-    while (completedCounter.load(std::memory_order_acquire) < numThreads) {
-        uint64_t done = globalCounter.load(std::memory_order_relaxed);
-        if (totalTriangles > 0) {
-            std::cout << "\r  [Clip] " << done << "/" << totalTriangles
-                      << " triangles ("
-                      << (done * 100 / totalTriangles) << "%)" << std::flush;
+    std::vector<std::future<void>> workers;
+    workers.reserve(numThreads);
+    std::vector<bool> createdDirs(results.size());
+    try {
+        for (size_t i = 0; i < results.size(); ++i)
+            createdDirs[i] = std::filesystem::create_directories(results[i].shardDir);
+        for (uint32_t t = 0; t < numThreads; ++t) {
+            workers.push_back(std::async(std::launch::async, [&, t] {
+                try {
+                    clipWorker(t, numThreads, scene, grid, maxDepth, deepest, results, progress, cancelled, stats[t]);
+                } catch (...) {
+                    cancelled.store(true, std::memory_order_relaxed);
+                    throw;
+                }
+            }));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        for (auto& worker : workers) {
+            while (worker.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout) {
+                const auto done = progress.load(std::memory_order_relaxed);
+                if (totalTriangles)
+                    std::cout << "\r  [Clip] " << done << "/" << totalTriangles
+                              << " triangles (" << (done * 100 / totalTriangles) << "%)" << std::flush;
+            }
+            worker.get();
+        }
+    } catch (...) {
+        cancelled.store(true, std::memory_order_relaxed);
+        for (auto& worker : workers)
+            if (worker.valid()) worker.wait();
+        // An open failure can occur at different levels in different workers.
+        // Leave pre-existing paths alone if this invocation never opened them.
+        std::error_code ignored;
+        for (size_t l = 0; l < results.size(); ++l) {
+            for (uint32_t t = 0; t < numThreads; ++t)
+                if (l < stats[t].openedShards)
+                    std::filesystem::remove(results[l].shardFiles[t], ignored);
+            if (createdDirs[l]) std::filesystem::remove(results[l].shardDir, ignored);
+        }
+        throw;
     }
 
-    for (auto& th : threads) th.join();
-    std::cout << std::endl;
+    uint64_t processed = 0;
+    for (const auto& worker : stats) {
+        processed += worker.trianglesProcessed;
+        for (size_t i = 0; i < results.size(); ++i)
+            results[i].totalPolygonsClipped += worker.entriesByTarget[i];
+    }
+    std::cout << "\n  [Clip] CPU scene scans: 1, levels: " << results.size()
+              << ", triangles processed: " << processed << std::endl;
     if (detailedTimings) {
         double sum = 0, longest = 0;
         std::ostringstream out;
         out << std::fixed << std::setprecision(6);
-        out << "  [Timing] Clip " << phaseName << " workers (elapsed, including shard I/O):\n";
+        out << "  [Timing] Clip " << (targets.size() == 1 ? targets.front().phaseName : "exact LODs")
+            << " workers (elapsed, including shard I/O):\n";
         for (uint32_t t = 0; t < numThreads; ++t) {
-            sum += stats[t].wall;
-            longest = std::max(longest, stats[t].wall);
-            out << "    worker " << t << ": wall=" << stats[t].wall << " s, instances="
-                << assignments[t].size() << ", triangles=" << stats[t].trianglesProcessed
-                << ", polygons=" << stats[t].entriesWritten << '\n';
+            const auto& s = stats[t];
+            sum += s.wall;
+            longest = std::max(longest, s.wall);
+            out << "    worker " << t << ": wall=" << s.wall << " s, instances=" << s.instances
+                << ", triangles=" << s.trianglesProcessed << ", polygons="
+                << std::accumulate(s.entriesByTarget.begin(), s.entriesByTarget.end(), uint64_t(0)) << '\n';
         }
         out << "    summed worker elapsed=" << sum << " s, max/mean="
             << (sum > 0 ? longest * numThreads / sum : 0) << '\n';
         std::cout << out.str() << std::flush;
     }
+    for (const auto& result : results) {
+        std::cout << "  [Clip] Level " << result.targetLevel << " phase complete: "
+                  << result.totalPolygonsClipped << " total polygon entries across "
+                  << result.shardFiles.size() << " shard files" << std::endl;
+    }
+    return results;
+}
 
-    // Build result
-    ClipResult result;
-    result.shardDir = clipDir;
-    result.targetLevel = targetLevel;
-    for (uint32_t t = 0; t < numThreads; t++) {
-        result.shardFiles.push_back(clipDir / ("thread_" + PolygonSerializer::pad4(t) + ".bin"));
-        result.totalPolygonsClipped += stats[t].entriesWritten;
+inline ClipResult executeLevel(
+    const InstancedScene& scene, const GridData& grid, uint32_t maxDepth, uint32_t targetLevel,
+    const std::filesystem::path& tmpDir, uint32_t numThreads, const std::string& phaseName,
+    bool detailedTimings = false, const ClipBackend& clipper = {})
+{
+    if (targetLevel > maxDepth) {
+        std::cerr << "  [Clip] ERROR: target level " << targetLevel
+                  << " exceeds maxDepth " << maxDepth << std::endl;
+        return {};
+    }
+    if (!clipper) {
+        auto results = executeLevels(scene, grid, maxDepth, {{targetLevel, phaseName}}, tmpDir, numThreads, detailedTimings);
+        return std::move(results.front());
     }
 
-    std::cout << "  [Clip] Level " << targetLevel << " phase complete: "
-              << result.totalPolygonsClipped
-              << " total polygon entries across "
-              << result.shardFiles.size() << " shard files" << std::endl;
-
+    const auto clipDir = tmpDir / phaseName;
+    std::filesystem::create_directories(clipDir);
+    const auto path = clipDir / "thread_0000.bin";
+    ClipResult result{{}, clipDir, 0, targetLevel};
+    try {
+        PolygonSerializer::BufferedShardWriter writer(path, 0);
+        result.shardFiles.push_back(path);
+        clipper(scene, grid, maxDepth, targetLevel, workerCount(scene, numThreads), [&](const int3& cell, const Polygon& polygon) {
+            writer.append(PolygonGenerator::makeNodeKey(targetLevel, cell), polygon);
+        });
+        result.totalPolygonsClipped = writer.finish();
+    } catch (...) {
+        removeShards(result);
+        throw;
+    }
     return result;
 }
 

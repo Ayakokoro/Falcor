@@ -216,9 +216,10 @@ f 2//6 3//6 7//6 6//6
             assert extension(timed, lods) == extension(mask, lods), 'Timing changed extension payloads'
             assert '[Timing] Load scene wall=' in logs[lod_mode + '-old']
             assert 'summed worker elapsed=' not in logs[lod_mode + '-old'], 'Detailed timing must be opt-in'
-            assert 'Clip clip workers' in logs[timed_name]
+            clip_workers = 'Clip exact LODs workers' if lods else 'Clip clip workers'
+            assert clip_workers in logs[timed_name]
             if lods:
-                for stage in ['Clip LOD 1', 'Merge LOD 1', 'Analyze LOD 1']:
+                for stage in ['Clip leaves + exact LODs', 'Merge LOD 1', 'Analyze LOD 1']:
                     assert f'[Timing] {stage} wall=' in logs[timed_name]
 
             # Check real work accounting per level, not timing thresholds that

@@ -6,6 +6,10 @@
 #include <vector>
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
 
 namespace PolygonSerializer {
 
@@ -86,6 +90,78 @@ inline void patchShardEntryCount(std::ostream& os, uint64_t count) {
     os.seekp(offsetof(ShardHeader, entryCount), std::ios::beg);
     os.write(reinterpret_cast<const char*>(&count), sizeof(uint64_t));
 }
+
+// Each CPU worker owns one writer per requested level. Use short-lived handles
+// for runs with many shards, keeping the same byte layout and insertion order.
+class BufferedShardWriter {
+public:
+    BufferedShardWriter(const std::filesystem::path& path, uint32_t threadId, bool reopenBetweenFlushes = false)
+        : mPath(path), mReopen(reopenBetweenFlushes), mBuffer(64 * 1024),
+          mStream(path, std::ios::binary | std::ios::trunc) {
+        checkStream();
+        ShardHeader header{};
+        header.threadId = threadId;
+        writeShardHeader(mStream, header);
+        if (mReopen) mStream.close();
+        if (!mStream) {
+            if (mStream.is_open()) mStream.close();
+            std::error_code ignored;
+            std::filesystem::remove(mPath, ignored);
+            checkStream();
+        }
+    }
+
+    void append(uint64_t nodeKey, const Polygon& poly) {
+        if (poly.count > MAX_VERTEX_COUNT)
+            throw std::runtime_error("Invalid clipped polygon vertex count");
+        const uint32_t size = serializedPolygonSize(poly);
+        const size_t recordBytes = sizeof(nodeKey) + sizeof(size) + size;
+        if (recordBytes > mBuffer.size() - mUsed) flush();
+
+        // Pack the v2 record directly into the batch, with no struct padding.
+        const uint32_t fields[]{size, poly.triRef.meshID, poly.triRef.triangleID,
+                                poly.triRef.materialID, poly.triRef.instanceIdx, poly.count};
+        char* dest = mBuffer.data() + mUsed;
+        std::memcpy(dest, &nodeKey, sizeof(nodeKey));
+        dest += sizeof(nodeKey);
+        std::memcpy(dest, fields, sizeof(fields));
+        dest += sizeof(fields);
+        std::memcpy(dest, &poly.normal, sizeof(float3));
+        std::memcpy(dest + sizeof(float3), poly.vertices, poly.count * sizeof(float3));
+        mUsed += recordBytes;
+        ++mCount;
+    }
+
+    uint64_t finish() {
+        flush();
+        if (mReopen) mStream.open(mPath, std::ios::binary | std::ios::in | std::ios::out);
+        patchShardEntryCount(mStream, mCount);
+        mStream.close();
+        checkStream();
+        return mCount;
+    }
+
+private:
+    void flush() {
+        if (!mUsed) return;
+        if (mReopen) mStream.open(mPath, std::ios::binary | std::ios::app);
+        mStream.write(mBuffer.data(), static_cast<std::streamsize>(mUsed));
+        if (mReopen) mStream.close();
+        checkStream();
+        mUsed = 0;
+    }
+
+    void checkStream() const {
+        if (!mStream) throw std::runtime_error("Failed to write clip shard: " + mPath.string());
+    }
+
+    std::filesystem::path mPath;
+    bool mReopen;
+    std::vector<char> mBuffer;
+    std::ofstream mStream;
+    size_t mUsed = 0;
+    uint64_t mCount = 0;
+};
 
 // --- node index files ---
 // Header: magic|version|nodeCount|maxDepth|reserved
