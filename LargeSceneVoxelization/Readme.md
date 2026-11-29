@@ -10,7 +10,7 @@ example use
 
 `-r N` 选择原有的立方网格。两种模式生成的 `.bin` 均可由 `RayMarchingPass` 直接读取。
 
-## 用 Slang 加速椭球投影
+## 用 Slang 加速叶节点和精确 LOD 的投影面积计算
 
 在 `LargeSceneVoxelization` 目录构建和运行：
 
@@ -20,9 +20,11 @@ cmake --build build --config Release --target LargeSceneVoxelization
 .\build\Release\LargeSceneVoxelization.exe "..\Scene\BoxBunny\Bunny.obj" --min-resolution 64 -s 1024 -l 1 --projection-backend slang -o ".\build\bunny-slang.bin"
 ```
 
-`SLANG_ROOT` 默认指向仓库的 `../external/packman/slang`。Windows 构建从同仓库的 `dxcompiler` 包部署 DXC。运行库和 `shaders/PrimitiveProjection.cs.slang` 会随可执行文件部署。省略 `--projection-backend` 或使用 `--projection-backend cpu` 会使用 CPU；构建完全独立的 CPU 版本可设置 `-DLSV_ENABLE_SLANG=OFF`。
+`SLANG_ROOT` 默认指向仓库的 `../external/packman/slang`。Windows 构建从同仓库的 `dxcompiler` 包部署 DXC。运行库及两个投影着色器随可执行文件部署。默认后端为 `cpu`，构建独立的 CPU 版本可设置 `-DLSV_ENABLE_SLANG=OFF`。
 
-Slang 后端每批最多处理 1024 个实心节点，每个节点上传拟合椭球和单元坐标，读回 16 个八面体投影系数。场景加载、几何裁剪、多边形投影、可见材质及掩码分析仍在 CPU 上运行。叶节点写回后再聚合近似 LOD；精确 LOD 的每一层独立派发。日志中的 `[Slang projection]` 显示设备，`[Slang]` 显示实际节点数、批数以及包含传输和读回的时间。CPU 和 GPU 使用相同的采样约定，浮点舍入可能影响贴近椭球表面的射线命中。
+GPU 为每个实心节点计算三张各含 16 个方向系数的表。椭球投影使用 `-s` 指定的射线采样数。多边形可见投影在每个采样方向的 64 × 64 栅格上合并覆盖，同一像素只计一次。多边形总投影按面积与法线累加，保留重叠表面的贡献。CPU 负责场景加载、裁剪、椭球拟合、材质和可见性掩码。
+
+工作线程读入节点时就地打包。所有线程共用一套 GPU 缓冲区，每批最多容纳 1024 个节点和 16384 个裁剪后的多边形。单节点超过这项批容量时，其三张表由 CPU 完整计算。`--max-polygons-per-node` 独立控制裁剪时的多边形数量上限。近似 LOD 在本层投影结果写回后聚合子节点，精确 LOD 在每层重新投影。日志中的 `[Slang projection]` 显示设备，`[Slang]` 显示每层的 GPU 节点数、批数和 CPU 回退数。两种后端采用相同的采样约定，像素边缘和椭球表面附近可能出现浮点舍入差异。
 
 有物理 GPU 的机器可以在配置时加上 `-DLSV_TEST_SLANG_GPU=ON`，然后运行 `ctest --test-dir build -C Release -R SlangProjectionPipeline --output-on-failure` 对照同一场景的 CPU 与 GPU 烘焙。
 

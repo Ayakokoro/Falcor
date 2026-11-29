@@ -5,9 +5,11 @@
 #include "PolygonGenerator.h"
 #include "OctreeBuilder.h"
 #include "MergePhase.h"
+#include "BakeProjection.h"
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -34,7 +36,7 @@ struct AnalyzeContext
     std::vector<VisibleMaterialFile::Data>* visibleMaterials = nullptr;
     std::vector<VisibilityMask::Data>* visibilityMasks = nullptr;
     bool detailedTimings = false;
-    bool deferPrimitiveProjection = false;
+    BakeProjectionFactory makeProjectionBatch;
 };
 
 inline void analyzeNode(
@@ -42,7 +44,8 @@ inline void analyzeNode(
     uint32_t bfsIndex,
     const std::vector<Polygon>& nodePolys,
     const AnalyzeContext& ctx,
-    BakeTiming::Worker* timings = nullptr)
+    BakeTiming::Worker* timings = nullptr,
+    BakeProjectionBatch* batch = nullptr)
 {
     const auto& bfsItem = octree.bfsOrder[bfsIndex];
 
@@ -68,18 +71,20 @@ inline void analyzeNode(
     options.visibleMaterial = ctx.visibleMaterials != nullptr;
     options.visibilityBitmask = ctx.visibilityMasks != nullptr;
     options.timings = timings;
-    options.deferPrimitiveProjection = ctx.deferPrimitiveProjection;
+    options.deferProjectionMaps = batch && batch->deferMaps(nodePolys.size());
 
     const auto result = VoxelizationCore::analyzeNode(
         node, analysisContext, options);
     if (!result.success)
     {
-        if (ctx.visibleMaterials) throw std::runtime_error(result.error);
+        if (ctx.visibleMaterials || batch) throw std::runtime_error(result.error);
         std::cerr << "  [Analyze] ERROR: " << result.error << std::endl;
         octree.gBuffer[bfsIndex].init();
         return;
     }
     octree.gBuffer[bfsIndex] = result.voxelData;
+    if (options.deferProjectionMaps && result.voxelData.isSolid())
+        batch->add(octree.gBuffer[bfsIndex], bfsItem.cellInt, nodePolys);
     if (ctx.visibleMaterials) (*ctx.visibleMaterials)[bfsIndex] = result.visibleMaterial;
     if (ctx.visibilityMasks) (*ctx.visibilityMasks)[bfsIndex] = result.visibilityMask;
 }
@@ -98,7 +103,7 @@ inline void executeNodes(
     std::ifstream idxIn(indexPath, std::ios::binary);
     if (!idxIn)
     {
-        if (ctx.visibleMaterials) throw std::runtime_error("Cannot open extension node index.");
+        if (ctx.visibleMaterials || ctx.makeProjectionBatch) throw std::runtime_error("Cannot open node index.");
         std::cerr << "  [Analyze] ERROR: cannot open " << indexPath << std::endl;
         return;
     }
@@ -106,7 +111,7 @@ inline void executeNodes(
     PolygonSerializer::NodesIdxHeader idxHdr;
     if (!PolygonSerializer::readNodesIdxHeader(idxIn, idxHdr))
     {
-        if (ctx.visibleMaterials) throw std::runtime_error("Invalid extension node index.");
+        if (ctx.visibleMaterials || ctx.makeProjectionBatch) throw std::runtime_error("Invalid node index.");
         std::cerr << "  [Analyze] ERROR: invalid node index " << indexPath << std::endl;
         return;
     }
@@ -129,9 +134,17 @@ inline void executeNodes(
     std::atomic<uint64_t> skipped{0};
     std::atomic<bool> failed{false};
     std::vector<BakeTiming::Worker> timingWorkers(ctx.detailedTimings ? numThreads : 0);
+    std::vector<std::unique_ptr<BakeProjectionBatch>> batches;
+    std::vector<std::exception_ptr> projectionErrors;
+    if (ctx.makeProjectionBatch) {
+        projectionErrors.resize(numThreads);
+        for (uint32_t i = 0; i < numThreads; ++i)
+            batches.push_back(ctx.makeProjectionBatch());
+    }
 
     auto worker = [&](uint64_t start, uint64_t end, uint32_t threadId) {
         auto* timings = ctx.detailedTimings ? &timingWorkers[threadId] : nullptr;
+        auto* batch = batches.empty() ? nullptr : batches[threadId].get();
         BakeTiming::Scope workerTimer(timings ? &timings->wall : nullptr);
         std::ifstream polyIn(polygonsDatPath, std::ios::binary);
         if (!polyIn)
@@ -145,6 +158,7 @@ inline void executeNodes(
         uint64_t nextReport = 5000;
         for (uint64_t ni = start; ni < end; ++ni)
         {
+            if (batch && failed.load(std::memory_order_relaxed)) return;
             const auto& nodeIndex = nodeIndices[ni];
             BakeTiming::Scope readTimer(timings, BakeTiming::Task::PolygonRead);
             polyIn.seekg(static_cast<std::streamoff>(nodeIndex.dataOffset));
@@ -185,9 +199,13 @@ inline void executeNodes(
 
             try {
                 if (!polyIn) throw std::runtime_error("Truncated node polygon data.");
-                analyzeNode(octree, bfsIt->second, nodePolys, ctx, timings);
+                analyzeNode(octree, bfsIt->second, nodePolys, ctx, timings, batch);
             } catch (const std::exception& error) {
                 failed = true;
+                if (batch) {
+                    projectionErrors[threadId] = std::current_exception();
+                    return;
+                }
                 std::cerr << "  [Analyze] " << error.what() << std::endl;
             }
 
@@ -217,6 +235,11 @@ inline void executeNodes(
     }
     for (auto& thread : threads)
         thread.join();
+    for (const auto& error : projectionErrors)
+        if (error) std::rethrow_exception(error);
+    if (ctx.makeProjectionBatch && (failed || skipped > 0))
+        throw std::runtime_error("Projection analysis did not complete all nodes.");
+    finishProjectionLevel(batches);
     if (ctx.detailedTimings)
     {
         const double workersWall = BakeTiming::secondsSince(workersStart);

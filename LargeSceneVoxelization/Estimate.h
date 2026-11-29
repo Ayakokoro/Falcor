@@ -114,8 +114,7 @@ inline void computeOctahedralProjectionAreas(
     const PolygonRange& range,
     const std::vector<Polygon>& polygons,
     uint32_t sampleFrequency,
-    BakeTiming::Worker* timings = nullptr,
-    bool deferPrimitiveProjection = false)
+    BakeTiming::Worker* timings = nullptr)
 {
     voxelData.primitiveProjAreaFunc.init();
     voxelData.polygonsProjAreaFunc.init();
@@ -124,9 +123,9 @@ inline void computeOctahedralProjectionAreas(
     const uint32_t frequency = std::max(1u, sampleFrequency);
     constexpr uint32_t samplesPerTexel = OCTA_SAMPLES_PER_TEXEL;
     static_assert(samplesPerTexel > 0);
-    const auto* samples = deferPrimitiveProjection ? nullptr : &voxelRaySamples(frequency);
+    const auto& samples = voxelRaySamples(frequency);
     const auto& directions = octahedralProjectionDirections();
-    if (timings && samples)
+    if (timings)
         timings->primitiveSamples += uint64_t(OCTA_RES) * OCTA_RES * samplesPerTexel * frequency;
 
     for (uint32_t y = 0; y < OCTA_RES; ++y)
@@ -143,11 +142,9 @@ inline void computeOctahedralProjectionAreas(
                 const auto& entry = directions[index * samplesPerTexel + sample];
                 const float3 direction = entry.direction;
 
-                BakeTiming::Scope timer(timings, samples ? BakeTiming::Task::PrimitiveProjection : BakeTiming::Task::VisibleProjection);
-                if (samples) {
-                    primitiveArea += primitiveProjectionArea(voxelData.ellipsoid, range, direction, entry.basis, *samples);
-                    timer.next(timings, BakeTiming::Task::VisibleProjection);
-                }
+                BakeTiming::Scope timer(timings, BakeTiming::Task::PrimitiveProjection);
+                primitiveArea += primitiveProjectionArea(voxelData.ellipsoid, range, direction, entry.basis, samples);
+                timer.next(timings, BakeTiming::Task::VisibleProjection);
                 visibleArea += range.calcVisibleProjAreaRaster(
                     polygons, direction);
                 timer.next(timings, BakeTiming::Task::TotalProjection);

@@ -21,9 +21,6 @@
 #include <fstream>
 #include <iostream>
 #include <filesystem>
-#include <functional>
-#include <numeric>
-#include <span>
 #include <string>
 
 enum class LODBuildMode {
@@ -57,9 +54,8 @@ struct VoxelizationConfig {
 // No tile subdivision — one full octree over the scene.
 class SceneVoxelization {
 public:
-    using PrimitiveProjector = std::function<void(std::span<VoxelData>, std::span<const PolygonGenerator::BFSNodeInfo>)>;
-    SceneVoxelization(const VoxelizationConfig& cfg, PrimitiveProjector projector = {})
-        : mConfig(cfg), mProjectPrimitives(std::move(projector)) {}
+    SceneVoxelization(const VoxelizationConfig& cfg, BakeProjectionFactory projector = {})
+        : mConfig(cfg), mMakeProjectionBatch(std::move(projector)) {}
 
     // ---- Configuration setters for disk-backed pipeline ----
     void setTmpDir(const std::string& dir)   { mTmpDir = dir; }
@@ -160,6 +156,7 @@ public:
         auto* timings = mConfig.detailedTimings ? &timingWorkers[0] : nullptr;
         BakeTiming::Scope analyzeTimer(timings ? &timings->wall : nullptr);
         const size_t firstLeaf = gen.gBuffer.size() - gen.mOctreeNodeCounts.back();
+        auto batch = mMakeProjectionBatch ? mMakeProjectionBatch() : nullptr;
         for (int nodeIdx = (int)gen.gBuffer.size() - 1; nodeIdx >= 0; nodeIdx--) {
             uint level = gen.mBFSOrder[nodeIdx].level;
 
@@ -189,7 +186,7 @@ public:
                 debugOptions.visibleMaterial = mConfig.visibleMaterial || mConfig.visibilityBitmask;
                 debugOptions.visibilityBitmask = mConfig.visibilityBitmask;
                 debugOptions.timings = timings;
-                debugOptions.deferPrimitiveProjection = bool(mProjectPrimitives);
+                debugOptions.deferProjectionMaps = batch && batch->deferMaps(debugNode.polygons.size());
 
                 const auto debugResult = VoxelizationCore::analyzeNode(
                     debugNode, debugContext, debugOptions);
@@ -198,15 +195,18 @@ public:
                     mVisibleMaterials[nodeIdx] = debugResult.visibleMaterial;
                     if (mConfig.visibilityBitmask) mVisibilityMasks[nodeIdx] = debugResult.visibilityMask;
                 }
-                if (debugResult.success)
+                if (debugResult.success) {
                     gen.gBuffer[nodeIdx] = debugResult.voxelData;
-                else {
+                    if (debugOptions.deferProjectionMaps && debugResult.voxelData.isSolid())
+                        batch->add(gen.gBuffer[nodeIdx], debugNode.request.cell, debugNode.polygons);
+                } else {
+                    if (batch) throw std::runtime_error(debugResult.error);
                     std::cerr << "  [Analyze] ERROR: " << debugResult.error << std::endl;
                     gen.gBuffer[nodeIdx].init();
                 }
                 // Reverse BFS reaches the first leaf immediately before it starts reading children for LODs.
-                if (size_t(nodeIdx) == firstLeaf)
-                    projectLevel(gen.gBuffer, gen.mBFSOrder, gen.mOctreeNodeCounts, mMaxDepth);
+                if (batch && size_t(nodeIdx) == firstLeaf)
+                    finishProjectionLevel({&batch, 1});
                 continue;
 #if 0 // Legacy inline leaf analysis; now implemented by VoxelizationCore.
 
@@ -475,14 +475,7 @@ public:
 
 private:
     VoxelizationConfig mConfig;
-    PrimitiveProjector mProjectPrimitives;
-
-    void projectLevel(std::span<VoxelData> data, std::span<const PolygonGenerator::BFSNodeInfo> order,
-                      std::span<const uint32_t> levelCounts, uint32_t level) const {
-        if (!mProjectPrimitives) return;
-        const size_t first = std::accumulate(levelCounts.begin(), levelCounts.begin() + level, size_t(0));
-        mProjectPrimitives(data.subspan(first, levelCounts[level]), order.subspan(first, levelCounts[level]));
-    }
+    BakeProjectionFactory mMakeProjectionBatch;
     GridData mGrid;
     uint mMaxDepth = 0;
     uint mGeneratedLodLevels = 0;
@@ -1048,12 +1041,11 @@ inline bool SceneVoxelization::processDisk(
         mBaseColorTextures, mSpecularTextures, mMetallicTextures, mNormalMapTextures,
         mVisibleMaterials.empty() ? nullptr : &mVisibleMaterials,
         mVisibilityMasks.empty() ? nullptr : &mVisibilityMasks,
-        mConfig.detailedTimings, bool(mProjectPrimitives)
+        mConfig.detailedTimings, mMakeProjectionBatch
     };
     stage.next("Analyze leaves");
     AnalyzePhase::execute(mergeResult, actx, mNumThreads);
     auto& octree = *mergeResult.octree;
-    projectLevel(octree.gBuffer, octree.bfsOrder, octree.levelNodeCounts, mMaxDepth);
     stage.stop();
 
     // ---- Phase 4: Parent LOD generation ----
@@ -1102,7 +1094,6 @@ inline bool SceneVoxelization::processDisk(
                     actx,
                     mNumThreads,
                     "LOD " + std::to_string(lod));
-                projectLevel(octree.gBuffer, octree.bfsOrder, octree.levelNodeCounts, targetLevel);
             } else {
                 std::cerr << "  [LOD " << lod << "] merge produced no nodes."
                           << std::endl;

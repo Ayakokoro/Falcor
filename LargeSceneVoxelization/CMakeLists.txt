@@ -129,15 +129,16 @@ if(LSV_ENABLE_SLANG)
     endforeach()
     message(STATUS "Slang GPU projection enabled with SDK ${SLANG_ROOT}")
     target_link_libraries(LargeSceneVoxelization PRIVATE ${slang_libraries})
-    set(shader "${CMAKE_CURRENT_SOURCE_DIR}/PrimitiveProjection.cs.slang")
+    set(shaders "${CMAKE_CURRENT_SOURCE_DIR}/PrimitiveProjection.cs.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/PolygonProjection.cs.slang")
     # Also deploy shader-only edits when the executable is already up to date.
     add_custom_target(SlangProjectionRuntime
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:LargeSceneVoxelization>/shaders"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${shader}" "$<TARGET_FILE_DIR:LargeSceneVoxelization>/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${shaders} "$<TARGET_FILE_DIR:LargeSceneVoxelization>/shaders"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${slang_runtime} "$<TARGET_FILE_DIR:LargeSceneVoxelization>"
         VERBATIM)
     add_dependencies(LargeSceneVoxelization SlangProjectionRuntime)
-    install(FILES "${shader}" DESTINATION bin/shaders)
+    install(FILES ${shaders} DESTINATION bin/shaders)
     install(FILES ${slang_runtime} DESTINATION bin)
 endif()
 

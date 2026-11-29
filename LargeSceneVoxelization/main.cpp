@@ -112,7 +112,7 @@ int main(int argc, char* argv[]) {
                   << "  -r <N>            Cubic grid resolution, rounded up to a power of two (default: 512)\n"
                   << "  --min-resolution <R>  Fit the scene using R or 2R cells per axis (R must be a power of two)\n"
                   << "  -s <N>            Ray samples per octahedral direction (default: 1024)\n"
-                  << "  --projection-backend <cpu|slang>  Ellipsoid projection backend (default: cpu)\n"
+                  << "  --projection-backend <cpu|slang>  Ellipsoid and polygon projection maps (default: cpu)\n"
                   << "  -l, --lod-levels <N>  Additional coarse LOD levels (0 = leaves only)\n"
                   << "  --lod-mode <mode>     approximate or brute-force (default: approximate)\n"
                   << "  --max-polygons-per-node <N>  Per-node cap; 0 = unlimited\n"
@@ -177,10 +177,10 @@ int main(int argc, char* argv[]) {
 
     bool ok = false;
     try {
-        SceneVoxelization::PrimitiveProjector projector;
+        BakeProjectionFactory projector;
         if (useSlangProjection) {
 #if LSV_HAS_SLANG
-            projector = makeSlangProjector(sampleFrequency);
+            projector = SlangBakeProjection::makeFactory(std::max(1u, sampleFrequency));
 #else
             throw std::runtime_error("Slang projection is unavailable in this build. Rebuild with LSV_ENABLE_SLANG=ON and the Slang SDK.");
 #endif

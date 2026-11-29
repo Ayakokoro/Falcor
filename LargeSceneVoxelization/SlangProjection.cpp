@@ -3,6 +3,7 @@
 #include <slang-gfx.h>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -45,7 +46,8 @@ std::filesystem::path defaultShaderPath() {
     return std::filesystem::path(executable).parent_path() / "shaders" / "PrimitiveProjection.cs.slang";
 }
 
-ComPtr<gfx::IPipelineState> loadPipeline(gfx::IDevice* device, const std::filesystem::path& shaderPath) {
+ComPtr<gfx::IPipelineState> loadPipeline(gfx::IDevice* device, const std::filesystem::path& shaderPath,
+                                         const char* moduleName) {
     std::ifstream file(shaderPath, std::ios::binary);
     if (!file) throw std::runtime_error("Cannot open Slang projection shader: " + shaderPath.string());
     std::ostringstream source;
@@ -53,7 +55,7 @@ ComPtr<gfx::IPipelineState> loadPipeline(gfx::IDevice* device, const std::filesy
     ComPtr<slang::ISession> session;
     check(device->getSlangSession(session.writeRef()), "get compiler session");
     ComPtr<slang::IBlob> diagnostics;
-    auto* module = session->loadModuleFromSourceString("lsv_projection", shaderPath.string().c_str(),
+    auto* module = session->loadModuleFromSourceString(moduleName, shaderPath.string().c_str(),
                                                        source.str().c_str(), diagnostics.writeRef());
     if (!module) check(SLANG_FAIL, "compile projection shader", diagnostics);
 
@@ -108,18 +110,42 @@ gfx::ShaderOffset field(gfx::IShaderObject* parent, const char* name) {
     offset.bindingRangeIndex = static_cast<gfx::GfxIndex>(layout->getFieldBindingRangeOffset(index));
     return offset;
 }
+
+struct BatchInput {
+    ComPtr<gfx::IBufferResource> upload, buffer;
+    ComPtr<gfx::IResourceView> view;
+};
+
+BatchInput makeInput(gfx::IDevice* device, size_t count, size_t stride) {
+    BatchInput input;
+    input.upload = makeBuffer(device, count * stride, 0, gfx::MemoryType::Upload,
+                              ResourceState::CopySource, ResourceState::CopySource);
+    input.buffer = makeBuffer(device, count * stride, stride, gfx::MemoryType::DeviceLocal,
+                              ResourceState::CopyDestination, {ResourceState::CopyDestination, ResourceState::ShaderResource});
+    input.view = makeView(device, input.buffer, gfx::IResourceView::Type::ShaderResource);
+    return input;
+}
+
+struct InputBinding {
+    const char* name;
+    const BatchInput& input;
+    std::span<const std::byte> bytes;
+};
 } // namespace
 
 struct SlangProjection::Impl {
     ComPtr<gfx::IDevice> device;
     ComPtr<gfx::ICommandQueue> queue;
     ComPtr<gfx::ITransientResourceHeap> heap;
-    ComPtr<gfx::IPipelineState> pipeline;
-    ComPtr<gfx::IBufferResource> upload, inputs, output, readback;
-    ComPtr<gfx::IResourceView> inputView, outputView;
+    ComPtr<gfx::IPipelineState> primitivePipeline, polygonPipeline;
+    BatchInput nodes, ranges, polygons;
+    ComPtr<gfx::IBufferResource> output, readback;
+    ComPtr<gfx::IResourceView> outputView;
+    std::filesystem::path polygonShaderPath;
     uint32_t sampleFrequency;
 
-    Impl(uint32_t frequency, const std::filesystem::path& shaderPath) : sampleFrequency(frequency) {
+    Impl(uint32_t frequency, const std::filesystem::path& shaderPath)
+        : polygonShaderPath(shaderPath.parent_path() / "PolygonProjection.cs.slang"), sampleFrequency(frequency) {
         gfx::IDevice::Desc desc{};
 #ifdef _WIN32
         desc.deviceType = gfx::DeviceType::DirectX12;
@@ -127,62 +153,72 @@ struct SlangProjection::Impl {
         desc.deviceType = gfx::DeviceType::Vulkan;
 #endif
         check(gfx::gfxCreateDevice(&desc, device.writeRef()), "create GPU device");
-        pipeline = loadPipeline(device, shaderPath);
+        primitivePipeline = loadPipeline(device, shaderPath, "lsv_primitive_projection");
         gfx::ICommandQueue::Desc queueDesc{gfx::ICommandQueue::QueueType::Graphics};
         check(device->createCommandQueue(queueDesc, queue.writeRef()), "create compute queue");
         gfx::ITransientResourceHeap::Desc heapDesc{};
         heapDesc.constantBufferSize = 4096;
         check(device->createTransientResourceHeap(heapDesc, heap.writeRef()), "create command heap");
 
-        constexpr size_t inputBytes = batchCapacity * sizeof(SlangProjectionInput);
-        constexpr size_t outputBytes = batchCapacity * sizeof(std::array<float, 16>);
-        upload = makeBuffer(device, inputBytes, 0, gfx::MemoryType::Upload,
-                            ResourceState::CopySource, ResourceState::CopySource);
-        inputs = makeBuffer(device, inputBytes, sizeof(SlangProjectionInput), gfx::MemoryType::DeviceLocal,
-                            ResourceState::CopyDestination, {ResourceState::CopyDestination, ResourceState::ShaderResource});
+        nodes = makeInput(device, batchCapacity, sizeof(SlangProjectionInput));
+        constexpr size_t outputBytes = batchCapacity * sizeof(SlangPolygonResult);
         output = makeBuffer(device, outputBytes, sizeof(float), gfx::MemoryType::DeviceLocal,
                             ResourceState::UnorderedAccess, {ResourceState::UnorderedAccess, ResourceState::CopySource});
         readback = makeBuffer(device, outputBytes, 0, gfx::MemoryType::ReadBack,
                               ResourceState::CopyDestination, ResourceState::CopyDestination);
-        inputView = makeView(device, inputs, gfx::IResourceView::Type::ShaderResource);
         outputView = makeView(device, output, gfx::IResourceView::Type::UnorderedAccess);
         const auto& info = device->getDeviceInfo();
         std::cout << "[Slang projection] " << info.apiName << " / " << info.adapterName
-                  << ", batch capacity " << batchCapacity << " nodes" << std::endl;
+                  << ", batch capacity " << batchCapacity << " nodes / " << polygonCapacity << " polygons" << std::endl;
     }
 
-    void compute(std::span<const SlangProjectionInput> nodes, std::span<std::array<float, 16>> results) {
-        gfx::MemoryRange empty{0, 0}, sourceRange{0, nodes.size_bytes()}, resultRange{0, results.size_bytes()};
+    void preparePolygonPipeline() {
+        if (polygonPipeline) return;
+        ranges = makeInput(device, batchCapacity, sizeof(SlangPolygonRange));
+        polygons = makeInput(device, polygonCapacity, sizeof(SlangPolygonInput));
+        polygonPipeline = loadPipeline(device, polygonShaderPath, "lsv_polygon_projection");
+    }
+
+    void dispatch(gfx::IPipelineState* pipeline, uint32_t count, std::initializer_list<InputBinding> inputs,
+                  std::span<std::byte> results) {
+        gfx::MemoryRange empty{0, 0}, resultRange{0, results.size()};
         void* mapped = nullptr;
-        check(upload->map(&empty, &mapped), "map upload buffer");
-        std::memcpy(mapped, nodes.data(), nodes.size_bytes());
-        check(upload->unmap(&sourceRange), "unmap upload buffer");
 
         ComPtr<gfx::ICommandBuffer> commands;
         check(heap->createCommandBuffer(commands.writeRef()), "record batch");
         auto* copy = commands->encodeResourceCommands();
-        copy->copyBuffer(inputs, 0, upload, 0, nodes.size_bytes());
-        copy->bufferBarrier(inputs, ResourceState::CopyDestination, ResourceState::ShaderResource);
+        for (const auto& [name, input, bytes] : inputs) {
+            if (!bytes.empty()) {
+                gfx::MemoryRange sourceRange{0, bytes.size()};
+                check(input.upload->map(&empty, &mapped), "map upload buffer");
+                std::memcpy(mapped, bytes.data(), bytes.size());
+                check(input.upload->unmap(&sourceRange), "unmap upload buffer");
+                copy->copyBuffer(input.buffer, 0, input.upload, 0, bytes.size());
+            }
+            copy->bufferBarrier(input.buffer, ResourceState::CopyDestination, ResourceState::ShaderResource);
+        }
         copy->endEncoding();
 
         auto* compute = commands->encodeComputeCommands();
         gfx::IShaderObject* root = nullptr;
         check(compute->bindPipeline(pipeline, &root), "bind compute pipeline");
-        check(root->setResource(field(root, "nodes"), inputView), "bind nodes");
+        for (const auto& binding : inputs)
+            check(root->setResource(field(root, binding.name), binding.input.view), "bind projection input");
         check(root->setResource(field(root, "coefficients"), outputView), "bind coefficients");
         ComPtr<gfx::IShaderObject> params;
         check(root->getObject(field(root, "params"), params.writeRef()), "bind batch parameters");
-        const uint32_t count = static_cast<uint32_t>(nodes.size());
         check(params->setData(field(params, "nodeCount"), &count, sizeof(count)), "bind node count");
-        check(params->setData(field(params, "sampleFrequency"), &sampleFrequency, sizeof(sampleFrequency)), "bind sample count");
+        if (pipeline == primitivePipeline.get())
+            check(params->setData(field(params, "sampleFrequency"), &sampleFrequency, sizeof(sampleFrequency)), "bind sample count");
         check(compute->dispatchCompute(16, count, 1), "dispatch projection shader");
         compute->endEncoding();
 
         copy = commands->encodeResourceCommands();
         copy->bufferBarrier(output, ResourceState::UnorderedAccess, ResourceState::CopySource);
-        copy->copyBuffer(readback, 0, output, 0, results.size_bytes());
+        copy->copyBuffer(readback, 0, output, 0, results.size());
         copy->bufferBarrier(output, ResourceState::CopySource, ResourceState::UnorderedAccess);
-        copy->bufferBarrier(inputs, ResourceState::ShaderResource, ResourceState::CopyDestination);
+        for (const auto& binding : inputs)
+            copy->bufferBarrier(binding.input.buffer, ResourceState::ShaderResource, ResourceState::CopyDestination);
         copy->endEncoding();
         commands->close();
         queue->executeCommandBuffer(commands);
@@ -190,7 +226,7 @@ struct SlangProjection::Impl {
         // Wait for the compute and readback copy before recycling command descriptors and batch buffers.
         check(heap->synchronizeAndReset(), "wait for batch");
         check(readback->map(&resultRange, &mapped), "map results");
-        std::memcpy(results.data(), mapped, results.size_bytes());
+        std::memcpy(results.data(), mapped, results.size());
         check(readback->unmap(&empty), "unmap results");
     }
 };
@@ -205,5 +241,26 @@ SlangProjection::~SlangProjection() = default;
 void SlangProjection::compute(std::span<const SlangProjectionInput> nodes, std::span<std::array<float, 16>> results) {
     if (nodes.size() > batchCapacity || nodes.size() != results.size())
         throw std::invalid_argument("Invalid Slang projection batch size");
-    if (!nodes.empty()) mImpl->compute(nodes, results);
+    if (!nodes.empty())
+        mImpl->dispatch(mImpl->primitivePipeline, static_cast<uint32_t>(nodes.size()),
+                        {{"nodes", mImpl->nodes, std::as_bytes(nodes)}}, std::as_writable_bytes(results));
+}
+
+void SlangProjection::computePolygons(std::span<const SlangPolygonRange> ranges,
+                                      std::span<const SlangPolygonInput> polygons, std::span<SlangPolygonResult> results) {
+    if (ranges.size() > batchCapacity || ranges.size() != results.size() || polygons.size() > polygonCapacity)
+        throw std::invalid_argument("Invalid Slang polygon batch size");
+    for (const auto& range : ranges) {
+        if (range.offset > polygons.size() || range.count > polygons.size() - range.offset)
+            throw std::invalid_argument("Invalid Slang polygon range");
+    }
+    for (const auto& polygon : polygons) {
+        if (polygon.vertexCount < 3 || polygon.vertexCount > 6)
+            throw std::invalid_argument("Invalid Slang polygon vertex count");
+    }
+    if (ranges.empty()) return;
+    mImpl->preparePolygonPipeline();
+    mImpl->dispatch(mImpl->polygonPipeline, static_cast<uint32_t>(ranges.size()),
+                    {{"ranges", mImpl->ranges, std::as_bytes(ranges)}, {"polygons", mImpl->polygons, std::as_bytes(polygons)}},
+                    std::as_writable_bytes(results));
 }

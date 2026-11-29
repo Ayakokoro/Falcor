@@ -1415,11 +1415,8 @@ AnalysisResult analyzeNode(const NodeData& node,
         result.voxelData.ellipsoid.fit(node.polygons, range);
         timer.stop();
 
-        computeOctahedralProjectionAreas(
-            result.voxelData,
-            range,
-            node.polygons,
-            std::max(1u, options.sampleFrequency), timings, options.deferPrimitiveProjection);
+        if (!options.deferProjectionMaps)
+            computeOctahedralProjectionAreas(result.voxelData, range, node.polygons, options.sampleFrequency, timings);
     }
 
     if (options.computeProjectionValidation)
