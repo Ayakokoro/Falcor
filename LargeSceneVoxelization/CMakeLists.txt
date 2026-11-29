@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(LargeSceneVoxelization
-    DESCRIPTION "Large-scene voxelization with optional GPU projection"
+    DESCRIPTION "Large-scene voxelization with optional GPU baking"
     LANGUAGES CXX
 )
 
@@ -102,7 +102,7 @@ set(slang_default OFF)
 if(EXISTS "${SLANG_ROOT}/include/slang-gfx.h")
     set(slang_default ON)
 endif()
-option(LSV_ENABLE_SLANG "Build the Slang GPU projection backend" ${slang_default})
+option(LSV_ENABLE_SLANG "Build the Slang GPU baking backend" ${slang_default})
 target_compile_definitions(LargeSceneVoxelization PRIVATE LSV_HAS_SLANG=$<BOOL:${LSV_ENABLE_SLANG}>)
 if(LSV_ENABLE_SLANG)
     target_sources(LargeSceneVoxelization PRIVATE SlangProjection.cpp)
@@ -124,13 +124,17 @@ if(LSV_ENABLE_SLANG)
     endif()
     foreach(file IN ITEMS "${SLANG_ROOT}/include/slang-gfx.h" ${slang_libraries} ${slang_runtime})
         if(NOT EXISTS "${file}")
-            message(FATAL_ERROR "Missing Slang projection dependency: ${file}. Check SLANG_ROOT or configure with -DLSV_ENABLE_SLANG=OFF.")
+            message(FATAL_ERROR "Missing Slang GPU dependency: ${file}. Check SLANG_ROOT or configure with -DLSV_ENABLE_SLANG=OFF.")
         endif()
     endforeach()
-    message(STATUS "Slang GPU projection enabled with SDK ${SLANG_ROOT}")
+    message(STATUS "Slang GPU baking enabled with SDK ${SLANG_ROOT}")
     target_link_libraries(LargeSceneVoxelization PRIVATE ${slang_libraries})
-    set(shaders "${CMAKE_CURRENT_SOURCE_DIR}/PrimitiveProjection.cs.slang"
-                "${CMAKE_CURRENT_SOURCE_DIR}/PolygonProjection.cs.slang")
+    set(shaders "${CMAKE_CURRENT_SOURCE_DIR}/TriangleClip.cs.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/PrimitiveProjection.cs.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/PolygonProjection.cs.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/VisibleMaterial.cs.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/VisibilityMask.cs.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/VisibleBakeShared.slang")
     # Also deploy shader-only edits when the executable is already up to date.
     add_custom_target(SlangProjectionRuntime
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:LargeSceneVoxelization>/shaders"
@@ -202,8 +206,11 @@ if(BUILD_TESTING)
     add_test(NAME InspectorUnit COMMAND InspectorTests)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        option(LSV_TEST_SLANG_GPU "Run the projection integration test on a physical GPU" OFF)
+        option(LSV_TEST_SLANG_GPU "Run the Slang integration tests on a physical GPU" OFF)
         if(LSV_ENABLE_SLANG AND LSV_TEST_SLANG_GPU)
+            add_test(NAME SlangClipPipeline
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_slang_clip.py
+                    $<TARGET_FILE:LargeSceneVoxelization> ${CMAKE_CURRENT_BINARY_DIR}/slang-clip-pipeline)
             add_test(NAME SlangProjectionPipeline
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_slang_projection.py
                     $<TARGET_FILE:LargeSceneVoxelization> ${CMAKE_CURRENT_BINARY_DIR}/slang-projection-pipeline)

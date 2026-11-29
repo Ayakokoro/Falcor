@@ -93,6 +93,16 @@ struct Stats {
 };
 
 // Per-node deterministic PRNG; no shared state or dependence on worker order.
+inline uint32_t nodeSeed(const int3& cell, uint32_t level) {
+    return uint32_t(cell.x) * 0x8da6b343u ^ uint32_t(cell.y) * 0xd8163841u ^
+           uint32_t(cell.z) * 0xcb1ab31fu ^ level * 0x9e3779b9u;
+}
+
+inline bool sourceOrder(const TriangleRef& x, const TriangleRef& y) {
+    return std::tie(x.instanceIdx, x.meshID, x.triangleID, x.materialID) <
+           std::tie(y.instanceIdx, y.meshID, y.triangleID, y.materialID);
+}
+
 struct Random {
     uint32_t state;
     explicit Random(uint32_t seed) : state(seed) {}
@@ -152,10 +162,7 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
     for (uint32_t p = 0; p < polygons.size(); ++p)
         if (eligible[p]) candidates.push_back(p);
     std::stable_sort(candidates.begin(), candidates.end(), [&](uint32_t a, uint32_t b) {
-        const auto& x = polygons[a].triRef;
-        const auto& y = polygons[b].triRef;
-        return std::tie(x.instanceIdx, x.meshID, x.triangleID, x.materialID) <
-               std::tie(y.instanceIdx, y.meshID, y.triangleID, y.materialID);
+        return sourceOrder(polygons[a].triRef, polygons[b].triRef);
     });
 
     const float3 center = float3(range.cellInt) + float3(0.5f);

@@ -4,6 +4,20 @@
 #include "VisibleMaterialFile.h"
 #include "BakeTiming.h"
 
+// Assign the two hemispheres and accumulate their principal view normals in polygon order.
+inline uint32_t accumulateVisibleView(const VisibleABSDFInput& input, float3* normalSum, float* normalArea,
+                                      float& totalArea) {
+    const uint32_t k0 = VisibleNormalIndex8(input.normal);
+    const uint32_t k1 = VisibleNormalIndex8(-input.normal);
+    const float area = input.area;
+    totalArea += area;
+    normalSum[k0] += area * input.normal;
+    normalArea[k0] += area;
+    normalSum[k1] += area * (-input.normal);
+    normalArea[k1] += area;
+    return k0 | (k1 << 4);
+}
+
 // Geometry is normalized to the selected node, just like the existing area baker.
 inline VisibleMaterialFile::Data bakeVisibleMaterial(
     const std::vector<VisibleABSDFInput>& materialSamples,
@@ -20,16 +34,7 @@ inline VisibleMaterialFile::Data bakeVisibleMaterial(
     float mainNormalArea[VISIBLE_LOBE_COUNT] = {};
 
     for (const auto& input : materialSamples) {
-        uint32_t k0 = VisibleNormalIndex8(input.normal);
-        uint32_t k1 = VisibleNormalIndex8(-input.normal);
-        lobePairs.push_back(k0 | (k1 << 4));
-
-        float area = input.area;
-        material.area += area;
-        mainNormalSum[k0] += area * input.normal;
-        mainNormalArea[k0] += area;
-        mainNormalSum[k1] += area * (-input.normal);
-        mainNormalArea[k1] += area;
+        lobePairs.push_back(accumulateVisibleView(input, mainNormalSum, mainNormalArea, material.area));
     }
 
     float3 mainDirections[VISIBLE_LOBE_COUNT] = {};
@@ -110,8 +115,7 @@ inline VisibleMaterialFile::Data bakeVisibleMaterial(
     if (visibilityMask) {
         // Finish material fitting before reusing its maps. Every octree level
         // samples its own clipped polygons; child bit identities cannot merge.
-        const uint32_t seed = uint32_t(cellInt.x) * 0x8da6b343u ^ uint32_t(cellInt.y) * 0xd8163841u ^
-                              uint32_t(cellInt.z) * 0xcb1ab31fu ^ level * 0x9e3779b9u;
+        const uint32_t seed = VisibilityMaskBake::nodeSeed(cellInt, level);
         VisibilityMaskBake::Stats stats;
         *visibilityMask = VisibilityMaskBake::bake(material, range, nodePolys, lobePairs, scratch, seed, stats, timings);
         if (timings) {

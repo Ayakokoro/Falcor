@@ -1400,7 +1400,9 @@ AnalysisResult analyzeNode(const NodeData& node,
     result.voxelData.ABSDF.normalizeSelf();
     timer.stop();
 
-    if (options.visibleMaterial || options.visibilityBitmask)
+    if (options.deferVisibleMaterial && result.voxelData.isSolid())
+        result.deferredMaterialInputs = std::move(visibleInputs);
+    else if (options.visibleMaterial || options.visibilityBitmask)
     {
         // One reusable arena per analysis worker, allocated only in the opt-in path.
         thread_local VisibilityMaskBake::ProjectionMaps scratch;

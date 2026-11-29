@@ -1,5 +1,6 @@
 #include "SceneVoxelization.h"
 #if LSV_HAS_SLANG
+#include "SlangBakeClip.h"
 #include "SlangBakeProjection.h"
 #endif
 #include <charconv>
@@ -28,6 +29,7 @@ int main(int argc, char* argv[]) {
     bool visibilityBitmask = false;
     bool detailedTimings = false;
     bool useSlangProjection = false;
+    bool useSlangClip = false;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -52,13 +54,14 @@ int main(int argc, char* argv[]) {
                 resolution = n;
                 hasCubicResolution = true;
             }
-        } else if (arg == "--projection-backend") {
+        } else if (arg == "--projection-backend" || arg == "--clip-backend") {
             const std::string_view backend = i + 1 < argc ? argv[++i] : "";
             if (backend != "cpu" && backend != "slang") {
-                std::cerr << "--projection-backend requires cpu or slang.\n";
+                std::cerr << arg << " requires cpu or slang.\n";
                 return 1;
             }
-            useSlangProjection = backend == "slang";
+            if (arg == "--clip-backend") useSlangClip = backend == "slang";
+            else useSlangProjection = backend == "slang";
         } else if (arg == "-s" && i + 1 < argc) {
             sampleFrequency = (uint32_t)std::stoul(argv[++i]);
         } else if ((arg == "-l" || arg == "--lod-levels") && i + 1 < argc) {
@@ -112,7 +115,8 @@ int main(int argc, char* argv[]) {
                   << "  -r <N>            Cubic grid resolution, rounded up to a power of two (default: 512)\n"
                   << "  --min-resolution <R>  Fit the scene using R or 2R cells per axis (R must be a power of two)\n"
                   << "  -s <N>            Ray samples per octahedral direction (default: 1024)\n"
-                  << "  --projection-backend <cpu|slang>  Ellipsoid and polygon projection maps (default: cpu)\n"
+                  << "  --clip-backend <cpu|slang>  Clip triangles at the leaf and exact LOD levels (default: cpu)\n"
+                  << "  --projection-backend <cpu|slang>  Projection maps, visible materials and visibility masks (default: cpu)\n"
                   << "  -l, --lod-levels <N>  Additional coarse LOD levels (0 = leaves only)\n"
                   << "  --lod-mode <mode>     approximate or brute-force (default: approximate)\n"
                   << "  --max-polygons-per-node <N>  Per-node cap; 0 = unlimited\n"
@@ -156,6 +160,7 @@ int main(int argc, char* argv[]) {
     else
         std::cout << "  Resolution:  " << resolution << std::endl;
     std::cout << "  Samples:     " << sampleFrequency << std::endl;
+    std::cout << "  Clip:        " << (useSlangClip ? "slang" : "cpu") << std::endl;
     std::cout << "  Projection:  " << (useSlangProjection ? "slang" : "cpu") << std::endl;
     std::cout << "  Octa SPP:    " << OCTA_SAMPLES_PER_TEXEL << std::endl;
     std::cout << "  LOD levels:  " << lodLevels << std::endl;
@@ -178,14 +183,19 @@ int main(int argc, char* argv[]) {
     bool ok = false;
     try {
         BakeProjectionFactory projector;
-        if (useSlangProjection) {
+        ClipPhase::ClipBackend clipper;
+        if (useSlangProjection || useSlangClip) {
 #if LSV_HAS_SLANG
-            projector = SlangBakeProjection::makeFactory(std::max(1u, sampleFrequency));
+            auto device = std::make_shared<SlangProjection>(std::max(1u, sampleFrequency));
+            if (useSlangProjection) projector = SlangBakeProjection::makeFactory(device, visibilityBitmask);
+            if (useSlangClip) clipper = SlangBakeClip::makeBackend(device);
 #else
+            if (useSlangClip)
+                throw std::runtime_error("Slang clipping is unavailable in this build. Rebuild with LSV_ENABLE_SLANG=ON and the Slang SDK.");
             throw std::runtime_error("Slang projection is unavailable in this build. Rebuild with LSV_ENABLE_SLANG=ON and the Slang SDK.");
 #endif
         }
-        SceneVoxelization voxelizer(config, std::move(projector));
+        SceneVoxelization voxelizer(config, std::move(projector), std::move(clipper));
         voxelizer.setTmpDir(tmpDir);
         voxelizer.setNumThreads(numThreads);
         voxelizer.setKeepTemp(keepTemp);

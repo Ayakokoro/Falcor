@@ -7,6 +7,7 @@
 #include "TextureSampler.h"
 #include "VoxelData.h"
 #include "VisibleMaterialFile.h"
+#include "VisibleABSDF.h"
 #include "BakeTiming.h"
 
 #include <array>
@@ -85,7 +86,8 @@ struct AnalysisOptions
     bool computeSplittingError = false;
     bool computeNdf = false;
     BakeTiming::Worker* timings = nullptr; // Optional caller-owned, per-worker statistics.
-    bool deferProjectionMaps = false; // A bake worker fills all three maps before parent aggregation.
+    bool deferProjectionMaps = false;
+    bool deferVisibleMaterial = false; // Return material inputs for batch fitting and optional mask baking.
 };
 
 struct ProjectionValidation
@@ -124,6 +126,7 @@ struct AnalysisResult
     VoxelData voxelData;
     VisibleMaterialFile::Data visibleMaterial;
     VisibilityMask::Data visibilityMask;
+    std::vector<VisibleABSDFInput> deferredMaterialInputs; // Filled only for solid nodes in a GPU batch.
     std::vector<ProjectionValidation> projectionValidation;
     std::array<FunctionMap, 3> projectionMaps;
     // R: direct-geometry MC reference; G: selected baked surface response;

@@ -10,6 +10,7 @@
 #include "PolygonGenerator.h"
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <thread>
 #include <vector>
 #include <atomic>
@@ -18,6 +19,10 @@
 #include <string>
 
 namespace ClipPhase {
+
+using PolygonSink = std::function<void(const int3&, const Polygon&)>;
+using ClipBackend = std::function<void(const InstancedScene&, const GridData&, uint32_t maxDepth,
+                                       uint32_t targetLevel, uint32_t partitions, const PolygonSink&)>;
 
 struct ClipResult {
     std::vector<std::filesystem::path> shardFiles;
@@ -43,6 +48,20 @@ static inline float3 transformNormal(const float3& localNormal, const glm::mat4&
     glm::mat3 rot(worldM);
     glm::vec3 wn = rot * glm::vec3(localNormal.x, localNormal.y, localNormal.z);
     return safeNormalize(float3(wn.x, wn.y, wn.z));
+}
+
+inline Triangle makeTriangle(const MeshGeometry& mesh, const glm::mat4& worldM, uint32_t localTid,
+                             const float3& gridMin, const float3& invVoxelSize) {
+    Triangle tri;
+    const uint3 indices = mesh.triangles[localTid];
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto idx = indices[i];
+        tri.vertices[i] = localToVoxel(mesh.positions[idx], worldM, gridMin, invVoxelSize);
+        tri.uvs[i] = mesh.texCoords[idx];
+        tri.normals[i] = transformNormal(mesh.normals[idx], worldM);
+    }
+    tri.buildTBN();
+    return tri;
 }
 
 // ---- Recursive hierarchical clip, writes one selected tree level ----
@@ -160,19 +179,7 @@ static void clipWorker(
         uint32_t matID = mesh.materialID;
 
         for (uint32_t localTid = 0; localTid < (uint32_t)mesh.triangles.size(); localTid++) {
-            uint3 idx = mesh.triangles[localTid];
-
-            Triangle tri;
-            tri.vertices[0] = localToVoxel(mesh.positions[idx.x], worldM, grid.gridMin, invVoxelSize);
-            tri.vertices[1] = localToVoxel(mesh.positions[idx.y], worldM, grid.gridMin, invVoxelSize);
-            tri.vertices[2] = localToVoxel(mesh.positions[idx.z], worldM, grid.gridMin, invVoxelSize);
-            tri.uvs[0] = mesh.texCoords[idx.x];
-            tri.uvs[1] = mesh.texCoords[idx.y];
-            tri.uvs[2] = mesh.texCoords[idx.z];
-            tri.normals[0] = transformNormal(mesh.normals[idx.x], worldM);
-            tri.normals[1] = transformNormal(mesh.normals[idx.y], worldM);
-            tri.normals[2] = transformNormal(mesh.normals[idx.z], worldM);
-            tri.buildTBN();
+            Triangle tri = makeTriangle(mesh, worldM, localTid, grid.gridMin, invVoxelSize);
 
             entryCount += clipHierarchicalToStream(
                 inst.meshID, matID, localTid, instIdx,
@@ -208,7 +215,8 @@ inline ClipResult executeLevel(
     const std::filesystem::path& tmpDir,
     uint32_t numThreads,
     const std::string& phaseName,
-    bool detailedTimings = false)
+    bool detailedTimings = false,
+    const ClipBackend& clipper = {})
 {
     namespace fs = std::filesystem;
     if (targetLevel > maxDepth) {
@@ -225,6 +233,21 @@ inline ClipResult executeLevel(
         numThreads = std::max(1u, std::thread::hardware_concurrency());
     numThreads = std::min(numThreads, numInstances);
     if (numThreads == 0) numThreads = 1;
+
+    if (clipper) {
+        const auto path = clipDir / "thread_0000.bin";
+        std::ofstream out(path, std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        PolygonSerializer::writeShardHeader(out, {});
+        uint64_t count = 0;
+        clipper(scene, grid, maxDepth, targetLevel, numThreads, [&](const int3& cell, const Polygon& polygon) {
+            PolygonSerializer::writeShardEntry(out, PolygonGenerator::makeNodeKey(targetLevel, cell), polygon);
+            ++count;
+        });
+        PolygonSerializer::patchShardEntryCount(out, count);
+        out.close();
+        return {{path}, clipDir, count, targetLevel};
+    }
 
     // Round-robin instance allocation across threads
     std::vector<std::vector<uint32_t>> assignments(numThreads);

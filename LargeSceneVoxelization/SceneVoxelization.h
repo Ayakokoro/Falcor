@@ -54,15 +54,16 @@ struct VoxelizationConfig {
 // No tile subdivision — one full octree over the scene.
 class SceneVoxelization {
 public:
-    SceneVoxelization(const VoxelizationConfig& cfg, BakeProjectionFactory projector = {})
-        : mConfig(cfg), mMakeProjectionBatch(std::move(projector)) {}
+    SceneVoxelization(const VoxelizationConfig& cfg, BakeProjectionFactory projector = {},
+                      ClipPhase::ClipBackend clipper = {})
+        : mConfig(cfg), mMakeProjectionBatch(std::move(projector)), mClipper(std::move(clipper)) {}
 
     // ---- Configuration setters for disk-backed pipeline ----
     void setTmpDir(const std::string& dir)   { mTmpDir = dir; }
     void setNumThreads(uint32_t n)          { mNumThreads = n; }
     void setKeepTemp(bool keep)             { mKeepTemp = keep; }
 
-    // Existing in-memory pipeline (unchanged)
+    // In-memory pipeline
     bool process(const std::string& fbxPath, const std::string& outputPath) {
         BakeTiming::Stage stage("Load scene");
         // ---- Phase 0: Load scene (instanced mode: unique meshes + transforms) ----
@@ -103,31 +104,30 @@ public:
 
         float3 invVoxelSize(1.0f / mGrid.voxelSize.x, 1.0f / mGrid.voxelSize.y, 1.0f / mGrid.voxelSize.z);
 
-        for (uint instIdx = 0; instIdx < (uint)scene.instances.size(); instIdx++) {
-            const MeshInstance& inst = scene.instances[instIdx];
-            const MeshGeometry& mesh = scene.meshes[inst.meshID];
-            const glm::mat4& worldM = inst.transform;
-            uint matID = mesh.materialID;
-
-            for (uint localTid = 0; localTid < (uint)mesh.triangles.size(); localTid++) {
-                uint3 idx = mesh.triangles[localTid];
-
-                Triangle tri;
-                tri.vertices[0] = localToVoxel(mesh.positions[idx.x], worldM, mGrid.gridMin, invVoxelSize);
-                tri.vertices[1] = localToVoxel(mesh.positions[idx.y], worldM, mGrid.gridMin, invVoxelSize);
-                tri.vertices[2] = localToVoxel(mesh.positions[idx.z], worldM, mGrid.gridMin, invVoxelSize);
-                tri.uvs[0] = mesh.texCoords[idx.x];
-                tri.uvs[1] = mesh.texCoords[idx.y];
-                tri.uvs[2] = mesh.texCoords[idx.z];
-                tri.normals[0] = transformNormal(mesh.normals[idx.x], worldM);
-                tri.normals[1] = transformNormal(mesh.normals[idx.y], worldM);
-                tri.normals[2] = transformNormal(mesh.normals[idx.z], worldM);
-                tri.buildTBN();
-
-                clipHierarchical(inst.meshID, matID, localTid, instIdx,
-                                tri, tri.calcAABBInt(),
-                                int3(0, 0, 0), 0, mMaxDepth, gen,
-                                mConfig.maxPolygonsPerNode);
+        if (mClipper) {
+            // BFS also retains occupied interior nodes whose children all failed
+            // the area cutoff. Test each level so these nodes survive on the GPU path.
+            for (uint level = 0; level <= mMaxDepth; ++level) {
+                mClipper(scene, mGrid, mMaxDepth, level, 1, [&](const int3& cell, const Polygon& poly) {
+                    const auto key = PolygonGenerator::makeNodeKey(level, cell);
+                    gen.mOccupiedNodes.insert(key);
+                    if (level == mMaxDepth) {
+                        auto& polys = gen.mNodePolygonMap[key];
+                        if (!mConfig.maxPolygonsPerNode || polys.size() < mConfig.maxPolygonsPerNode)
+                            polys.push_back(poly);
+                    }
+                });
+            }
+        } else {
+            for (uint instIdx = 0; instIdx < scene.instances.size(); ++instIdx) {
+                const auto& inst = scene.instances[instIdx];
+                const auto& mesh = scene.meshes[inst.meshID];
+                for (uint localTid = 0; localTid < mesh.triangles.size(); ++localTid) {
+                    Triangle tri = ClipPhase::makeTriangle(mesh, inst.transform, localTid, mGrid.gridMin, invVoxelSize);
+                    clipHierarchical(inst.meshID, mesh.materialID, localTid, instIdx,
+                                     tri, tri.calcAABBInt(), int3(0), 0, mMaxDepth, gen,
+                                     mConfig.maxPolygonsPerNode);
+                }
             }
         }
 
@@ -187,20 +187,17 @@ public:
                 debugOptions.visibilityBitmask = mConfig.visibilityBitmask;
                 debugOptions.timings = timings;
                 debugOptions.deferProjectionMaps = batch && batch->deferMaps(debugNode.polygons.size());
+                debugOptions.deferVisibleMaterial = debugOptions.deferProjectionMaps && debugOptions.visibleMaterial && batch->gpuVisible;
 
                 const auto debugResult = VoxelizationCore::analyzeNode(
                     debugNode, debugContext, debugOptions);
-                if (debugOptions.visibleMaterial) {
-                    if (!debugResult.success) throw std::runtime_error(debugResult.error);
-                    mVisibleMaterials[nodeIdx] = debugResult.visibleMaterial;
-                    if (mConfig.visibilityBitmask) mVisibilityMasks[nodeIdx] = debugResult.visibilityMask;
-                }
                 if (debugResult.success) {
-                    gen.gBuffer[nodeIdx] = debugResult.voxelData;
-                    if (debugOptions.deferProjectionMaps && debugResult.voxelData.isSolid())
-                        batch->add(gen.gBuffer[nodeIdx], debugNode.request.cell, debugNode.polygons);
+                    storeBakedNode(debugResult, gen.gBuffer[nodeIdx], debugNode,
+                                   debugOptions.visibleMaterial ? &mVisibleMaterials[nodeIdx] : nullptr,
+                                   debugOptions.visibilityBitmask ? &mVisibilityMasks[nodeIdx] : nullptr, timings,
+                                   debugOptions.deferProjectionMaps ? batch.get() : nullptr);
                 } else {
-                    if (batch) throw std::runtime_error(debugResult.error);
+                    if (batch || debugOptions.visibleMaterial) throw std::runtime_error(debugResult.error);
                     std::cerr << "  [Analyze] ERROR: " << debugResult.error << std::endl;
                     gen.gBuffer[nodeIdx].init();
                 }
@@ -476,6 +473,7 @@ public:
 private:
     VoxelizationConfig mConfig;
     BakeProjectionFactory mMakeProjectionBatch;
+    ClipPhase::ClipBackend mClipper;
     GridData mGrid;
     uint mMaxDepth = 0;
     uint mGeneratedLodLevels = 0;
@@ -1012,11 +1010,11 @@ inline bool SceneVoxelization::processDisk(
               << " additional levels, mode=" << lodModeName << std::endl;
 
     // ---- Phase 1: Multi-threaded clip → shard files ----
-    std::cout << "\n=== Phase 1: Multi-threaded Clip ===" << std::endl;
+    std::cout << "\n=== Phase 1: Clip ===" << std::endl;
     stage.next("Clip leaves");
     auto clipResult = ClipPhase::executeLevel(
         scene, mGrid, mMaxDepth, mMaxDepth,
-        mTmpDir, mNumThreads, "clip", mConfig.detailedTimings);
+        mTmpDir, mNumThreads, "clip", mConfig.detailedTimings, mClipper);
     if (clipResult.shardFiles.empty()) {
         std::cerr << "Clip phase produced no output." << std::endl;
         return false;
@@ -1072,7 +1070,7 @@ inline bool SceneVoxelization::processDisk(
             stage.next("Clip LOD " + std::to_string(lod));
             auto lodClipResult = ClipPhase::executeLevel(
                 scene, mGrid, mMaxDepth, targetLevel,
-                mTmpDir, mNumThreads, clipPhaseName, mConfig.detailedTimings);
+                mTmpDir, mNumThreads, clipPhaseName, mConfig.detailedTimings, mClipper);
 
             if (lodClipResult.shardFiles.empty()) {
                 std::cerr << "  [LOD " << lod << "] clip produced no shards."

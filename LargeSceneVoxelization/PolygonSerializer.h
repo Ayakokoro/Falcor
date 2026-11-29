@@ -5,6 +5,7 @@
 #include <ostream>
 #include <vector>
 #include <cstdint>
+#include <cstddef>
 
 namespace PolygonSerializer {
 
@@ -82,7 +83,7 @@ inline bool readShardHeader(std::istream& is, ShardHeader& hdr) {
 
 // Patch entryCount in an already-written shard header
 inline void patchShardEntryCount(std::ostream& os, uint64_t count) {
-    os.seekp(12, std::ios::beg);  // offset of entryCount in ShardHeader
+    os.seekp(offsetof(ShardHeader, entryCount), std::ios::beg);
     os.write(reinterpret_cast<const char*>(&count), sizeof(uint64_t));
 }
 

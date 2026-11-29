@@ -10,23 +10,30 @@ example use
 
 `-r N` 选择原有的立方网格。两种模式生成的 `.bin` 均可由 `RayMarchingPass` 直接读取。
 
-## 用 Slang 加速叶节点和精确 LOD 的投影面积计算
+## 用 Slang 裁剪三角形并烘焙投影、可见材质和掩码
 
 在 `LargeSceneVoxelization` 目录构建和运行：
 
 ```powershell
 cmake -S . -B build -DLSV_ENABLE_SLANG=ON
 cmake --build build --config Release --target LargeSceneVoxelization
-.\build\Release\LargeSceneVoxelization.exe "..\Scene\BoxBunny\Bunny.obj" --min-resolution 64 -s 1024 -l 1 --projection-backend slang -o ".\build\bunny-slang.bin"
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\BoxBunny\Bunny.obj" --min-resolution 64 -s 1024 -l 1 --lod-mode brute-force --clip-backend slang --projection-backend slang --visibility-bitmask -o ".\build\bunny-slang.bin"
 ```
 
-`SLANG_ROOT` 默认指向仓库的 `../external/packman/slang`。Windows 构建从同仓库的 `dxcompiler` 包部署 DXC。运行库及两个投影着色器随可执行文件部署。默认后端为 `cpu`，构建独立的 CPU 版本可设置 `-DLSV_ENABLE_SLANG=OFF`。
+`SLANG_ROOT` 默认指向仓库的 `../external/packman/slang`。Windows 构建从同仓库的 `dxcompiler` 包部署 DXC，运行库及着色器随可执行文件部署。默认后端为 `cpu`，构建独立的 CPU 版本可设置 `-DLSV_ENABLE_SLANG=OFF`。
 
-GPU 为每个实心节点计算三张各含 16 个方向系数的表。椭球投影使用 `-s` 指定的射线采样数。多边形可见投影在每个采样方向的 64 × 64 栅格上合并覆盖，同一像素只计一次。多边形总投影按面积与法线累加，保留重叠表面的贡献。CPU 负责场景加载、裁剪、椭球拟合、材质和可见性掩码。
+`--clip-backend slang` 单独启用 GPU 裁剪。CPU 将三角形变换到体素坐标，对包围盒较大的三角形先剔除空八分区。GPU 对每个候选单元沿八叉树路径执行裁剪和面积判定，返回按原绕序排列的顶点。每批最多处理 32,768 个候选，跨越多个批次的三角形会继续处理。裁剪专用的设备缓冲为 5.5 MiB，另有共 5.5 MiB 的上传和回读缓冲。场景、磁盘合并索引及分析阶段分别使用自己的内存。
 
-工作线程读入节点时就地打包。所有线程共用一套 GPU 缓冲区，每批最多容纳 1024 个节点和 16384 个裁剪后的多边形。单节点超过这项批容量时，其三张表由 CPU 完整计算。`--max-polygons-per-node` 独立控制裁剪时的多边形数量上限。近似 LOD 在本层投影结果写回后聚合子节点，精确 LOD 在每层重新投影。日志中的 `[Slang projection]` 显示设备，`[Slang]` 显示每层的 GPU 节点数、批数和 CPU 回退数。两种后端采用相同的采样约定，像素边缘和椭球表面附近可能出现浮点舍入差异。
+磁盘模式会分批写出叶层裁剪结果，`--lod-mode brute-force` 对每个请求的粗层独立裁剪。`--in-memory` 模式逐层标记占用并保存叶层多边形。两种模式都支持矩形网格，并沿用各自的面顺序及 `--max-polygons-per-node` 上限。日志中的 `[Slang clip]` 给出本层的输入三角形、候选单元、输出多边形和批次数。
 
-有物理 GPU 的机器可以在配置时加上 `-DLSV_TEST_SLANG_GPU=ON`，然后运行 `ctest --test-dir build -C Release -R SlangProjectionPipeline --output-on-failure` 对照同一场景的 CPU 与 GPU 烘焙。
+`--projection-backend slang` 独立启用 GPU 节点分析。GPU 为每个实心节点计算三张各含 16 个方向系数的表。椭球投影使用 `-s` 指定的射线采样数。多边形可见投影在每个采样方向的 64 × 64 栅格上合并覆盖，同一像素只计一次。多边形总投影按面积与法线累加，保留重叠表面的贡献。CPU 负责场景加载、纹理采样、基础 ABSDF 和椭球拟合。
+
+- 加 `--visible-material` 生成 `.bin.vmat`。GPU 对最多八个材质主方向做深度光栅化，按像素最近的多边形累加可见法线、颜色和粗糙度，再拟合方向权重。
+- 加 `--visibility-bitmask` 同时生成配对的 `.bin.vmat` 和 `.bin.vbm`。GPU 复用深度缓冲，按 16 个固定方向筛选可见面、采样表面并生成方向掩码。该内核使用双精度浮点进行面积分布采样。设备缺少双精度支持时，CPU 烘焙这两个配对文件，GPU 继续计算三张投影表。CPU 和 GPU 遵循相同的种子和样本顺序。边界像素或深度几乎相同的表面可能选中不同的多边形，影响个别材质方向或掩码位。
+
+工作线程读入节点时就地打包。所有线程共用一套 GPU 缓冲区，每批最多容纳 1024 个节点和 16384 个裁剪后的多边形。可见材质和掩码每次只保留 16 个节点的深度和面编号，共用 8 MiB 临时缓冲，整批只读回最终记录及采样统计。单节点超过多边形批容量时，该节点请求的所有输出由 CPU 完整计算。`--max-polygons-per-node` 独立控制裁剪阶段的数量上限。近似 LOD 的扩展数据覆盖叶节点，精确 LOD 逐层独立烘焙扩展数据。日志中的 `[Slang]` 显示实际处理的材质、掩码节点数，以及批数和 CPU 回退数。
+
+有物理 GPU 的机器可以在配置时加上 `-DLSV_TEST_SLANG_GPU=ON`，然后运行 `ctest --test-dir build -C Release -R Slang --output-on-failure` 对照同一场景的 CPU 与 GPU 裁剪和烘焙。
 
 ## CPU 烘焙计时
 

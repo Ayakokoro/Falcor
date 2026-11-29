@@ -72,6 +72,7 @@ inline void analyzeNode(
     options.visibilityBitmask = ctx.visibilityMasks != nullptr;
     options.timings = timings;
     options.deferProjectionMaps = batch && batch->deferMaps(nodePolys.size());
+    options.deferVisibleMaterial = options.deferProjectionMaps && options.visibleMaterial && batch->gpuVisible;
 
     const auto result = VoxelizationCore::analyzeNode(
         node, analysisContext, options);
@@ -82,11 +83,10 @@ inline void analyzeNode(
         octree.gBuffer[bfsIndex].init();
         return;
     }
-    octree.gBuffer[bfsIndex] = result.voxelData;
-    if (options.deferProjectionMaps && result.voxelData.isSolid())
-        batch->add(octree.gBuffer[bfsIndex], bfsItem.cellInt, nodePolys);
-    if (ctx.visibleMaterials) (*ctx.visibleMaterials)[bfsIndex] = result.visibleMaterial;
-    if (ctx.visibilityMasks) (*ctx.visibilityMasks)[bfsIndex] = result.visibilityMask;
+    storeBakedNode(result, octree.gBuffer[bfsIndex], node,
+                   ctx.visibleMaterials ? &(*ctx.visibleMaterials)[bfsIndex] : nullptr,
+                   ctx.visibilityMasks ? &(*ctx.visibilityMasks)[bfsIndex] : nullptr, timings,
+                   options.deferProjectionMaps ? batch : nullptr);
 }
 
 // Analyze a generic node-index file. The leaf path and every exact LOD path

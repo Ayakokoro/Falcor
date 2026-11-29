@@ -70,16 +70,64 @@ def compare_bakes(cpu_path, gpu_path, frequency, approximate):
 
 
 def bake_pair(executable, scene, root, options, threads=1):
+    sampling = {}
     for backend in ('cpu', 'slang'):
         command = [str(executable), str(scene), '--projection-backend', backend, '-t', str(threads),
                    '--tmp-dir', str(root / 'cache'), '--clean', '-o', str(root / (backend + '.bin')), *options]
         run = subprocess.run(command, cwd=root, capture_output=True, text=True, errors='replace')
         assert run.returncode == 0, run.stdout + run.stderr
-    assert '[Slang projection]' in run.stdout + run.stderr, 'GPU device was not initialized'
+        if '--timings' in options and '--visibility-bitmask' in options:
+            sampling[backend] = re.findall(r'mask candidates=(\d+), retained samples=(\d+).*?invalid lobes=(\d+)/(\d+)', run.stdout)
+    assert '[Slang device]' in run.stdout + run.stderr, 'GPU device was not initialized'
     dispatches = [(int(n), int(b), int(c)) for n, b, c in re.findall(
         r'\[Slang\] projected (\d+) nodes in (\d+) batches; (\d+) oversized nodes used CPU', run.stdout)]
     assert any(n > 0 and b > 0 for n, b, _ in dispatches), 'No GPU batches reported: ' + run.stdout
+    visible = [(int(n), int(m), int(b)) for n, m, b in re.findall(
+        r'\[Slang\] visible materials=(\d+), visibility masks=(\d+), visibility batches=(\d+)', run.stdout)]
+    with_masks = '--visibility-bitmask' in options
+    if with_masks and 'GPU lacks FP64' in run.stdout:
+        assert not visible
+    elif with_masks or '--visible-material' in options:
+        assert visible == [
+            (n, n if with_masks else 0, b) for n, b, _ in dispatches if n], (visible, dispatches)
+    else:
+        assert not visible
+    if sampling:
+        assert sampling['cpu'] == sampling['slang'] and any(int(s[1]) for s in sampling['slang']), sampling
     return dispatches
+
+
+def compare_extensions(root, lods, with_masks):
+    # Each backend fingerprints its own legacy file and mask. Compare decoded
+    # records, allowing roundoff in the parallel reduction of visible texels.
+    cpu, cpu_masks = extension(root / 'cpu.bin', lods, with_masks)
+    gpu, gpu_masks = extension(root / 'slang.bin', lods, with_masks)
+    record = struct.Struct('<89fI')
+    for node, (ref, actual) in enumerate(zip(record.iter_unpack(cpu), record.iter_unpack(gpu))):
+        assert ref[-2:] == actual[-2:], ('surface area or baked flag', node)
+        for field in range(88):
+            assert math.isclose(ref[field], actual[field], abs_tol=5e-5, rel_tol=1e-5), (
+                'visible lobe', node, field, ref[field], actual[field])
+    assert cpu_masks == gpu_masks, 'Visibility sample identity or occlusion changed on the fixture'
+
+
+def check_layered_material(executable, root):
+    # The two parallel surfaces share one voxel, with a different color nearest
+    # to each principal view. Occlusion also leaves a mix of clear and set bits.
+    (root / 'layers.mtl').write_text(
+        'newmtl red\nKd 1 0 0\nnewmtl blue\nKd 0 0 1\n', encoding='ascii')
+    scene = root / 'layers.obj'
+    scene.write_text('mtllib layers.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\n'
+                     'v 0 0 0.125\nv 1 0 0.125\nv 0 1 0.125\n'
+                     'usemtl red\nf 1 2 3\nusemtl blue\nf 4 5 6\n', encoding='ascii')
+    bake_pair(executable, scene, root, ['-r', '1', '-s', '64', '-l', '0', '--visibility-bitmask', '--timings'])
+    compare_extensions(root, 0, True)
+    material, masks = extension(root / 'slang.bin', 0)
+    lobes = [struct.unpack_from('<11f', material, i * 44) for i in range(8)]
+    front, = [l for l in lobes if l[0] > 0 and l[3] > 0.99]
+    back, = [l for l in lobes if l[0] > 0 and l[3] < -0.99]
+    assert front[7] > front[5] and back[5] > back[7], 'Front/back material ownership changed'
+    assert any(0 < w < 0xffffffff for w in struct.unpack_from('<16I', masks))
 
 
 def check_oversized_node(executable, root):
@@ -88,7 +136,7 @@ def check_oversized_node(executable, root):
     scene = root / 'oversized.obj'
     scene.write_text('v 0 0 0\nv 0.13 0 0\nv 0 0.11 0.02\nv 0.94 1 1\nv 1 0.93 1\nv 1 1 0.91\n'
                      + 'f 1 2 3\n' * 16385 + 'f 4 5 6\n', encoding='ascii')
-    dispatches = bake_pair(executable, scene, root, ['-r', '2', '-s', '256', '-l', '0'])
+    dispatches = bake_pair(executable, scene, root, ['-r', '2', '-s', '256', '-l', '0', '--visibility-bitmask'])
     assert dispatches == [(1, 1, 1)], dispatches
     cpu, nodes, _, _, _, start = legacy(root / 'cpu.bin')
     gpu = legacy(root / 'slang.bin')[0]
@@ -98,6 +146,11 @@ def check_oversized_node(executable, root):
     for offset in (228, 292, 356):
         assert max(struct.unpack_from('<16f', cpu, dense + offset)) > 0
     assert cpu[dense:dense + 420] == gpu[dense:dense + 420], 'Oversized voxel differs from its CPU bake'
+    index = (dense - start) // 420
+    cpu_material, cpu_masks = extension(root / 'cpu.bin', 0)
+    gpu_material, gpu_masks = extension(root / 'slang.bin', 0)
+    for ref, actual, stride in ((cpu_material, gpu_material, 360), (cpu_masks, gpu_masks, 68)):
+        assert ref[index*stride:(index+1)*stride] == actual[index*stride:(index+1)*stride]
     print('oversized.obj: 1 CPU fallback and 1 GPU node, fallback record is bit-exact')
 
 
@@ -110,23 +163,27 @@ def main():
     with scratch_directory(work) as root:
         # 67 samples also exercises a partially filled sampling workgroup.
         frequency = 67
-        for mode, extra in [('approximate', []), ('brute-force', []), ('approximate', ['--in-memory'])]:
+        for mode, extra in [('approximate', []), ('approximate', ['--in-memory']), ('brute-force', [])]:
             # Multiple workers share the GPU queue and flush their own partial batches.
             resolution = 32 if mode == 'approximate' and not extra else 8
             options = ['--min-resolution', str(resolution), '-s', str(frequency), '-l', '1', '--lod-mode', mode, *extra]
             if mode == 'brute-force':
                 options.append('--visibility-bitmask')
+            elif extra:
+                options.append('--visible-material')
             dispatches = bake_pair(executable, scene, root, options, threads=2 if resolution == 32 else 1)
             if resolution == 32 and len(sys.argv) == 3:
                 assert any(b > 1 for _, b, _ in dispatches), 'Expected a multi-batch scene'
             leaves, errors = compare_bakes(root / 'cpu.bin', root / 'slang.bin', frequency, mode == 'approximate')
             if mode == 'brute-force':
-                # Validate each sidecar fingerprint against the corresponding .bin,
-                # then compare the material and visibility payloads.
-                assert extension(root / 'cpu.bin', 1) == extension(root / 'slang.bin', 1)
+                compare_extensions(root, 1, True)
+            elif extra:
+                compare_extensions(root, 0, False)
+                assert not (root / 'slang.bin.vbm').exists()
             pipeline = 'memory' if extra else 'disk'
             summary = ', '.join(f'{name}={value:.8g}' for name, value in errors.items())
             print(f'{scene.name} {pipeline} {mode}: {leaves} leaves, max leaf error {summary}')
+        check_layered_material(executable, root)
         check_oversized_node(executable, root)
 
 
