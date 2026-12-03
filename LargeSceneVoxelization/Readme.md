@@ -139,6 +139,10 @@ createPass("RayMarchingPass", {
 })
 ```
 
+**Draw Mode → Coverage**（脚本 `drawMode=6`）直接输出体素在黑色背景上的线性灰度覆盖率。保持 **Check Ellipsoid**、**Check Coverage** 开启，并将 **Coverage Blend** 设为 0，可查看烘焙的原始方向覆盖率。沿同一条相机射线依次命中覆盖率为 `cᵢ` 的节点时，输出为 `1 − ∏(1 − cᵢ)`。该模式独立于反射次数、直穿轮盘赌和透过阈值。
+保持 **Check Ellipsoid** 开启并关闭 **Check Coverage**，即可查看完全不透明的椭球轮廓。导出像素覆盖率时固定相机，将 `RayMarchingPass.color` 直接接到 `AccumulatePass.input`，累积子像素采样后将 `AccumulatePass.output` 保存为线性 EXR。
+`RayMarchingPass` 默认输出 1920 × 1080，创建时传入 `{"outputResolution": 512}` 即可按 512 × 512 原生渲染。
+
 要对最细 LOD 的直穿查询启用几何占用位图，可在创建 `RayMarchingPass` 时设置
 `"transmissionBricks": True`，或勾选 **Transmission leaf bricks (apply with Read)** 后点 **Read**。
 加载器从已有烘焙的八叉树底部两层生成 `4×4×4` 块，每块用 8 字节保存 64 个叶格的几何占用位，另用 4 字节保存首个叶格的数据索引。

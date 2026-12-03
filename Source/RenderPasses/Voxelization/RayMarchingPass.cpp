@@ -7,6 +7,7 @@
 #include "RenderGraph/RenderPassStandardFlags.h"
 #include "Utils/Math/FalcorMath.h"
 #include <algorithm>
+#include <array>
 #include <execution>
 #include <fstream>
 #include <filesystem>
@@ -19,6 +20,12 @@ const std::string kDisplayShaderFile = "RenderPasses/Voxelization/DisplayNDF.ps.
 const std::string kOutputColor = "color";
 const std::string kBufferCountDefine = "RAY_MARCHING_BUFFER_COUNT";
 constexpr size_t kRayMarchingBufferByteLimit = size_t(1) << 30; // 1 GiB per resource.
+constexpr std::array<uint32_t, 7> kResolutionPresets{0, 32, 64, 128, 256, 512, 1024};
+
+uint2 outputSizeForPreset(uint32_t preset)
+{
+    return preset == 0 ? uint2(1920, 1080) : uint2(preset);
+}
 
 // Host-side conversion replicating TEBSDF::init + SurfaceBRDF::init + LobeBRDF::init
 // (Shading.slang) so the raw VoxelData never has to be staged on the GPU.
@@ -132,7 +139,6 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
     mClearColor = float3(0);
     mCoverageBlend = 0.0f;
     mSelectedResolution = 0;
-    mOutputResolution = uint2(1920, 1080);
 
     mDisplayNDF = false;
     mSelectedUV = float2(0);
@@ -161,8 +167,12 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
         else if (key == "internalVisibilityMode") mInternalVisibilityMode = value;
         else if (key == "maxBounce") mMaxBounce = value;
         else if (key == "drawMode") mDrawMode = value;
+        else if (key == "outputResolution") mSelectedResolution = value;
         else if (key == "debug") mDebug = value;
     }
+    FALCOR_CHECK(std::find(kResolutionPresets.begin(), kResolutionPresets.end(), mSelectedResolution) != kResolutionPresets.end(),
+        "outputResolution must be 0 (1920x1080) or a supported square preset: 32, 64, 128, 256, 512, 1024.");
+    mOutputResolution = outputSizeForPreset(mSelectedResolution);
     FALCOR_CHECK(mInternalVisibilityMode <= 2, "internalVisibilityMode must be 0, 1 or 2.");
     FALCOR_CHECK(mTransmissionRouletteStart >= 1 && mTransmissionRouletteStart <= 1024, "transmissionRouletteStart must be in [1, 1024].");
     FALCOR_CHECK(mTransmissionRouletteSurvival >= 0.01f && mTransmissionRouletteSurvival <= 1.f, "transmissionRouletteSurvival must be in [0.01, 1].");
@@ -610,6 +620,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         mpFullScreenPass->addDefine("CHECK_COVERAGE", mCheckCoverage ? "1" : "0");
         mpFullScreenPass->addDefine("DEBUG", mDebug ? "1" : "0");
         mpFullScreenPass->addDefine("MAX_BOUNCE", std::to_string(mMaxBounce));
+        mpFullScreenPass->addDefine("VOXEL_COVERAGE_VIEW", mDrawMode == static_cast<uint32_t>(ABSDFDrawMode::Coverage) ? "1" : "0");
 
         ref<EnvMap> pEnvMap = mpScene->getEnvMap();
         mpFullScreenPass->addDefine("USE_ENV_MAP", pEnvMap ? "1" : "0");
@@ -954,19 +965,15 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
     if (widget.checkbox("Render Background", mRenderBackGround))
         mOptionsChanged = true;
 
-    static const uint resolutions[] = {0, 32, 64, 128, 256, 512, 1024};
     {
         Gui::DropdownList list_res;
-        for (uint32_t i = 0; i < sizeof(resolutions) / sizeof(uint); i++)
+        for (uint32_t resolution : kResolutionPresets)
         {
-            list_res.push_back({resolutions[i], std::to_string(resolutions[i])});
+            list_res.push_back({resolution, std::to_string(resolution)});
         }
         if (widget.dropdown("Output Resolution", list_res, mSelectedResolution))
         {
-            if (mSelectedResolution == 0)
-                mOutputResolution = uint2(1920, 1080);
-            else
-                mOutputResolution = uint2(mSelectedResolution, mSelectedResolution);
+            mOutputResolution = outputSizeForPreset(mSelectedResolution);
             ref<Camera> camera = mpScene ? mpScene->getCamera() : nullptr;
             if (camera)
                 camera->setAspectRatio(mOutputResolution.x / (float)mOutputResolution.y);
@@ -980,6 +987,8 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
 void RayMarchingPass::setScene(RenderContext* pRenderContext, const ref<Scene>& pScene)
 {
     mpScene = pScene;
+    if (mSelectedResolution != 0 && mpScene && mpScene->getCamera())
+        mpScene->getCamera()->setAspectRatio(1.f);
     mpFullScreenPass = nullptr;
     mpDisplayNDFPass = nullptr;
     mInspectNode = false;

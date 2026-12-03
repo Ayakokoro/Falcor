@@ -240,9 +240,11 @@ uint enterOctant(inout float3 pos, float size, float3 centerTimes, float entry)
 // ellipsoid intersection tests, and ignoreNodeSize pre-skip from the original
 // parameterized stack-based traversal.
 // from: starting point in LOD-0 cell space
-HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ignoreNodeSize, RayCone cone, float initialDistance, int fixedLod,
-                      uint transmissionParent = 0, int3 previousNodeMin = int3(0), bool straightThrough = false)
+HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ignoreNodeSize, RayCone cone, float initialDistance, int fixedLod,
+                      bool collectCoverage, out float coverage, uint transmissionParent = 0, int3 previousNodeMin = int3(0), bool straightThrough = false)
 {
+    coverage = 0.0f;
+    HitResult firstHit = {};
     direction = normalizeSafe(direction);
     if (all(direction == float3(0)))
         return { false, int3(from), from, 0, 0, 0.0f, int3(0), 0 };
@@ -382,7 +384,9 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
     precise float t_entry = t_min;
 
     // ===== Phase 5: main traversal loop (INTERSECT → PUSH | ADVANCE → POP) =====
-    uint maxIter = (1u << octreeMaxDepth) * 3u + 64u;
+    // At level d a line crosses at most 3 * 2^d cells. Summing all
+    // levels bounds the full coverage walk, including internal nodes.
+    uint maxIter = rootSize * (collectCoverage ? 6u : 3u) + 64u;
     uint iter = 0;
 
     while (scale < S_MAX)
@@ -491,7 +495,17 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
                     {
                         hit.lodLevel = log2(max(footprint, 1.0f));
                         if (nodeLOD < subtreeLod) hit.transmissionParent = hitParent;
-                        return hit;
+                        if (!collectCoverage) return hit;
+
+                        if (!firstHit.hit) firstHit = hit;
+                        float c = loadGBuffer(gbIndex).calcCoverage(-direction, coverageBlend);
+                        coverage += (1.0f - coverage) * c;
+                        if (coverage >= 1.0f) return firstHit;
+
+                        // Continue along the original camera ray at the inherited LOD.
+                        // This node already contributed, so advance past its children.
+                        fixedLod = int(nodeLOD);
+                        forcedStop = true;
                     }
                 }
             }
@@ -587,7 +601,15 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
         }
     }
 
-    return { false, int3(0), float3(0), 0, 0, 0.0f, int3(0), 0 };
+    return firstHit;
+}
+
+HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ignoreNodeSize, RayCone cone, float initialDistance, int fixedLod,
+                      uint transmissionParent = 0, int3 previousNodeMin = int3(0), bool straightThrough = false)
+{
+    float unusedCoverage;
+    return traceOctree(from, direction, maxDistance, ignoreNodeSize, cone, initialDistance, fixedLod, false, unusedCoverage,
+                       transmissionParent, previousNodeMin, straightThrough);
 }
 
 HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool straightThrough)
@@ -610,29 +632,6 @@ float calcLightVisibility(HitResult hit, float3 direction, float3 mainNormal, fl
     float3 from = hit.cell + shadowBias * mainNormal;
     hit = rayMarching(from, direction, distance - ignoreDistance, hit.nodeSize, cone, 0, (int)firstbithigh(hit.nodeSize));
     return hit.hit ? 0 : 1;
-}
-
-float3 coverageTest(HitResult hit, float3 direction, RayCone cone)
-{
-    float coverage = 0;
-    uint offset = hit.gbIndex;
-    float times = MAX_BOUNCE;
-    while (times > 0)
-    {
-        RayMarchingBSDF bsdf = loadGBuffer(offset);
-        coverage += (1 - coverage) * bsdf.calcCoverage(direction, coverageBlend);
-        if (coverage >= 1 - transmittanceThreshold)
-        {
-            coverage = 1;
-            break;
-        }
-        hit = traceNextSurface(hit, direction, cone, true);
-        if (!hit.hit)
-            break;
-        offset = hit.gbIndex;
-        times--;
-    }
-    return valueToColor(coverage);
 }
 
 float3 debugShading(HitResult hit, float3 v)
@@ -982,7 +981,13 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
     float3 to = screenCoordToCell(texCoord, 1);
     float3 delta = to - from;
     float3 direction = normalize(delta);
-    psOut.color = renderBackground(direction);
+#ifdef VOXEL_COVERAGE_VIEW
+    // The render pass specializes this so ordinary primary rays compile to a first-hit walk.
+    const bool coverageView = VOXEL_COVERAGE_VIEW != 0;
+#else
+    bool coverageView = drawMode == ABSDFDrawMode::Coverage;
+#endif
+    psOut.color = coverageView ? float4(0, 0, 0, 1) : renderBackground(direction);
 
     if (octreeMaxDepth == 0)
         return psOut;
@@ -1001,7 +1006,8 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
     // Error: need world space distance
     float initialDistance = (inOut.x + 1e-6) * length(delta);
     RayCone primaryCone = { coneTan, initialDistance * coneTan };
-    HitResult hit = rayMarching(from, direction, -1, 0, primaryCone, initialDistance, -1);
+    float coverage;
+    HitResult hit = traceOctree(from, direction, -1, 0, primaryCone, initialDistance, -1, coverageView, coverage);
 
     if (pickEnabled && all(pixel == selectedPixel))
     {
@@ -1036,7 +1042,7 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
             color = shadingGlobal(hit, -direction, sg, primaryCone);
             break;
         case ABSDFDrawMode::Coverage:
-            color = coverageTest(hit, direction, primaryCone);
+            color = float3(coverage);
             break;
         case ABSDFDrawMode::LODHeatmap:
         {
