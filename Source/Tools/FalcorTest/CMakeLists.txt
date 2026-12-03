@@ -56,6 +56,7 @@ target_sources(FalcorTest PRIVATE
     Tests/Rendering/Materials/RGLAcquisitionTests.cpp
     Tests/Rendering/Materials/MicrofacetTests.cpp
     Tests/Rendering/Materials/MicrofacetTests.cs.slang
+    Tests/Rendering/TransmissionLeafBricksTests.cpp
 
     Tests/Sampling/AliasTableTests.cpp
     Tests/Sampling/AliasTableTests.cs.slang

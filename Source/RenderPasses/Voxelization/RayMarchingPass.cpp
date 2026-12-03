@@ -1,4 +1,5 @@
 #include "RayMarchingPass.h"
+#include "TransmissionLeafBricks.h"
 #include "VoxelizationMetadata.h"
 #include "Shading.slang"
 #include "VisibleShading.slang"
@@ -152,6 +153,10 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
             filePaths = {std::filesystem::path(path)};
         }
         else if (key == "autoLoad") autoLoad = value;
+        else if (key == "transmissionBricks") mUseTransmissionBricks = value;
+        else if (key == "transmissionRoulette") mTransmissionRoulette = value;
+        else if (key == "transmissionRouletteStart") mTransmissionRouletteStart = value;
+        else if (key == "transmissionRouletteSurvival") mTransmissionRouletteSurvival = value;
         else if (key == "visibleMaterial") mUseVisibleMaterial = value;
         else if (key == "internalVisibilityMode") mInternalVisibilityMode = value;
         else if (key == "maxBounce") mMaxBounce = value;
@@ -159,6 +164,8 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
         else if (key == "debug") mDebug = value;
     }
     FALCOR_CHECK(mInternalVisibilityMode <= 2, "internalVisibilityMode must be 0, 1 or 2.");
+    FALCOR_CHECK(mTransmissionRouletteStart >= 1 && mTransmissionRouletteStart <= 1024, "transmissionRouletteStart must be in [1, 1024].");
+    FALCOR_CHECK(mTransmissionRouletteSurvival >= 0.01f && mTransmissionRouletteSurvival <= 1.f, "transmissionRouletteSurvival must be in [0.01, 1].");
     mLoadRequested = autoLoad && !filePaths.empty();
 
     Sampler::Desc samplerDesc;
@@ -231,9 +238,13 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         std::vector<uint32_t> nodeCounts(maxDepth + 1);
         tryRead(f, offset, (maxDepth + 1) * sizeof(uint32_t), nodeCounts.data(), fileSize);
 
-        uint32_t totalNodes = 0;
-        for (uint32_t i = 0; i <= maxDepth; i++)
-            totalNodes += nodeCounts[i];
+        std::vector<uint32_t> levelStart(nodeCounts.size() + 1, 0);
+        for (size_t i = 0; i < nodeCounts.size(); ++i)
+        {
+            FALCOR_CHECK(nodeCounts[i] <= std::numeric_limits<uint32_t>::max() - levelStart[i], "Octree node count overflow.");
+            levelStart[i + 1] = levelStart[i] + nodeCounts[i];
+        }
+        const uint32_t totalNodes = levelStart.back();
 
         // CPU files use the Octahedral projection-area layout. Do not fall
         // back to the old SH/legacy layout because VoxelData has changed.
@@ -280,12 +291,6 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         {
             uint32_t badIdx = 0, maxDI = 0, minDI = 0xFFFFFFFF;
             uint32_t leafCount = 0, internalCount = 0;
-            // Calculate per-level node offsets
-            std::vector<uint32_t> levelStart(maxDepth + 2);
-            levelStart[0] = 0;
-            for (uint32_t i = 0; i <= maxDepth; i++)
-                levelStart[i + 1] = levelStart[i] + nodeCounts[i];
-
             for (uint32_t lvl = 0; lvl <= maxDepth; lvl++)
             {
                 uint32_t lvlBad = 0;
@@ -383,6 +388,20 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             sizeof(OctreeNode), totalNodes, ResourceBindFlags::ShaderResource
         );
         pOctreeBuffer->setBlob(octreeNodes.data(), 0, totalNodes * sizeof(OctreeNode));
+
+        ref<Buffer> leafBrickBuffer;
+        if (mUseTransmissionBricks)
+        {
+            const auto bricks = buildLeafBricks(octreeNodes, levelStart, gd.solidVoxelCount);
+            if (!bricks.empty())
+            {
+                leafBrickBuffer = mpDevice->createStructuredBuffer(sizeof(uint3), static_cast<uint32_t>(bricks.size()),
+                    ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, bricks.data());
+                std::cout << "Transmission leaf bricks: " << bricks.size() << " (" << bricks.size() * sizeof(uint3) << " bytes)\n";
+            }
+            else
+                std::cout << "Transmission leaf bricks unavailable for this octree; using normal traversal.\n";
+        }
 
         // Split data across buffers to avoid D3D12 i32 offset overflow:
         // structured buffer byte offset = elementIndex * stride.
@@ -517,6 +536,8 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         mGBufferSplits = std::move(splits);
         mBufferCount = splitCount;
         mOctreeBuffer = pOctreeBuffer;
+        mLeafBrickBuffer = std::move(leafBrickBuffer);
+        mFirstBrickNode = mLeafBrickBuffer ? levelStart[maxDepth - 2] : 0;
         mOctreeMaxDepth = maxDepth;
         mOctreeNodeCounts = std::move(nodeCounts);
 
@@ -578,6 +599,8 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             DefineList defines = mpScene->getSceneDefines();
             defines.add(kBufferCountDefine, std::to_string(mBufferCount));
             defines.add("USE_VISIBLE_MATERIAL", mVisibleMaterialActive ? "1" : "0");
+            defines.add("USE_LEAF_BRICKS", mLeafBrickBuffer ? "1" : "0");
+            defines.add("USE_TRANSMISSION_ROULETTE", useTransmissionRoulette() ? "1" : "0");
             mpFullScreenPass = FullScreenPass::create(mpDevice, desc, defines);
         }
         if (mDebug) pRenderContext->clearUAV(mSelectedVoxel->getUAV().get(), uint4(0));
@@ -623,6 +646,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             if (mVisibleMaterialActive) var["visibilityMaskBuffer"][i] = mVisibilityMaskBuffers[i];
         }
         var["octreeBuffer"] = mOctreeBuffer;
+        if (mLeafBrickBuffer) var["leafBricks"] = mLeafBrickBuffer;
         var["selectedVoxel"] = mSelectedVoxel;
 
         auto cb_GridData = var["GridData"];
@@ -632,6 +656,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         cb_GridData["octreeMaxDepth"] = mOctreeMaxDepth;
 
         auto cb = var["CB"];
+        if (mLeafBrickBuffer) cb["firstBrickNode"] = mFirstBrickNode;
         cb["pixelCount"] = mOutputResolution;
         cb["invVP"] = math::inverse(pCamera->getViewProjMatrixNoJitter());
         cb["shadowBias"] = mShadowBias100 / 100 / gridData.voxelSize.x;
@@ -655,6 +680,11 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             cb["internalVisibilityMode"] = mInternalVisibilityMode;
             cb["visibilityMasksAvailable"] = mVisibilityMasksAvailable;
             cb["maxTransmission"] = mMaxTransmission;
+            if (useTransmissionRoulette())
+            {
+                cb["transmissionRouletteStart"] = mTransmissionRouletteStart;
+                cb["transmissionRouletteSurvival"] = mTransmissionRouletteSurvival;
+            }
             cb["maskIncidentDirection"] = mMaskIncidentDirection;
             cb["maskLobe"] = mMaskLobe;
         }
@@ -770,6 +800,7 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
     else
         widget.dropdown("File", list, selectedFile);
     widget.checkbox("Visible material (apply with Read)", mUseVisibleMaterial);
+    widget.checkbox("Transmission leaf bricks (apply with Read)", mUseTransmissionBricks);
 
     if (mpScene && selectedFile < filePaths.size() && widget.button("Read"))
     {
@@ -785,6 +816,8 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         mExtensionStatus.clear();
         mGBufferSplits.clear();
         mOctreeBuffer = nullptr;
+        mLeafBrickBuffer = nullptr;
+        mFirstBrickNode = 0;
         mOctreeMaxDepth = 0;
         mOctreeNodeCounts.clear();
         mAvailableLODLevels = 0;
@@ -815,6 +848,14 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         Gui::DropdownList modes = {{0, "Legacy VPA/TPA"}, {1, "Bitmask"}, {2, "Off"}};
         if (widget.dropdown("Internal visibility", modes, mInternalVisibilityMode)) mOptionsChanged = true;
         if (widget.slider("Max null transmissions", mMaxTransmission, 0u, 1024u)) mOptionsChanged = true;
+        const bool rouletteWasActive = useTransmissionRoulette();
+        mOptionsChanged |= widget.checkbox("Russian roulette for straight-through rays", mTransmissionRoulette);
+        if (mTransmissionRoulette)
+        {
+            mOptionsChanged |= widget.var("First consecutive transmission for roulette", mTransmissionRouletteStart, 1u, 1024u);
+            mOptionsChanged |= widget.var("Transmission survival probability", mTransmissionRouletteSurvival, 0.01f, 1.f);
+        }
+        if (rouletteWasActive != useTransmissionRoulette()) mpFullScreenPass = nullptr;
         if (widget.var("Mask incident direction", mMaskIncidentDirection)) mOptionsChanged = true;
         if (widget.slider("Mask lobe", mMaskLobe, 0u, 7u)) mOptionsChanged = true;
     }

@@ -26,6 +26,10 @@ StructuredBuffer<uint> visibilityMaskBuffer[RAY_MARCHING_BUFFER_COUNT];
 #endif
 StructuredBuffer<Ellipsoid> pBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<OctreeNode> octreeBuffer;
+#if USE_LEAF_BRICKS
+// At LOD 2 each record spans two octree levels (64 leaves in Morton order).
+StructuredBuffer<uint3> leafBricks;
+#endif
 
 RWStructuredBuffer<VoxelSelection> selectedVoxel;
 
@@ -39,6 +43,9 @@ cbuffer GridData
 
 cbuffer CB
 {
+#if USE_LEAF_BRICKS
+    uint firstBrickNode;
+#endif
     uint2 pixelCount;
     float4x4 invVP;
     float shadowBias;
@@ -60,6 +67,10 @@ cbuffer CB
     uint internalVisibilityMode;
     bool visibilityMasksAvailable;
     uint maxTransmission;
+#if USE_TRANSMISSION_ROULETTE
+    uint transmissionRouletteStart;
+    float transmissionRouletteSurvival;
+#endif
     float3 maskIncidentDirection;
     uint maskLobe;
 #endif
@@ -82,6 +93,7 @@ struct HitResult
     uint nodeSize;   // size in LOD-0 cells of the node where hit occurred (1=leaf, >1=LOD stop)
     float lodLevel;  // continuous LOD = log2(footprint), clamped to ≥0; 0=leaf
     int3 nodeMinCell; // Actual traversed node, independent of rounding at its exit face.
+    uint transmissionParent; // Mid-tree ancestor of this hit. Zero selects the root.
 };
 
 struct PsOut
@@ -187,21 +199,21 @@ HitResult rayHitTE(Ellipsoid ellipsoid, float3 cell, float3 direction, int3 cell
     float3 hitCell = float3(nodeMinCell) + hitLocal * float(nodeSize);
     int3 hitCellInt = int3(floor(hitCell));
 
-    HitResult result = { inOut.x >= 0, hitCellInt, hitCell, gbIndex, nodeSize, 0.0f, nodeMinCell };
+    HitResult result = { inOut.x >= 0, hitCellInt, hitCell, gbIndex, nodeSize, 0.0f, nodeMinCell, 0 };
     return result;
 }
 
 HitResult rayHitVoxel(float3 cell, float3 direction, int3 cellInt, uint gbIndex, uint nodeSize)
 {
 #if !CHECK_ELLIPSOID
-    return { true, cellInt, cellInt + 0.5f, gbIndex, nodeSize, 0.0f, (cellInt / int(nodeSize)) * int(nodeSize) };
+    return { true, cellInt, cellInt + 0.5f, gbIndex, nodeSize, 0.0f, (cellInt / int(nodeSize)) * int(nodeSize), 0 };
 #else
     Ellipsoid ellipsoid = loadPBuffer(gbIndex);
     HitResult hit = rayHitTE(ellipsoid, cell, direction, cellInt, gbIndex, nodeSize);
     if (hit.hit)
         return hit;
 #endif
-    return { false, cellInt, cellInt + 0.5f, 0, nodeSize, 0.0f, int3(0) };
+    return { false, cellInt, cellInt + 0.5f, 0, nodeSize, 0.0f, int3(0), 0 };
 }
 
 // --- Parametric octree traversal (negative direction DDA) ---
@@ -212,16 +224,28 @@ HitResult rayHitVoxel(float3 cell, float3 direction, int3 cellInt, uint gbIndex,
 #define S_MAX 23
 #define EPSILON exp2(-float(S_MAX))
 
+uint enterOctant(inout float3 pos, float size, float3 centerTimes, float entry)
+{
+    uint idx = 0;
+    if (centerTimes.x > entry) { idx |= 1; pos.x += size; }
+    if (centerTimes.y > entry) { idx |= 2; pos.y += size; }
+    if (centerTimes.z > entry) { idx |= 4; pos.z += size; }
+    return idx;
+}
+
+
+
 // Parametric octree traversal using Revelles 2000 negative-direction DDA.
 // Merges the speed of parametric space stepping with LOD control (forced/dynamic),
 // ellipsoid intersection tests, and ignoreNodeSize pre-skip from the original
 // parameterized stack-based traversal.
 // from: starting point in LOD-0 cell space
-HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ignoreNodeSize, RayCone cone, float initialDistance, int fixedLod)
+HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ignoreNodeSize, RayCone cone, float initialDistance, int fixedLod,
+                      uint transmissionParent = 0, int3 previousNodeMin = int3(0), bool straightThrough = false)
 {
     direction = normalizeSafe(direction);
     if (all(direction == float3(0)))
-        return { false, int3(from), from, 0, 0, 0.0f, int3(0) };
+        return { false, int3(from), from, 0, 0, 0.0f, int3(0), 0 };
 
     // ===== Phase 1: ignoreNodeSize pre-skip (unchanged logic) =====
     float3 rayOrigin = from;
@@ -298,21 +322,57 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
         t_max = min(t_max, t_min + maxDistance / float(rootSize));
 
     if (t_min > t_max)
-        return { false, int3(0), float3(0), 0, 0, 0.0f, int3(0) };
+        return { false, int3(0), float3(0), 0, 0, 0.0f, int3(0), 0 };
 
     // ===== Phase 4: initialize state machine =====
     int2 stack[S_MAX + 1];
 
     uint parent = 0;
-    uint idx = 0;
     precise float3 pos = float3(1.0f, 1.0f, 1.0f);
     int scale = S_MAX - 1;
     precise float scale_exp2 = 0.5f;
-
-    // Determine which sub-octant the ray enters first
-    if (1.5f * coef.x - bias.x > t_min) { idx ^= 1; pos.x = 1.5f; }
-    if (1.5f * coef.y - bias.y > t_min) { idx ^= 2; pos.y = 1.5f; }
-    if (1.5f * coef.z - bias.z > t_min) { idx ^= 4; pos.z = 1.5f; }
+    precise float3 rootCenterTimes = 1.5f * coef - bias;
+    precise float3 centerTimes = rootCenterTimes;
+    const float rootExit = t_max;
+    // Keep one ancestor per hit. Rebuilding the DDA from the biased hit position
+    // also works when rounding or the cell-center approximation moves the ray.
+    const uint subtreeLod = octreeMaxDepth / 2u;
+    const int subtreeScale = S_MAX - int(octreeMaxDepth - subtreeLod);
+    uint hitParent = 0;
+    uint exhaustedParent = 0;
+    bool insideCachedParent = false;
+    if (transmissionParent != 0 && fixedLod >= 0 && fixedLod < int(subtreeLod) && forcedLOD < int(subtreeLod))
+    {
+        int side = 1 << subtreeLod;
+        int3 blockMin = previousNodeMin & ~(side - 1);
+        float3 lower = 1.0f + float3(blockMin) / float(rootSize);
+        float extent = float(side) / float(rootSize);
+        // Mirroring and the multiply/subtract split tests round differently.
+        // Near a face, let the root walk decide which subtree owns the origin.
+        const float faceMargin = 8.0f * EPSILON;
+        if (all(p > lower + faceMargin) && all(p < lower + extent - faceMargin))
+        {
+            insideCachedParent = true;
+            parent = hitParent = transmissionParent;
+            scale = subtreeScale - 1;
+            scale_exp2 = extent * 0.5f;
+            pos = float3(d.x > 0 ? 3.0f - lower.x - extent : lower.x,
+                         d.y > 0 ? 3.0f - lower.y - extent : lower.y,
+                         d.z > 0 ? 3.0f - lower.z - extent : lower.z);
+            precise float3 cornerTimes = pos * coef - bias;
+            centerTimes = scale_exp2 * coef + cornerTimes;
+            t_max = min(t_max, min(min(cornerTimes.x, cornerTimes.y), cornerTimes.z));
+            h = t_max;
+        }
+    }
+    uint idx = enterOctant(pos, scale_exp2, centerTimes, t_min);
+#if USE_LEAF_BRICKS
+    // Coarse and dynamic hits still need the independently fitted LOD 1/2 ellipsoids.
+    bool useLeafBricks = straightThrough && fixedLod == 0 && forcedLOD <= 0 && subtreeLod >= 2;
+    uint3 brick = uint3(0);
+    if (useLeafBricks && insideCachedParent && subtreeLod == 2)
+        brick = leafBricks[parent - firstBrickNode];
+#endif
 
     // Save entry parametric t for cumulative distance calculation.
     // t_min is the parametric t at which the ray enters the root [1,2] cube,
@@ -333,34 +393,57 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
         precise float tc_max = min(min(t_corner.x, t_corner.y), t_corner.z);
 
         uint child_shift = idx ^ octant_mask;   // un-mirror child index → real memory layout
-        OctreeNode node = octreeBuffer[parent];
-        bool childExists = (node.childMask & (1u << child_shift)) != 0;
+        uint octreeDepth = S_MAX - scale;
+        uint nodeLOD = octreeMaxDepth - octreeDepth;
+        uint childgbIdx = 0;
+        OctreeNode childNode = {};
+        bool childExists;
+#if USE_LEAF_BRICKS
+        if (useLeafBricks && nodeLOD < 2)
+        {
+            // At LOD 1 the octant selects a byte. The LOD 0 parent stored on
+            // descent is that byte's octant, so no bottom-level node fetch is needed.
+            uint group = nodeLOD == 1 ? child_shift : parent;
+            uint word = group < 4 ? brick.x : brick.y;
+            uint shift = (group & 3u) * 8u;
+            if (nodeLOD == 1)
+            {
+                childNode.childMask = (word >> shift) & 255u;
+                childExists = childNode.childMask != 0;
+                childgbIdx = group;
+            }
+            else
+            {
+                uint bit = 1u << (shift + child_shift);
+                childExists = (word & bit) != 0;
+                childNode.dataIndex = brick.z + countbits(word & (bit - 1u))
+                                    + (group < 4 ? 0u : countbits(brick.x));
+            }
+        }
+        else
+#endif
+        {
+            OctreeNode node = octreeBuffer[parent];
+            childExists = (node.childMask & (1u << child_shift)) != 0;
+            if (childExists && t_min <= t_max)
+            {
+                childgbIdx = node.childBase + countbits(node.childMask & ((1u << child_shift) - 1));
+                childNode = octreeBuffer[childgbIdx];
+            }
+        }
 
         // --- INTERSECT ---
         if (childExists && t_min <= t_max)
         {
-            uint childgbIdx = node.childBase + countbits(node.childMask & ((1u << child_shift) - 1));
-            OctreeNode childNode = octreeBuffer[childgbIdx];
             bool isLeaf = (childNode.childMask == 0);
 
             precise float tv_max = min(t_max, tc_max);
             precise float half_scale = scale_exp2 * 0.5f;
 
             // --- Node metadata for LOD decisions ---
-            uint octreeDepth = S_MAX - scale;                    // 1..octreeMaxDepth
-            uint nodeLOD     = octreeMaxDepth - octreeDepth;     // 0 at leaf
             uint nodeSize    = 1u << nodeLOD;                    // 1 at leaf
 
-            // Structural ancestor nodes are present even when the CPU
-            // voxelizer was asked to generate leaves only. Never stop at
-            // such a node. The area check also protects the CHECK_ELLIPSOID=0
-            // path, where rayHitVoxel would otherwise accept an empty node.
-            RayMarchingBSDF nodeData = loadGBuffer(childNode.dataIndex);
-            bool nodeHasData = (nodeLOD <= availableLODLevels) && (nodeData.area > 0.0f);
-
-            bool forcedStop  = nodeHasData &&
-                            ((forcedLOD > 0 && (int)nodeLOD == forcedLOD)
-                          || (fixedLod >= 0 && (int)nodeLOD == fixedLod));
+            bool atFixedLevel = (forcedLOD > 0 && (int)nodeLOD == forcedLOD) || (int)nodeLOD == fixedLod;
 
             // Dynamic LOD: compare ray-footprint radius with node size.
             // Only active for primary rays (fixedLod < 0); secondary bounces,
@@ -372,10 +455,15 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
             float worldDist = (tc_max - t_entry) * float(rootSize);
             float footprint = cone.bias + max(worldDist, 0.0f) * cone.tanHalfAngle;
             bool lodLevelOK  = (maxLODLevel < 0) || ((int)nodeLOD <= maxLODLevel);
-            bool dynamicStop = nodeHasData && (fixedLod < 0) && lodLevelOK &&
+            bool dynamicStop = (fixedLod < 0) && lodLevelOK &&
                                (footprint > (float)nodeSize);
 
-            bool shouldStop = nodeHasData && (isLeaf || forcedStop || dynamicStop);
+            // Straight-through rays use a fixed LOD. Intermediate structural
+            // nodes can be traversed without fetching their material record.
+            bool shouldStop = false;
+            if ((isLeaf || atFixedLevel || dynamicStop) && nodeLOD <= availableLODLevels)
+                shouldStop = loadGBuffer(childNode.dataIndex).area > 0.0f;
+            bool forcedStop = atFixedLevel && shouldStop;
 
             // --- Hit test when a stopping condition is met ---
             if (shouldStop && t_min <= tv_max)
@@ -402,6 +490,7 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
                     if (hit.hit)
                     {
                         hit.lodLevel = log2(max(footprint, 1.0f));
+                        if (nodeLOD < subtreeLod) hit.transmissionParent = hitParent;
                         return hit;
                     }
                 }
@@ -409,10 +498,17 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
 
             // --- PUSH: descend into child ---
             // Unavailable internal nodes also come through this path because
-            // forcedStop is gated by nodeHasData. Dynamic-stop nodes that miss
+            // forcedStop requires a valid material. Dynamic-stop nodes that miss
             // the ellipsoid likewise continue descending.
-            bool wantPush = (!isLeaf && !forcedStop) && (t_min <= tv_max);
+            bool wantPush = (!isLeaf && !forcedStop) && (t_min <= tv_max)
+                         && (exhaustedParent == 0 || nodeLOD != subtreeLod || childgbIdx != exhaustedParent);
 
+#if USE_LEAF_BRICKS
+            if (wantPush && useLeafBricks && nodeLOD == 2)
+            {
+                brick = leafBricks[childgbIdx - firstBrickNode];
+            }
+#endif
             if (wantPush)
             {
                 if (tc_max < h)
@@ -423,16 +519,14 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
                 h = tc_max;
 
                 parent = childgbIdx;
-                idx = 0;
+                if (nodeLOD == subtreeLod) hitParent = parent;
                 scale--;
                 scale_exp2 = half_scale;
 
                 // Determine which sub-octant of the child the ray enters first.
                 // t_center is the parametric t at the child-cell center.
                 precise float3 t_center = half_scale * coef + t_corner;
-                if (t_center.x > t_min) { idx ^= 1; pos.x += scale_exp2; }
-                if (t_center.y > t_min) { idx ^= 2; pos.y += scale_exp2; }
-                if (t_center.z > t_min) { idx ^= 4; pos.z += scale_exp2; }
+                idx = enterOctant(pos, scale_exp2, t_center, t_min);
 
                 t_max = tv_max;
                 continue;
@@ -457,6 +551,23 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
             if ((step_mask & 4) != 0) differing_bits |= asuint(pos.z) ^ asuint(pos.z + scale_exp2);
 
             scale = firstbithigh(differing_bits);
+            if (scale >= S_MAX) break;
+            if (insideCachedParent && scale >= subtreeScale)
+            {
+                // Reconstruct missing outer stack entries with the same split and
+                // edge/corner tie decisions as a root walk. Skip the tested subtree.
+                insideCachedParent = false;
+                exhaustedParent = transmissionParent;
+                parent = hitParent = 0;
+                scale = S_MAX - 1;
+                scale_exp2 = 0.5f;
+                pos = float3(1.0f);
+                t_min = t_entry;
+                idx = enterOctant(pos, scale_exp2, rootCenterTimes, t_min);
+                h = t_max = rootExit;
+                iter = 0;
+                continue;
+            }
             scale_exp2 = asfloat((scale - S_MAX + 127) << 23);
 
             int2 stackEntry = stack[scale];
@@ -476,7 +587,13 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
         }
     }
 
-    return { false, int3(0), float3(0), 0, 0, 0.0f, int3(0) };
+    return { false, int3(0), float3(0), 0, 0, 0.0f, int3(0), 0 };
+}
+
+HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool straightThrough)
+{
+    return rayMarching(hit.cell, direction, -1, hit.nodeSize, cone, 0, (int)firstbithigh(hit.nodeSize),
+                       straightThrough ? hit.transmissionParent : 0, hit.nodeMinCell, straightThrough);
 }
 
 float calcTrasmissionVisibility(HitResult hit, float3 direction, RayCone cone)
@@ -509,7 +626,7 @@ float3 coverageTest(HitResult hit, float3 direction, RayCone cone)
             coverage = 1;
             break;
         }
-        hit = rayMarching(hit.cell, direction, -1, hit.nodeSize, cone, 0, (int)firstbithigh(hit.nodeSize));
+        hit = traceNextSurface(hit, direction, cone, true);
         if (!hit.hit)
             break;
         offset = hit.gbIndex;
@@ -614,6 +731,9 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
     float3 throughput = 1;
     uint reflectionCount = 0;
     uint transmissionCount = 0;
+#if USE_TRANSMISSION_ROULETTE
+    uint consecutiveTransmissions = 0;
+#endif
 
     [loop]
     while (true)
@@ -628,8 +748,12 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         // Classify the coverage event explicitly. h == 0 can also mean an invalid
         // surface sample, so it must not be used to identify null transmission.
         bool passThrough = false;
+        float coverageSample = 0.0f;
         if (BSDF.coverage < 1.0f)
-            passThrough = Next(sg) >= BSDF.coverage;
+        {
+            coverageSample = Next(sg);
+            passThrough = coverageSample >= BSDF.coverage;
+        }
 
         float3 l, h;
         RayCone nextCone = cone;
@@ -637,6 +761,17 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         {
             if (transmissionCount >= maxTransmission)
                 break;
+#if USE_TRANSMISSION_ROULETTE
+            if (++consecutiveTransmissions == transmissionRouletteStart)
+            {
+                // Given a null event, (u - C) / (1 - C) is uniform. Reuse it so
+                // surviving paths keep the same light and BSDF samples.
+                if (coverageSample - BSDF.coverage >= transmissionRouletteSurvival * (1.0f - BSDF.coverage))
+                    break;
+                // The current hit's direct light is already in radiance.
+                throughput /= transmissionRouletteSurvival;
+            }
+#endif
             transmissionCount++;
             l = -v;
             // The discrete event probability cancels its BSDF weight:
@@ -661,14 +796,16 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             if (all(throughput <= 0.0f))
                 break;
             reflectionCount++;
+#if USE_TRANSMISSION_ROULETTE
+            consecutiveTransmissions = 0;
+#endif
 
             float rough = maxRoughness(offset);
             float spreadTan = tan(min(rough, 0.995f) * 1.57f);
             nextCone.tanHalfAngle = max(cone.tanHalfAngle, spreadTan);
         }
 
-        HitResult nextHit = rayMarching(hit.cell, l, -1, hit.nodeSize, nextCone, 0,
-                                       (int)firstbithigh(hit.nodeSize));
+        HitResult nextHit = traceNextSurface(hit, l, nextCone, passThrough);
         if (!nextHit.hit)
         {
 #if USE_ENV_MAP
@@ -724,7 +861,8 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         float spreadTan = tan(min(rough, 0.995f) * 1.57f); // rough→[0, ~86°], tan≈14 max
         RayCone nextCone = { max(cone.tanHalfAngle, spreadTan), cone.bias };
 
-        hits[i + 1] = rayMarching(hits[i].cell, ls[i], -1, hits[i].nodeSize, nextCone, 0, (int)firstbithigh(hits[i].nodeSize));
+        bool straightThrough = all(hs[i] == 0) && all(ls[i] == -currentV);
+        hits[i + 1] = traceNextSurface(hits[i], ls[i], nextCone, straightThrough);
         if (!hits[i + 1].hit)
         {
             leaveGrid = true;

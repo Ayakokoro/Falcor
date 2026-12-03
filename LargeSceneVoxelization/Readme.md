@@ -139,6 +139,17 @@ createPass("RayMarchingPass", {
 })
 ```
 
+要对最细 LOD 的直穿查询启用几何占用位图，可在创建 `RayMarchingPass` 时设置
+`"transmissionBricks": True`，或勾选 **Transmission leaf bricks (apply with Read)** 后点 **Read**。
+加载器从已有烘焙的八叉树底部两层生成 `4×4×4` 块，每块用 8 字节保存 64 个叶格的几何占用位，另用 4 字节保存首个叶格的数据索引。
+直穿按位图查找叶格后仍执行原有的椭球求交。主射线、阴影和粗 LOD 查询继续使用八叉树。
+此选项默认关闭。Greasewood 的 512³ 烘焙在 RTX 5090、1080p 下，固定帧 313,704 次直穿的 GPU 增量耗时从 1.08 ms 增至 1.28 ms。
+
+可见材质的直穿路径支持俄罗斯轮盘赌。在 `RayMarchingPass` 中设置 `"transmissionRoulette": True`，或勾选 **Russian roulette for straight-through rays** 即可启用。默认关闭，界面调整会在渲染时生效。
+默认在同一方向的第 5 次连续直穿之前只抽一次，存活率为 0.75。路径存活后，后续光照贡献乘以 `1 / 0.75`，当前命中点已经累积的直接光保持原权重。发生反射后重新计算连续直穿次数。
+可用 `transmissionRouletteStart` 调整触发次数（1 到 1024），用 `transmissionRouletteSurvival` 调整存活概率（0.01 到 1）。存活率为 1 时与关闭轮盘赌等效。零次反射模式也支持直穿轮盘赌。
+**Max null transmissions** 仍限制整条路径的直穿总数。触发次数超过该上限时，路径会先到达上限。
+
 Inspector 从保留的节点 polygons 调用与体素化相同的 `analyzeNode()`，重新生成材质、面积表和可选 mask；
 不从 `.vmat` 反推几何。`--visible-material` 使用当前平均可见法线拟合的 8-lobe 材质。
 若体素化时使用了 `--spec-gloss`，Inspector 也应传入该参数，以保持材质输入转换一致。

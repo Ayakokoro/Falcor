@@ -38,6 +38,7 @@ target_sources(Voxelization PRIVATE
 
     RayMarchingPass.cpp
     RayMarchingPass.h
+    TransmissionLeafBricks.h
     PrepareShadingData.cs.slang
     RayMarching.ps.slang
     DisplayNDF.ps.slang

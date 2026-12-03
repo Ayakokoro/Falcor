@@ -27,6 +27,7 @@ public:
 
 private:
     bool tryRead(std::ifstream& f, size_t& offset, size_t bytes, void* dst, size_t fileSize);
+    bool useTransmissionRoulette() const { return mVisibleMaterialActive && mTransmissionRoulette && mTransmissionRouletteSurvival < 1.f; }
 
     ref<Scene> mpScene;
     ref<Device> mpDevice;
@@ -80,6 +81,9 @@ private:
     std::vector<uint32_t> mGBufferSplits; // Exclusive global end index per buffer.
     uint32_t mBufferCount = 1;
     ref<Buffer> mOctreeBuffer;
+    ref<Buffer> mLeafBrickBuffer;
+    uint32_t mFirstBrickNode = 0;
+    bool mUseTransmissionBricks = false;
     uint32_t mOctreeMaxDepth = 0;
     std::vector<uint32_t> mOctreeNodeCounts;
     uint32_t mAvailableLODLevels = 0;
@@ -93,6 +97,9 @@ private:
     uint32_t mVisibleLODLevels = 0;
     uint32_t mInternalVisibilityMode = 1; // Legacy=0, Bitmask=1, Off=2 (visible mode only).
     uint32_t mMaxTransmission = 128;
+    bool mTransmissionRoulette = false;
+    uint32_t mTransmissionRouletteStart = 5;
+    float mTransmissionRouletteSurvival = 0.75f;
     float3 mMaskIncidentDirection = float3(0, 1, 0);
     uint32_t mMaskLobe = 0;
     std::vector<ref<Buffer>> mVisibilityMaskBuffers;
