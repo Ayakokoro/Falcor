@@ -137,21 +137,15 @@ Ellipsoid loadPBuffer(uint globalIdx)
 #if USE_VISIBLE_MATERIAL
 VisibilityMaskPair loadVisibilityMaskPair(uint index, float3 l, float3 v)
 {
-    VisibilityMaskPair pair = {0, 0, 0};
-    if (!visibilityMasksAvailable) return pair;
-    uint li = visibilityMaskDirectionIndex(l), vi = visibilityMaskDirectionIndex(v);
-    if (li >= kVisibilityMaskDirectionCount || vi >= kVisibilityMaskDirectionCount) return pair;
+    if (!visibilityMasksAvailable) return (VisibilityMaskPair)0;
     uint buffer = getBufferIndex(index);
     uint first = getBufferOffset(index, buffer) * kVisibilityMaskWordsPerRecord;
-    pair.incident = visibilityMaskBuffer[buffer][first + li];
-    pair.outgoing = visibilityMaskBuffer[buffer][first + vi];
-    pair.metadata = visibilityMaskBuffer[buffer][first + kVisibilityMaskDirectionCount];
-    return pair;
+    return loadVisibilityMaskPair(visibilityMaskBuffer[buffer], first, l, v);
 }
 
 float3 evalVisibleSurface(RayMarchingBSDF bsdf, uint index, float3 l, float3 v, float3 h)
 {
-    VisibilityMaskPair pair = {0, 0, 0};
+    VisibilityMaskPair pair = {};
 #if CHECK_VISIBILITY
     if (internalVisibilityMode == 1 && visibilityMasksAvailable)
         pair = loadVisibilityMaskPair(index, l, v);
@@ -184,7 +178,7 @@ HitResult rayHitTE(Ellipsoid ellipsoid, float3 cell, float3 direction, int3 cell
 
     int3 dirs = int3(sign(nodeDir));
     float3 border = (dirs + 1) / 2;
-    float3 t = (border - localOrigin) / nodeDir;
+    float3 t = (border - localOrigin) / select(nodeDir != 0.0f, nodeDir, 1.0f);
     // t is in LOD-0 units; max distance to exit a node is ≤ √3 * nodeSize
     float tMin = 2.0f * float(nodeSize);
     if (nodeDir.x != 0 && t.x < tMin) tMin = t.x;
@@ -235,13 +229,16 @@ uint enterOctant(inout float3 pos, float size, float3 centerTimes, float entry)
 
 
 
+enum class OctreeQuery { FirstHit, Coverage, Shadow };
+
 // Parametric octree traversal using Revelles 2000 negative-direction DDA.
 // Merges the speed of parametric space stepping with LOD control (forced/dynamic),
 // ellipsoid intersection tests, and ignoreNodeSize pre-skip from the original
 // parameterized stack-based traversal.
 // from: starting point in LOD-0 cell space
 HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ignoreNodeSize, RayCone cone, float initialDistance, int fixedLod,
-                      bool collectCoverage, out float coverage, uint transmissionParent = 0, int3 previousNodeMin = int3(0), bool straightThrough = false)
+                      OctreeQuery query, out float coverage, float shadowSample = 0.0f,
+                      uint transmissionParent = 0, int3 previousNodeMin = int3(0), bool straightThrough = false)
 {
     coverage = 0.0f;
     HitResult firstHit = {};
@@ -257,7 +254,8 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
         float3 cell = from;
         int3 cellInt = int3(floor(from));
         int3 dirs = int3(sign(direction));
-        float3 reciprocal = 1.0f / direction;
+        // Parallel axes are excluded from the exit test; keep their intermediate values finite.
+        float3 reciprocal = 1.0f / select(direction != 0.0f, direction, 1.0f);
 
         if (ignoreNodeSize == 1)
         {
@@ -319,9 +317,9 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
     float h = t_max;
     t_min = max(t_min, 0.0f);
 
-    // Clamp far end by maxDistance (convert cell-space distance → parametric t)
+    // A finite light's distance starts at 'from', before skipping the source node.
     if (maxDistance > 0)
-        t_max = min(t_max, t_min + maxDistance / float(rootSize));
+        t_max = min(t_max, (maxDistance - dot(rayOrigin - from, direction)) / float(rootSize));
 
     if (t_min > t_max)
         return { false, int3(0), float3(0), 0, 0, 0.0f, int3(0), 0 };
@@ -386,7 +384,7 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
     // ===== Phase 5: main traversal loop (INTERSECT → PUSH | ADVANCE → POP) =====
     // At level d a line crosses at most 3 * 2^d cells. Summing all
     // levels bounds the full coverage walk, including internal nodes.
-    uint maxIter = rootSize * (collectCoverage ? 6u : 3u) + 64u;
+    uint maxIter = rootSize * (query == OctreeQuery::FirstHit ? 3u : 6u) + 64u;
     uint iter = 0;
 
     while (scale < S_MAX)
@@ -493,16 +491,31 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
                     HitResult hit = rayHitVoxel(hitCell, direction, cellInt, gbIndex, nodeSize);
                     if (hit.hit)
                     {
+#if CHECK_ELLIPSOID
+                        // The last node can straddle a finite light's endpoint. Its ellipsoid can lie beyond it.
+                        if (maxDistance > 0 && dot(hit.cell - from, direction) > maxDistance) return firstHit;
+#endif
                         hit.lodLevel = log2(max(footprint, 1.0f));
                         if (nodeLOD < subtreeLod) hit.transmissionParent = hitParent;
-                        if (!collectCoverage) return hit;
+                        if (query == OctreeQuery::FirstHit) return hit;
 
-                        if (!firstHit.hit) firstHit = hit;
-                        float c = loadGBuffer(gbIndex).calcCoverage(-direction, coverageBlend);
-                        coverage += (1.0f - coverage) * c;
-                        if (coverage >= 1.0f) return firstHit;
+                        RayMarchingBSDF bsdf = loadGBuffer(gbIndex);
+                        if (query == OctreeQuery::Shadow)
+                        {
+                            bsdf.updateCoverage(-direction, transmittanceThreshold, coverageBlend);
+                            coverage += (1.0f - coverage) * bsdf.coverage;
+                            // One uniform threshold samples the first blocker along the whole connection.
+                            if (shadowSample < coverage) return hit;
+                        }
+                        else
+                        {
+                            if (!firstHit.hit) firstHit = hit;
+                            float c = bsdf.calcCoverage(-direction, coverageBlend);
+                            coverage += (1.0f - coverage) * c;
+                            if (coverage >= 1.0f) return firstHit;
+                        }
 
-                        // Continue along the original camera ray at the inherited LOD.
+                        // Continue along the same ray at the inherited LOD.
                         // This node already contributed, so advance past its children.
                         fixedLod = int(nodeLOD);
                         forcedStop = true;
@@ -608,8 +621,8 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
                       uint transmissionParent = 0, int3 previousNodeMin = int3(0), bool straightThrough = false)
 {
     float unusedCoverage;
-    return traceOctree(from, direction, maxDistance, ignoreNodeSize, cone, initialDistance, fixedLod, false, unusedCoverage,
-                       transmissionParent, previousNodeMin, straightThrough);
+    return traceOctree(from, direction, maxDistance, ignoreNodeSize, cone, initialDistance, fixedLod, OctreeQuery::FirstHit,
+                       unusedCoverage, 0.0f, transmissionParent, previousNodeMin, straightThrough);
 }
 
 HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool straightThrough)
@@ -624,14 +637,27 @@ float calcTrasmissionVisibility(HitResult hit, float3 direction, RayCone cone)
     return hit.hit ? 0 : 1;
 }
 
-float calcLightVisibility(HitResult hit, float3 direction, float3 mainNormal, float distance, RayCone cone)
+float calcLightVisibility(HitResult hit, float3 direction, float3 mainNormal, float distance, RayCone cone, inout UniformSampleGenerator shadowSg)
 {
     float ignoreDistance = 2;
     if (distance >= 0 && distance <= ignoreDistance)
         return 1;
     float3 from = hit.cell + shadowBias * mainNormal;
-    hit = rayMarching(from, direction, distance - ignoreDistance, hit.nodeSize, cone, 0, (int)firstbithigh(hit.nodeSize));
-    return hit.hit ? 0 : 1;
+    float maxDistance = distance - ignoreDistance;
+    if (distance >= 0)
+    {
+        maxDistance -= dot(from - hit.cell, direction);
+        if (maxDistance <= 0) return 1;
+    }
+    int lod = (int)firstbithigh(hit.nodeSize);
+#if CHECK_COVERAGE
+    float coverage;
+    HitResult blocker = traceOctree(from, direction, maxDistance, hit.nodeSize, cone, 0, lod,
+                                    OctreeQuery::Shadow, coverage, sampleNext1D(shadowSg));
+#else
+    HitResult blocker = rayMarching(from, direction, maxDistance, hit.nodeSize, cone, 0, lod);
+#endif
+    return blocker.hit ? 0 : 1;
 }
 
 float3 debugShading(HitResult hit, float3 v)
@@ -699,7 +725,7 @@ float3 shading(uint offset, float3 l, float3 v, float3 h, float3 lightColor)
 #endif
 }
 
-float3 shadingDirect(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone)
+float3 shadingDirect(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
 {
     uint offset = hit.gbIndex;
     RayMarchingBSDF BSDF = loadGBuffer(offset);
@@ -716,7 +742,7 @@ float3 shadingDirect(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
 #else
     float3 mainNormal = BSDF.surface.getMainNormal(ls.l);
 #endif
-    float visibility = calcLightVisibility(hit, ls.l, mainNormal, ls.distance / voxelSize.x, cone);
+    float visibility = calcLightVisibility(hit, ls.l, mainNormal, ls.distance / voxelSize.x, cone, shadowSg);
 
     if (visibility > 0)
         return visibility * shading(offset, ls.l, v, ls.h, ls.lightColor) / ls.pdf;
@@ -724,7 +750,7 @@ float3 shadingDirect(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
 }
 
 #if USE_VISIBLE_MATERIAL
-float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone)
+float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
 {
     float3 radiance = 0;
     float3 throughput = 1;
@@ -742,7 +768,7 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         BSDF.updateCoverage(v, transmittanceThreshold, coverageBlend);
 
         // Expected direct surface contribution: shadingDirect already includes C(v).
-        radiance += throughput * shadingDirect(hit, v, sg, cone);
+        radiance += throughput * shadingDirect(hit, v, sg, cone, shadowSg);
 
         // Classify the coverage event explicitly. h == 0 can also mean an invalid
         // surface sample, so it must not be used to identify null transmission.
@@ -828,7 +854,7 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
 }
 
 #else
-float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone)
+float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
 {
     HitResult[MAX_BOUNCE + 1] hits;
     float3[MAX_BOUNCE + 1] ls;
@@ -878,7 +904,7 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         uint currentOffset = currentHit.gbIndex;
         float3 currentV = i == 0 ? v : -ls[i - 1];
 
-        reflectLights[i] += shadingDirect(currentHit, currentV, sg, cone);
+        reflectLights[i] += shadingDirect(currentHit, currentV, sg, cone, shadowSg);
         if (i == shadingPointCount - 1)
         {
 #if USE_ENV_MAP
@@ -942,7 +968,7 @@ float4 renderBackground(float3 direction)
 // Simple Lambert + shadow-ray shading for LOD heatmap visualization.
 // Samples the scene light and traces a visibility ray; baseColor is the
 // LOD heatmap hue modulated by N·L and shadow.
-float3 lambertShading(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, float3 baseColor)
+float3 lambertShading(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, float3 baseColor, inout UniformSampleGenerator shadowSg)
 {
     RayMarchingBSDF BSDF = loadGBuffer(hit.gbIndex);
     float3 posW = gridMin + hit.cell * voxelSize;
@@ -963,7 +989,7 @@ float3 lambertShading(HitResult hit, float3 v, inout UniformSampleGenerator sg, 
 #endif
     float NdotL = saturate(dot(N, ls.l));
 
-    float visibility = calcLightVisibility(hit, ls.l, N, ls.distance / voxelSize.x, cone);
+    float visibility = calcLightVisibility(hit, ls.l, N, ls.distance / voxelSize.x, cone, shadowSg);
 
     // Lambert: diffuse = baseColor * (N·L) * lightColor * visibility / (π * pdf)
     float3 diffuse = baseColor * NdotL * ls.lightColor * visibility * (1.0 / Pi) / max(ls.pdf, minPdf);
@@ -1007,7 +1033,8 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
     float initialDistance = (inOut.x + 1e-6) * length(delta);
     RayCone primaryCone = { coneTan, initialDistance * coneTan };
     float coverage;
-    HitResult hit = traceOctree(from, direction, -1, 0, primaryCone, initialDistance, -1, coverageView, coverage);
+    HitResult hit = traceOctree(from, direction, -1, 0, primaryCone, initialDistance, -1,
+                                coverageView ? OctreeQuery::Coverage : OctreeQuery::FirstHit, coverage);
 
     if (pickEnabled && all(pixel == selectedPixel))
     {
@@ -1025,6 +1052,8 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
 
     if (hit.hit)
     {
+        // Keep shadow decisions independent of light sampling and path continuation.
+        UniformSampleGenerator shadowSg = UniformSampleGenerator(pixel, frameIndex ^ 0x80000000u);
         float3 color = 0;
         switch (drawMode)
         {
@@ -1039,7 +1068,7 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
             }
         }
 #endif
-            color = shadingGlobal(hit, -direction, sg, primaryCone);
+            color = shadingGlobal(hit, -direction, sg, primaryCone, shadowSg);
             break;
         case ABSDFDrawMode::Coverage:
             color = float3(coverage);
@@ -1089,7 +1118,7 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
             }
 
             baseColor = colors[min(lodLevel, 5u)]; // Clamp to max color index
-            color = lambertShading(hit, -direction, sg, primaryCone, baseColor);
+            color = lambertShading(hit, -direction, sg, primaryCone, baseColor, shadowSg);
         }
             break;
         default:

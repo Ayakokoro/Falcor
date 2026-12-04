@@ -8,6 +8,7 @@
 #include "Utils/Math/FalcorMath.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <execution>
 #include <fstream>
 #include <filesystem>
@@ -858,7 +859,19 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         widget.text("Visible-material coarse LODs: " + std::to_string(mVisibleLODLevels));
         Gui::DropdownList modes = {{0, "Legacy VPA/TPA"}, {1, "Bitmask"}, {2, "Off"}};
         if (widget.dropdown("Internal visibility", modes, mInternalVisibilityMode)) mOptionsChanged = true;
-        if (widget.slider("Max null transmissions", mMaxTransmission, 0u, 1024u)) mOptionsChanged = true;
+        std::string maxTransmissionText = std::to_string(mMaxTransmission);
+        if (widget.textbox("Max null transmissions", maxTransmissionText))
+        {
+            uint32_t value = 0;
+            const char* end = maxTransmissionText.data() + maxTransmissionText.size();
+            const auto [ptr, error] = std::from_chars(maxTransmissionText.data(), end, value);
+            if (error == std::errc{} && ptr == end && value <= 1024u && value != mMaxTransmission)
+            {
+                mMaxTransmission = value;
+                mOptionsChanged = true;
+            }
+        }
+        widget.tooltip("Enter an integer from 0 to 1024 and press Enter to apply.");
         const bool rouletteWasActive = useTransmissionRoulette();
         mOptionsChanged |= widget.checkbox("Russian roulette for straight-through rays", mTransmissionRoulette);
         if (mTransmissionRoulette)

@@ -118,6 +118,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 Renderer 中选择文件，勾选 **Visible material (reload)** 即加载扩展，选择 **Draw Mode → Default** 查看材质着色；关闭可见材质开关后重新加载旧模式。
 新模式中的 **Internal visibility** 提供 `Legacy VPA/TPA`、`Bitmask`、`Off`。
+选择 `Bitmask` 时，渲染器在 4×4 八面体方向图上为入射和出射方向各取四个相邻掩码，跨接缝连续插值。每个 lobe 的可见性等于加权的共同可见样本数除以加权的出射可见样本数。两个方向重合且有可见样本时，结果为 1。已有的 `.bin.vbm` 可直接使用。
 这里的 Legacy 只切换内部可见性公式，材质仍是 8-lobe 可见材质。
 没有烘焙 mask 时，Bitmask 使用 `Q=1`；无效、错配或损坏的扩展会报告加载错误，
 不会将其按旧结构解释。`InternalVisibility` 绘制模式可查看所选入射方向与 lobe 的 Q，
@@ -143,6 +144,8 @@ createPass("RayMarchingPass", {
 保持 **Check Ellipsoid** 开启并关闭 **Check Coverage**，即可查看完全不透明的椭球轮廓。导出像素覆盖率时固定相机，将 `RayMarchingPass.color` 直接接到 `AccumulatePass.input`，累积子像素采样后将 `AccumulatePass.output` 保存为线性 EXR。
 `RayMarchingPass` 默认输出 1920 × 1080，创建时传入 `{"outputResolution": 512}` 即可按 512 × 512 原生渲染。
 
+**Check Coverage** 默认开启，直接光照（含环境光）使用随机透过阴影，即使 **Max Bounce** 为 0 也会查询。每条阴影射线抽取一个独立随机数，沿途累计遮挡率，首次超过它时判定遮挡。多个样本的平均可见性收敛到 `∏(1 − cᵢ)`，其中 `cᵢ` 沿用前向着色的方向覆盖率、**Coverage Blend** 和透过阈值。关闭 **Check Coverage** 后，第一个命中的代理即完全遮光。两种材质模式均可直接使用已有烘焙。
+
 要对最细 LOD 的直穿查询启用几何占用位图，可在创建 `RayMarchingPass` 时设置
 `"transmissionBricks": True`，或勾选 **Transmission leaf bricks (apply with Read)** 后点 **Read**。
 加载器从已有烘焙的八叉树底部两层生成 `4×4×4` 块，每块用 8 字节保存 64 个叶格的几何占用位，另用 4 字节保存首个叶格的数据索引。
@@ -157,7 +160,7 @@ createPass("RayMarchingPass", {
 Inspector 从保留的节点 polygons 调用与体素化相同的 `analyzeNode()`，重新生成材质、面积表和可选 mask；
 不从 `.vmat` 反推几何。`--visible-material` 使用当前平均可见法线拟合的 8-lobe 材质。
 若体素化时使用了 `--spec-gloss`，Inspector 也应传入该参数，以保持材质输入转换一致。
-`--visibility-bitmask` 同时启用可见材质和 mask 烘焙，并在 splitting 图中逐 lobe 应用双向可见性，
+`--visibility-bitmask` 同时启用可见材质和 mask 烘焙，并在 splitting 图中逐 lobe 应用与渲染器相同的连续双向可见性，
 `summary.txt` 也会写出 mask metadata 和方向位值。
 `--internal-visibility legacy|bitmask|off` 选择渲染时的内部可见性模式；显式选择 `bitmask` 同时启用其烘焙。
 可见材质默认选择 Bitmask，没有烘焙 mask 时使用 `Q=1`，与 Renderer 一致；旧 4-lobe 材质默认使用 VPA/TPA。

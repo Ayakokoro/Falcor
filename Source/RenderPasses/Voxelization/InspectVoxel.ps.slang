@@ -153,19 +153,10 @@ float3 shadeVoxel(float3 origin, float3 direction)
         }
         return coverage * sum / max(total, 1e-8f);
     }
-    VisibilityMaskPair pair = {0, 0, 0};
+    VisibilityMaskPair pair = {};
 #if USE_VISIBLE_MATERIAL
     if (checkVisibility && internalVisibilityMode == 1 && masksAvailable)
-    {
-        uint li = visibilityMaskDirectionIndex(l), vi = visibilityMaskDirectionIndex(v);
-        if (li < kVisibilityMaskDirectionCount && vi < kVisibilityMaskDirectionCount)
-        {
-            uint first = localIndex * kVisibilityMaskWordsPerRecord;
-            pair.incident = inspectorMasks[first + li];
-            pair.outgoing = inspectorMasks[first + vi];
-            pair.metadata = inspectorMasks[first + kVisibilityMaskDirectionCount];
-        }
-    }
+        pair = loadVisibilityMaskPair(inspectorMasks, localIndex * kVisibilityMaskWordsPerRecord, l, v);
 #endif
     float3 result = evalRayMarchingSurface(bsdf, l, v, h, checkVisibility,
         internalVisibilityMode, masksAvailable, pair);

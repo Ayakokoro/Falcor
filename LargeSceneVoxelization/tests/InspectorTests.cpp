@@ -88,7 +88,9 @@ void testSurfaceModes() {
     mask.metadata = material.sourceLobes() | (3u << 8);
     mask.masks[VisibilityMask::directionIndex(wo)] = 0xffffffffu;
     mask.masks[VisibilityMask::directionIndex(wi)] = 0xffff00ffu;
-    near(evaluateBakedSurface(voxel, &material, &mask, wi, wo), .5f * first + second,
+    // Of the 7/28 outgoing weight on texel 10, 5/28 pairs with itself
+    // and 1/28 pairs with texel 11. Texel 11 sees half of lobe 0 and all of lobe 1.
+    near(evaluateBakedSurface(voxel, &material, &mask, wi, wo), (11.f / 14.f) * first + (6.f / 7.f) * second,
          2e-6f, "Visibility was not applied inside the compact lobe sum.");
     mask.metadata = 1u | (1u << 8); // Inconsistent count must ignore the payload.
     near(evaluateBakedSurface(voxel, &material, &mask, wi, wo), off, 1e-7f,

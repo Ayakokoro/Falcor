@@ -680,14 +680,13 @@ struct SurfaceBRDF
                 frontSum += lobes[i].weight * std::max(0.0f, dot(lobes[i].normal, wo));
             if (frontSum <= 0) return value;
         }
+        const bool useMasks = visibleModel && masks && masks->lobeCount() == count;
+        const auto maskPair = useMasks ? VisibilityMask::filterPair(*masks, wi, wo) : VisibilityMask::FilteredPair{};
         for (uint32_t i = 0; i < count; ++i)
         {
             const float weight = visibleModel ?
                 lobes[i].weight * std::max(0.0f, dot(lobes[i].normal, wo)) / frontSum : lobes[i].weight;
-            float visibility = 1;
-            if (visibleModel && masks && masks->lobeCount() == count)
-                visibility = VisibilityMask::query(*masks, i,
-                    VisibilityMask::directionIndex(wi), VisibilityMask::directionIndex(wo)).value;
+            const float visibility = useMasks ? maskPair.query(i).value : 1.f;
             value += weight * evalLobe(lobes[i], wi, wo, h) * visibility;
         }
         return value;

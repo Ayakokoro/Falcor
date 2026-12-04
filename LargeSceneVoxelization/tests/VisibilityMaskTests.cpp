@@ -76,6 +76,46 @@ void testQueries() {
     require(VisibilityMask::directionIndex(float3(0, 0, -1)) == 15, "Lower octahedral fold mismatch.");
 }
 
+void testFilteredQueries() {
+    VisibilityMask::Data data;
+    data.metadata = 1u | (1u << 8);
+    data.masks[5] = data.masks[11] = data.masks[15] = 0xfu;
+    const auto view = VisibilityMask::direction(5);
+    for (const float y : {-1e-6f, 0.f, 1e-6f}) {
+        // Across the +X edge in octahedral space, one side sees texels 11 and 15,
+        // the other sees texels 3 and 7. Their weights meet at one half.
+        const float3 seam(0.5f, y, -0.5f);
+        const auto q = VisibilityMask::filterPair(data, seam, view).query(0);
+        require(q.supported && std::abs(q.value - 0.5f) < 1e-5f, "Filtered visibility jumped at an octahedral seam.");
+        const auto diagonal = VisibilityMask::filterPair(data, seam, seam).query(0);
+        require(diagonal.supported && std::abs(diagonal.value - 1.f) < 1e-6f, "Filtering lost diagonal visibility.");
+        require(std::abs(diagonal.outgoingSamples - 2.f) < 4e-5f, "Incorrect effective outgoing sample count.");
+    }
+    // A half-texel displacement from a center must reproduce a weighted
+    // intersection; at both centers the original integer query is recovered.
+    data.masks[6] = 0x3u;
+    const float3 midway(0, -.25f, .75f);
+    const auto half = VisibilityMask::filterPair(data, midway, view).query(0);
+    require(half.supported && std::abs(half.value - .75f) < 1e-6f, "Weighted conditional visibility is incorrect.");
+    const auto center = VisibilityMask::direction(6);
+    const auto indexed = VisibilityMask::query(data, 0, 6, 5);
+    require(std::abs(VisibilityMask::filterPair(data, center, view).query(0).value - indexed.value) < 1e-6f,
+            "A filtered texel-center pair differs from the indexed query.");
+    const auto invalid = VisibilityMask::filterPair(data, float3(0), view).query(0);
+    require(!invalid.supported && invalid.value == 1.f, "Invalid directions did not fall back.");
+    data.masks.fill(0);
+    const auto zero = VisibilityMask::filterPair(data, center, view).query(0);
+    require(!zero.supported && zero.value == 1.f, "Missing outgoing support did not fall back.");
+    data.masks[10] = 1u;
+    const float3 pole(0, 0, 1);
+    const auto partial = VisibilityMask::filterPair(data, pole, pole).query(0);
+    require(partial.supported && partial.outgoingSamples == .25f && partial.value == 1.f,
+            "Subsample outgoing support was rounded away.");
+    data.metadata &= 0xffu;
+    data.masks.fill(UINT32_MAX);
+    require(!VisibilityMask::filterPair(data, center, view).query(0).supported, "Filtering used an invalid compact lobe.");
+}
+
 void testLayers() {
     // The small rear sheets remain fully hidden by the large front sheet in
     // all four positive-Z bake directions. Extra area must not attenuate it.
@@ -281,6 +321,7 @@ void testFiles(const std::filesystem::path& dir) {
 int main(int argc, char** argv) {
     try {
         testQueries();
+        testFilteredQueries();
         testVisibleMaterials();
         testVisibleNormalAreaFit();
         testMaterialFiles(argc > 1 ? argv[1] : "visibility-mask-test-output");
