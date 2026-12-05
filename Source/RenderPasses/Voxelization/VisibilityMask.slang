@@ -12,14 +12,12 @@ static const uint kVisibilityMaskWordsPerRecord = 17;
 
 enum class InternalVisibilityMode : uint32_t
 {
-    Legacy = 0,
     Bitmask = 1,
     Off = 2,
 };
 FALCOR_ENUM_INFO(
     InternalVisibilityMode,
     {
-        { InternalVisibilityMode::Legacy, "Legacy one-way (VPA/TPA)" },
         { InternalVisibilityMode::Bitmask, "Bitmask" },
         { InternalVisibilityMode::Off, "Off" },
     }

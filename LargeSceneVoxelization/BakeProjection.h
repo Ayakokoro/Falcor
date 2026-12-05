@@ -41,18 +41,19 @@ private:
 using BakeProjectionFactory = std::function<std::unique_ptr<BakeProjectionBatch>()>;
 
 inline void storeBakedNode(const VoxelizationCore::AnalysisResult& result, VoxelData& voxel,
-                           const VoxelizationCore::NodeData& node, VisibleMaterialFile::Data* material,
+                           const VoxelizationCore::NodeData& node, VisibleMaterialFile::Data& material,
                            VisibilityMask::Data* mask, BakeTiming::Worker* timings, BakeProjectionBatch* deferredBatch) {
     voxel = result.voxelData;
     if (result.deferredMaterialInputs.empty()) {
-        if (material) *material = result.visibleMaterial;
+        material = result.visibleMaterial;
         if (mask) *mask = result.visibilityMask;
-        material = nullptr;
-        mask = nullptr;
     }
-    if (deferredBatch && voxel.isSolid())
+    if (deferredBatch && result.geometricArea > 0.0f) {
+        const bool deferMaterial = !result.deferredMaterialInputs.empty();
         deferredBatch->add(voxel, node.request.cell, node.polygons,
-                           {result.deferredMaterialInputs, material, mask, node.request.level, timings});
+                           {result.deferredMaterialInputs, deferMaterial ? &material : nullptr,
+                            deferMaterial ? mask : nullptr, node.request.level, timings});
+    }
 }
 
 inline void finishProjectionLevel(std::span<const std::unique_ptr<BakeProjectionBatch>> workers) {

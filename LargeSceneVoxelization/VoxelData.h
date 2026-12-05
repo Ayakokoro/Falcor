@@ -1,5 +1,4 @@
 #pragma once
-#include "ABSDF.h"
 #include "Ellipsoid.h"
 #include "OctahedralMap.h"
 #include <numeric>
@@ -8,21 +7,20 @@
 #define PROJECT_CIRCLE_AREA 2.35619449f
 
 struct VoxelData {
-    ABSDF ABSDF;
     Ellipsoid ellipsoid;
     OctahedralFunc primitiveProjAreaFunc;
     OctahedralFunc polygonsProjAreaFunc;
-    OctahedralFunc totalProjAreaFunc;
 
     void init() {
-        ABSDF.init();
+        ellipsoid.center = float3(0);
+        ellipsoid.B = zeros3x3();
         primitiveProjAreaFunc.init();
         polygonsProjAreaFunc.init();
-        totalProjAreaFunc.init();
     }
 
-    bool isSolid() const { return ABSDF.area > 0; }
 };
+static_assert(sizeof(VoxelData) == 176 && offsetof(VoxelData, primitiveProjAreaFunc) == 48 &&
+              offsetof(VoxelData, polygonsProjAreaFunc) == 112);
 
 struct OctreeNode {
     static constexpr uint NoData = UINT32_MAX;

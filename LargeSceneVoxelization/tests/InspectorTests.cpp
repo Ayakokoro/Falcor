@@ -54,9 +54,6 @@ float3 roughResponse(float3 n, float3 diffuse, float3 wi, float3 wo) {
 }
 
 void testSurfaceModes() {
-    VoxelData voxel; voxel.init();
-    for (auto& value : voxel.polygonsProjAreaFunc.coefficients) value = .25f;
-    for (auto& value : voxel.totalProjAreaFunc.coefficients) value = 1;
     VisibleMaterialFile::Data material;
     const float3 normals[] = {float3(0, 0, 1), float3(.6f, 0, .8f)};
     const float3 colors[] = {float3(1, 0, 0), float3(0, 1, 0)};
@@ -73,14 +70,12 @@ void testSurfaceModes() {
     const float3 wi(.8f, 0, .6f), wo(0, 0, 1);
     const float3 first = roughResponse(normals[0], colors[0], wi, wo) / 1.8f;
     const float3 second = .8f * roughResponse(normals[1], colors[1], wi, wo) / 1.8f;
-    const auto off = evaluateBakedSurface(voxel, &material, nullptr, wi, wo, InternalVisibilityMode::Off);
+    const auto off = evaluateBakedSurface(material, nullptr, wi, wo, InternalVisibilityMode::Off);
     near(off, first + second, 2e-6f, "Baked visible response differs from projected-area mixture.");
-    near(evaluateBakedSurface(voxel, &material, nullptr, wi, wo), off, 1e-7f,
+    near(evaluateBakedSurface(material, nullptr, wi, wo), off, 1e-7f,
          "Missing masks did not use renderer's bright fallback.");
-    near(evaluateBakedSurface(voxel, &material, nullptr, wi, wo, InternalVisibilityMode::Legacy),
-         .25f * off, 1e-7f, "Legacy one-way ratio differs from renderer.");
     const float3 sideLight = safeNormalize(float3(-.9f, 0, .43589f));
-    near(evaluateBakedSurface(voxel, &material, nullptr, sideLight, wo, InternalVisibilityMode::Off),
+    near(evaluateBakedSurface(material, nullptr, sideLight, wo, InternalVisibilityMode::Off),
          roughResponse(normals[0], colors[0], sideLight, wo) / 1.8f, 2e-6f,
          "Light-backfacing lobe was removed from view-area normalization.");
 
@@ -90,10 +85,12 @@ void testSurfaceModes() {
     mask.masks[VisibilityMask::directionIndex(wi)] = 0xffff00ffu;
     // Of the 7/28 outgoing weight on texel 10, 5/28 pairs with itself
     // and 1/28 pairs with texel 11. Texel 11 sees half of lobe 0 and all of lobe 1.
-    near(evaluateBakedSurface(voxel, &material, &mask, wi, wo), (11.f / 14.f) * first + (6.f / 7.f) * second,
+    near(evaluateBakedSurface(material, &mask, wi, wo, InternalVisibilityMode::Off), off, 1e-7f,
+         "Disabling internal visibility changed the unmasked response.");
+    near(evaluateBakedSurface(material, &mask, wi, wo), (11.f / 14.f) * first + (6.f / 7.f) * second,
          2e-6f, "Visibility was not applied inside the compact lobe sum.");
     mask.metadata = 1u | (1u << 8); // Inconsistent count must ignore the payload.
-    near(evaluateBakedSurface(voxel, &material, &mask, wi, wo), off, 1e-7f,
+    near(evaluateBakedSurface(material, &mask, wi, wo), off, 1e-7f,
          "Mismatched mask lobe count did not fall back.");
 }
 
@@ -142,7 +139,7 @@ struct Fixture {
         options.splittingBlockCount = 4;
         options.splittingBlockSize = 4;
         options.threadCount = 1;
-        options.visibleMaterial = true;
+        options.visibilityBitmask = false;
         options.internalVisibilityMode = InternalVisibilityMode::Off;
         auto result = analyzeNode(node, context, options);
         require(result.success, "Synthetic inspector node could not be analyzed.");

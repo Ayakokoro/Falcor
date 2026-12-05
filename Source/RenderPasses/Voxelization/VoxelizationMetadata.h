@@ -17,7 +17,8 @@ namespace VoxelizationMetadata
 
 inline constexpr const char* kFormat = "FalcorVoxelization";
 inline constexpr uint32_t kDenseVersion = 2;   // A payload for every topology node.
-inline constexpr uint32_t kCurrentVersion = 3; // Payloads only for the generated LODs.
+inline constexpr uint32_t kCompactVersion = 3; // Compact records containing legacy material and three projections.
+inline constexpr uint32_t kCurrentVersion = 4; // Compact geometry and two projections, paired with visible materials.
 inline constexpr const char* kSidecarSuffix = ".meta";
 
 struct Metadata
@@ -214,7 +215,7 @@ inline bool read(const std::filesystem::path& binaryPath, Metadata& metadata)
     if (!hasFormat || !hasVersion || !hasMaxDepth || !hasGeneratedLodLevels ||
         !hasProjectionEncoding || !hasProjectionResolution)
         return false;
-    if (parsed.version != kDenseVersion && parsed.version != kCurrentVersion)
+    if (parsed.version != kDenseVersion && parsed.version != kCompactVersion && parsed.version != kCurrentVersion)
         return false;
     if (parsed.binarySize != 0)
     {

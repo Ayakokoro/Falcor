@@ -18,15 +18,13 @@ int main(int argc, char* argv[]) {
     bool hasCubicResolution = false;
     uint32_t sampleFrequency = 1024;
     uint32_t lodLevels = 0;
-    LODBuildMode lodMode = LODBuildMode::Approximate;
     uint32_t maxPolygonsPerNode = SAFE_PER_NODE_POLYGON_LIMIT;
     uint32_t numThreads = 0;           // 0 = auto-detect
     std::string tmpDir = "./tmp";
     bool keepTemp = true;              // default: preserve temp files
     bool useInMemory = false;
     bool useSpecGlossMaterials = false; // default matches Falcor FBX import
-    bool visibleMaterial = false;
-    bool visibilityBitmask = false;
+    bool visibilityBitmask = true;
     bool detailedTimings = false;
     bool useSlangProjection = false;
     bool useSlangClip = false;
@@ -66,15 +64,10 @@ int main(int argc, char* argv[]) {
             sampleFrequency = (uint32_t)std::stoul(argv[++i]);
         } else if ((arg == "-l" || arg == "--lod-levels") && i + 1 < argc) {
             lodLevels = (uint32_t)std::stoul(argv[++i]);
-        } else if ((arg == "--lod-mode" || arg == "--lod-method") && i + 1 < argc) {
-            std::string mode = argv[++i];
-            if (mode == "approximate" || mode == "approx") {
-                lodMode = LODBuildMode::Approximate;
-            } else if (mode == "brute-force" || mode == "bruteforce" || mode == "exact") {
-                lodMode = LODBuildMode::BruteForce;
-            } else {
-                std::cerr << "Unknown LOD mode: " << mode
-                          << " (expected approximate or brute-force)\n";
+        } else if (arg == "--lod-mode" || arg == "--lod-method") {
+            const std::string_view mode = i + 1 < argc ? argv[++i] : "";
+            if (mode != "brute-force" && mode != "bruteforce" && mode != "exact") {
+                std::cerr << "Only independently baked LODs are supported. Use --lod-levels N.\n";
                 return 1;
             }
         } else if (arg == "--max-polygons-per-node" && i + 1 < argc) {
@@ -92,10 +85,11 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--timings") {
             detailedTimings = true;
         } else if (arg == "--visible-material") {
-            visibleMaterial = true;
+            continue; // Compatibility with scripts that explicitly requested visible materials.
         } else if (arg == "--visibility-bitmask") {
             visibilityBitmask = true;
-            visibleMaterial = true;
+        } else if (arg == "--no-visibility-bitmask") {
+            visibilityBitmask = false;
         } else if (arg == "--spec-gloss") {
             useSpecGlossMaterials = true;
         } else if (arg[0] != '-') {
@@ -118,17 +112,15 @@ int main(int argc, char* argv[]) {
                   << "  --clip-backend <cpu|slang>  Clip triangles at the leaf and exact LOD levels (default: cpu)\n"
                   << "  --projection-backend <cpu|slang>  Projection maps, visible materials and visibility masks (default: cpu)\n"
                   << "  -l, --lod-levels <N>  Additional coarse LOD levels (0 = leaves only)\n"
-                  << "  --lod-mode <mode>     approximate or brute-force (default: approximate)\n"
                   << "  --max-polygons-per-node <N>  Per-node cap; 0 = unlimited\n"
                   << "  -t, --threads <N> Number of clip/analyze threads (default: auto-detect)\n"
                   << "  --timings         Detailed per-task/per-worker elapsed times (stage times always printed)\n"
                   << "  --tmp-dir <path>  Temp directory for intermediate files (default: ./tmp/)\n"
                   << "  --keep-temp       Keep temp files after completion (default)\n"
                   << "  --clean           Delete temp files after completion\n"
-                  << "  --in-memory       Use original in-memory pipeline (default: disk-backed)\n"
+                  << "  --in-memory       Bake leaves in memory; multi-level bakes use disk-backed clipping\n"
                   << "  --spec-gloss      Explicitly use SpecGloss input conversion (default: MetalRough)\n";
-        std::cout << "  --visible-material    Bake an optional 8-lobe .vmat extension; keep the legacy .bin\n"
-                  << "  --visibility-bitmask  Also bake paired .vbm masks (implies --visible-material)\n";
+        std::cout << "  --no-visibility-bitmask  Write geometry and 8-lobe visible material without the default .vbm masks\n";
         return 0;
     }
 
@@ -143,12 +135,10 @@ int main(int argc, char* argv[]) {
     VoxelizationConfig config;
     config.baseResolution = resolution;
     config.minResolution = minResolution;
-    config.visibleMaterial = visibleMaterial;
     config.visibilityBitmask = visibilityBitmask;
     config.sampleFrequency = sampleFrequency;
     config.useSpecGlossMaterials = useSpecGlossMaterials;
     config.lodLevels = lodLevels;
-    config.lodMode = lodMode;
     config.maxPolygonsPerNode = maxPolygonsPerNode;
     config.detailedTimings = detailedTimings;
 
@@ -164,9 +154,10 @@ int main(int argc, char* argv[]) {
     std::cout << "  Projection:  " << (useSlangProjection ? "slang" : "cpu") << std::endl;
     std::cout << "  Octa SPP:    " << OCTA_SAMPLES_PER_TEXEL << std::endl;
     std::cout << "  LOD levels:  " << lodLevels << std::endl;
-    std::cout << "  LOD mode:    "
-              << (lodMode == LODBuildMode::Approximate ? "approximate" : "brute-force")
-              << std::endl;
+    if (useInMemory && lodLevels > 0) {
+        std::cout << "  Requested coarse LODs use disk-backed clipping.\n";
+        useInMemory = false;
+    }
     std::cout << "  Poly cap:    " << maxPolygonsPerNode
               << (maxPolygonsPerNode == 0 ? " (unlimited)" : "") << std::endl;
     std::cout << "  Threads:     " << numThreads << std::endl;

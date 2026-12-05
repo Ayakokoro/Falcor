@@ -11,7 +11,7 @@ struct VisibleNode
 struct ProjectionPolygon
 {
     float4 vertices[6]; // Relative to cellCenter.
-    float4 normalArea;
+    float4 normal;
     uint vertexCount, padding0, padding1, padding2;
 };
 

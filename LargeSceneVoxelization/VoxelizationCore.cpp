@@ -218,9 +218,9 @@ PolygonUvInfo polygonUvInfo(const Polygon& polygon, const Triangle& triangle,
     return result;
 }
 
-ABSDFInput makeAggregateInput(const PreparedPolygon& prepared,
-                              const AnalysisContext& context,
-                              float nodeScale)
+VisibleABSDFInput makeVisibleInput(const PreparedPolygon& prepared,
+                                  const AnalysisContext& context,
+                                  float nodeScale)
 {
     const Polygon& polygon = *prepared.polygon;
     const Triangle& triangle = prepared.sourceTriangle;
@@ -314,11 +314,11 @@ ABSDFInput makeAggregateInput(const PreparedPolygon& prepared,
             normal * tangentNormal.z);
     }
 
-    return ABSDFInput{
+    return VisibleABSDFInput{
         float3(baseColorValue),
         specularValue,
         shadingNormal,
-        polygon.calcArea()};
+        polygon.calcArea(), 0.0f};
 }
 
 struct PointMaterial
@@ -378,7 +378,7 @@ float3 samplePointNormal(const PreparedPolygon& prepared,
         context.textures.normalMap[prepared.materialId].width <= 0)
         return triangle.lerpNormal(leafCoordinate);
 
-    // Use the same normal-map decode and triangle frame as makeAggregateInput,
+    // Use the same normal-map decode and triangle frame as makeVisibleInput,
     // but sample the original texture at this surface point for the reference.
     const float4 texel = sampleTextureLod0(context.textures.normalMap,
         prepared.materialId, uv, float4(0.5f, 0.5f, 1.0f, 1.0f));
@@ -574,48 +574,12 @@ struct SurfaceBRDF
 {
     std::array<SurfaceLobe, VISIBLE_LOBE_COUNT> lobes{};
     uint32_t count = 0;
-    bool visibleModel = false;
 
-    void init(const ABSDF& absdf)
+    explicit SurfaceBRDF(const VisibleMaterialFile::Data& material)
     {
-        count = 0;
-        visibleModel = false;
-        for (uint32_t i = 0; i < LOBE_COUNT; ++i)
-        {
-            const ABSDFLobe& source = absdf.lobes[i];
-            if (!source.isValid())
-                continue;
-
-            SurfaceLobe& target = lobes[count++];
-            target.weight = source.weight;
-            target.normal = safeNormalize(source.normal);
-            target.tangent = buildTangent(target.normal);
-            target.bitangent = cross(target.normal, target.tangent);
-            target.diffuse = source.diffuse;
-            target.specular = source.specular;
-            target.roughness = std::max(source.rough, 0.01f);
-            target.alpha = target.roughness * target.roughness;
-        }
-
-        if (count == 0)
-        {
-            SurfaceLobe& target = lobes[0];
-            target.weight = 1.0f;
-            target.normal = float3(0, 0, 1);
-            target.tangent = buildTangent(target.normal);
-            target.bitangent = cross(target.normal, target.tangent);
-            target.roughness = 0.01f;
-            target.alpha = target.roughness * target.roughness;
-            count = 1;
-        }
-    }
-
-    void init(const VisibleMaterialFile::Data& material)
-    {
-        count = 0;
-        visibleModel = true;
+        const uint32_t sourceLobes = material.sourceLobes();
         for (uint32_t i = 0; i < VISIBLE_LOBE_COUNT; ++i) {
-            if (!(material.sourceLobes() & (1u << i))) continue;
+            if (!(sourceLobes & (1u << i))) continue;
             const auto& in = material.lobes[i];
             auto& out = lobes[count++];
             out.weight = in.weight;
@@ -632,19 +596,12 @@ struct SurfaceBRDF
     float3 evalLobe(const SurfaceLobe& lobe, const float3& wi,
                    const float3& wo, const float3& h) const
     {
-        bool negative = dot(wo, lobe.normal) < 0.0f;
         float3 lightLocal(
             dot(wi, lobe.tangent), dot(wi, lobe.bitangent), dot(wi, lobe.normal));
         float3 viewLocal(
             dot(wo, lobe.tangent), dot(wo, lobe.bitangent), dot(wo, lobe.normal));
         float3 halfLocal(
             dot(h, lobe.tangent), dot(h, lobe.bitangent), dot(h, lobe.normal));
-        if (negative && !visibleModel)
-        {
-            lightLocal = -lightLocal;
-            viewLocal = -viewLocal;
-            halfLocal = -halfLocal;
-        }
 
         if (lightLocal.z <= 0.0f || viewLocal.z <= 0.0f)
             return float3(0);
@@ -675,17 +632,14 @@ struct SurfaceBRDF
     {
         float3 value(0);
         float frontSum = 0;
-        if (visibleModel) {
-            for (uint32_t i = 0; i < count; ++i)
-                frontSum += lobes[i].weight * std::max(0.0f, dot(lobes[i].normal, wo));
-            if (frontSum <= 0) return value;
-        }
-        const bool useMasks = visibleModel && masks && masks->lobeCount() == count;
+        for (uint32_t i = 0; i < count; ++i)
+            frontSum += lobes[i].weight * std::max(0.0f, dot(lobes[i].normal, wo));
+        if (frontSum <= 0) return value;
+        const bool useMasks = masks && masks->lobeCount() == count;
         const auto maskPair = useMasks ? VisibilityMask::filterPair(*masks, wi, wo) : VisibilityMask::FilteredPair{};
         for (uint32_t i = 0; i < count; ++i)
         {
-            const float weight = visibleModel ?
-                lobes[i].weight * std::max(0.0f, dot(lobes[i].normal, wo)) / frontSum : lobes[i].weight;
+            const float weight = lobes[i].weight * std::max(0.0f, dot(lobes[i].normal, wo)) / frontSum;
             const float visibility = useMasks ? maskPair.query(i).value : 1.f;
             value += weight * evalLobe(lobes[i], wi, wo, h) * visibility;
         }
@@ -697,34 +651,13 @@ struct SurfaceBRDF
         float result = 0;
         for (uint32_t i = 0; i < count; ++i)
         {
-            float nDotH = dot(lobes[i].normal, h);
-            if (visibleModel && nDotH <= 0) continue;
-            if (nDotH < 0)
-                nDotH = -nDotH;
+            const float nDotH = dot(lobes[i].normal, h);
+            if (nDotH <= 0) continue;
             result += lobes[i].weight * ggx(nDotH, lobes[i].alpha);
         }
         return result;
     }
 };
-
-float3 evaluateSurface(const SurfaceBRDF& surface, const VoxelData& voxelData,
-                       const VisibilityMask::Data* masks, const float3& wi,
-                       const float3& wo, const float3& halfVector,
-                       InternalVisibilityMode mode)
-{
-    if (surface.visibleModel && mode == InternalVisibilityMode::Bitmask)
-        return surface.eval(wi, wo, halfVector, masks);
-
-    float visibility = 1;
-    if (mode != InternalVisibilityMode::Off)
-    {
-        // The legacy material always uses the one-way projection ratio.
-        const float totalArea = voxelData.totalProjAreaFunc.eval(wi);
-        if (totalArea > 0)
-            visibility = std::clamp(voxelData.polygonsProjAreaFunc.eval(wi) / totalArea, 0.0f, 1.0f);
-    }
-    return surface.eval(wi, wo, halfVector) * visibility;
-}
 
 float3 octahedralMapping(uint32_t x, uint32_t y, uint32_t resolution)
 {
@@ -771,21 +704,6 @@ bool upperHemisphereDiskDirection(uint32_t x, uint32_t y,
     return true;
 }
 
-const OctahedralFunc& selectProjectionAreaFunction(
-    const VoxelData& voxelData, ProjectionAreaFunctionType type)
-{
-    switch (type)
-    {
-    case ProjectionAreaFunctionType::PrimitiveProjArea:
-        return voxelData.primitiveProjAreaFunc;
-    case ProjectionAreaFunctionType::PolygonsProjArea:
-        return voxelData.polygonsProjAreaFunc;
-    case ProjectionAreaFunctionType::TotalProjArea:
-    default:
-        return voxelData.totalProjAreaFunc;
-    }
-}
-
 void computeProjectionMap(FunctionMap& output, ProjectionAreaFunctionType type,
                          const VoxelData& voxelData, const PolygonRange& range,
                          const std::vector<Polygon>& polygons,
@@ -799,8 +717,8 @@ void computeProjectionMap(FunctionMap& output, ProjectionAreaFunctionType type,
     output.approximation.assign(count, 0);
     output.error.assign(count, 0);
 
-    const OctahedralFunc& approximation =
-        selectProjectionAreaFunction(voxelData, type);
+    const bool primitive = type == ProjectionAreaFunctionType::PrimitiveProjArea;
+    const OctahedralFunc& approximation = primitive ? voxelData.primitiveProjAreaFunc : voxelData.polygonsProjAreaFunc;
     for (uint32_t y = 0; y < output.height; ++y)
     {
         for (uint32_t x = 0; x < output.width; ++x)
@@ -810,13 +728,11 @@ void computeProjectionMap(FunctionMap& output, ProjectionAreaFunctionType type,
                 continue; // output arrays were initialized to zero
 
             float exact = 0;
-            if (type == ProjectionAreaFunctionType::PrimitiveProjArea)
+            if (primitive)
                 exact = primitiveProjectionArea(
                     voxelData.ellipsoid, range, direction, sampleFrequency);
-            else if (type == ProjectionAreaFunctionType::PolygonsProjArea)
-                exact = range.calcVisibleProjAreaRaster(polygons, direction);
             else
-                exact = range.calcTotalProjArea(polygons, direction);
+                exact = range.calcVisibleProjAreaRaster(polygons, direction);
 
             const float approx = approximation.eval(direction);
             const size_t index = size_t(y) * output.width + x;
@@ -827,12 +743,12 @@ void computeProjectionMap(FunctionMap& output, ProjectionAreaFunctionType type,
     }
 }
 
-void computeSplittingMap(Float4Map& output, const VoxelData& voxelData,
+void computeSplittingMap(Float4Map& output,
                          const std::vector<PreparedPolygon>& polygons,
                          const AnalysisContext& context,
                          float nodeScale, const AnalysisOptions& options,
-                   const VisibleMaterialFile::Data* visibleMaterial,
-                   const VisibilityMask::Data* visibilityMask)
+                         const VisibleMaterialFile::Data& visibleMaterial,
+                         const VisibilityMask::Data* visibilityMask)
 {
     if (options.splittingBlockCount == 0 || options.splittingBlockSize == 0)
         return;
@@ -846,12 +762,7 @@ void computeSplittingMap(Float4Map& output, const VoxelData& voxelData,
     output.height = output.width;
     output.values.assign(size_t(output.width) * output.height, float4(0));
 
-    const SurfaceBRDF surface = [&]() {
-        SurfaceBRDF value;
-        if (visibleMaterial) value.init(*visibleMaterial);
-        else value.init(voxelData.ABSDF);
-        return value;
-    }();
+    const SurfaceBRDF surface(visibleMaterial);
 
     const uint32_t blockCount = options.splittingBlockCount;
     const uint32_t blockSize = options.splittingBlockSize;
@@ -931,8 +842,7 @@ void computeSplittingMap(Float4Map& output, const VoxelData& voxelData,
                 const float lobeBsdf =
                     lobeValue.x * 0.299f + lobeValue.y * 0.587f + lobeValue.z * 0.114f;
 
-                const float3 approximationValue = evaluateSurface(surface, voxelData,
-                    visibilityMask, wi, wo, halfVector, options.internalVisibilityMode);
+                const float3 approximationValue = surface.eval(wi, wo, halfVector, visibilityMask);
                 const float approximate = dot(approximationValue, float3(0.299f, 0.587f, 0.114f));
 
                 output.values[size_t(y) * output.width + x] = float4(
@@ -947,11 +857,11 @@ void computeSplittingMap(Float4Map& output, const VoxelData& voxelData,
     parallelRows(output.height, options.threadCount, processRows);
 }
 
-void computeNdfMap(Float4Map& output, const VoxelData& voxelData,
+void computeNdfMap(Float4Map& output,
                    const std::vector<PreparedPolygon>& polygons,
                    const AnalysisContext& context,
                    float nodeScale, const AnalysisOptions& options,
-                   const VisibleMaterialFile::Data* visibleMaterial)
+                   const VisibleMaterialFile::Data& visibleMaterial)
 {
     const uint32_t resolution = options.ndfResolution;
     if (resolution == 0)
@@ -961,12 +871,7 @@ void computeNdfMap(Float4Map& output, const VoxelData& voxelData,
     output.height = resolution;
     output.values.assign(size_t(resolution) * resolution, float4(0));
 
-    const SurfaceBRDF surface = [&]() {
-        SurfaceBRDF value;
-        if (visibleMaterial) value.init(*visibleMaterial);
-        else value.init(voxelData.ABSDF);
-        return value;
-    }();
+    const SurfaceBRDF surface(visibleMaterial);
     const uint32_t samplesPerPolygon = std::max(1u, options.samplesPerPolygon);
 
     auto processRows = [&](uint32_t rowBegin, uint32_t rowEnd) {
@@ -1029,17 +934,14 @@ float3 samplePolygonSurface(const Polygon& polygon, const float2& u)
     return samplePointOnPolygon(polygon, u);
 }
 
-float3 evaluateBakedSurface(const VoxelData& voxelData,
-                           const VisibleMaterialFile::Data* visibleMaterial,
+float3 evaluateBakedSurface(const VisibleMaterialFile::Data& visibleMaterial,
                            const VisibilityMask::Data* visibilityMask,
                            const float3& wi, const float3& wo,
                            InternalVisibilityMode mode)
 {
-    SurfaceBRDF surface;
-    if (visibleMaterial) surface.init(*visibleMaterial);
-    else surface.init(voxelData.ABSDF);
-    return evaluateSurface(surface, voxelData, visibilityMask, wi, wo,
-                           safeNormalize(wi + wo), mode);
+    const SurfaceBRDF surface(visibleMaterial);
+    return surface.eval(wi, wo, safeNormalize(wi + wo),
+                        mode == InternalVisibilityMode::Bitmask ? visibilityMask : nullptr);
 }
 
 uint64_t makeNodeKey(uint32_t level, const int3& cell)
@@ -1387,29 +1289,26 @@ AnalysisResult analyzeNode(const NodeData& node,
 
     timer.next(timings, BakeTiming::Task::MaterialInputs);
     std::vector<VisibleABSDFInput> visibleInputs;
-    if (options.visibleMaterial || options.visibilityBitmask)
-        visibleInputs.reserve(preparedPolygons.size());
+    visibleInputs.reserve(preparedPolygons.size());
     for (const PreparedPolygon& prepared : preparedPolygons)
     {
-        const ABSDFInput input = makeAggregateInput(prepared, context, nodeScale);
-        result.voxelData.ABSDF.accumulate(input);
-        if (options.visibleMaterial || options.visibilityBitmask)
-            visibleInputs.push_back({input.baseColor, input.specular, input.normal, input.area, 0.0f});
+        const VisibleABSDFInput input = makeVisibleInput(prepared, context, nodeScale);
+        result.geometricArea += input.area;
+        visibleInputs.push_back(input);
     }
-    result.voxelData.ABSDF.normalizeSelf();
     timer.stop();
 
-    if (options.deferVisibleMaterial && result.voxelData.isSolid())
+    if (options.deferVisibleMaterial && result.geometricArea > 0)
         result.deferredMaterialInputs = std::move(visibleInputs);
-    else if (options.visibleMaterial || options.visibilityBitmask)
+    else
     {
-        // One reusable arena per analysis worker, allocated only in the opt-in path.
+        // One reusable raster scratch arena per analysis worker.
         thread_local VisibilityMaskBake::ProjectionMaps scratch;
         result.visibleMaterial = bakeVisibleMaterial(visibleInputs, node.polygons, range,
             node.request.level, scratch, options.visibilityBitmask ? &result.visibilityMask : nullptr, timings);
     }
 
-    if (result.voxelData.isSolid())
+    if (result.geometricArea > 0)
     {
         if (timings) ++timings->solidNodes;
         timer.next(timings, BakeTiming::Task::EllipsoidFit);
@@ -1431,9 +1330,6 @@ AnalysisResult analyzeNode(const NodeData& node,
             validation.exactVisibleArea = range.calcVisibleProjAreaRaster(
                 node.polygons, direction);
             validation.octaVisibleArea = result.voxelData.polygonsProjAreaFunc.eval(direction);
-            validation.exactTotalArea = range.calcTotalProjArea(
-                node.polygons, direction);
-            validation.octaTotalArea = result.voxelData.totalProjAreaFunc.eval(direction);
             result.projectionValidation.push_back(validation);
         }
     }
@@ -1450,28 +1346,20 @@ AnalysisResult analyzeNode(const NodeData& node,
             ProjectionAreaFunctionType::PolygonsProjArea,
             result.voxelData, range, node.polygons,
             options.sphericalResolution, options.sampleFrequency);
-        computeProjectionMap(
-            result.projectionMaps[static_cast<size_t>(ProjectionAreaFunctionType::TotalProjArea)],
-            ProjectionAreaFunctionType::TotalProjArea,
-            result.voxelData, range, node.polygons,
-            options.sphericalResolution, options.sampleFrequency);
     }
 
     if (options.computeSplittingError)
     {
         computeSplittingMap(
-            result.splittingError, result.voxelData, preparedPolygons,
-            context, nodeScale, options,
-            (options.visibleMaterial || options.visibilityBitmask) ? &result.visibleMaterial : nullptr,
-            options.visibilityBitmask ? &result.visibilityMask : nullptr);
+            result.splittingError, preparedPolygons, context, nodeScale, options, result.visibleMaterial,
+            options.visibilityBitmask && options.internalVisibilityMode == InternalVisibilityMode::Bitmask
+                ? &result.visibilityMask : nullptr);
     }
 
     if (options.computeNdf)
     {
         computeNdfMap(
-            result.ndf, result.voxelData, preparedPolygons,
-            context, nodeScale, options,
-            (options.visibleMaterial || options.visibilityBitmask) ? &result.visibleMaterial : nullptr);
+            result.ndf, preparedPolygons, context, nodeScale, options, result.visibleMaterial);
     }
 
     return result;

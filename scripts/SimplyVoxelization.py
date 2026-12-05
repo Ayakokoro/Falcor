@@ -1,18 +1,14 @@
-import falcor
+"""Run the standalone voxel baker with its normal command-line arguments."""
+from pathlib import Path
+import os
+import subprocess
+import sys
 
-def render_graph_Pass():
-    g = RenderGraph("Voxelization")
-
-    voxel_pass = createPass("VoxelizationPass")
-
-    g.addPass(voxel_pass,"VoxelizationPass")
-
-    g.markOutput("VoxelizationPass.dummy")
-
-    return g
-
-Graph = render_graph_Pass()
-try:
-    m.addGraph(Graph)
-except NameError:
-    pass
+if 'm' in globals():
+    print("Bake with LargeSceneVoxelization, then open scripts/Voxelization.py in Mogwai to render the .bin file.")
+elif __name__ == "__main__":
+    build = Path(__file__).resolve().parents[1] / "LargeSceneVoxelization" / "build"
+    baker = build / "Release" / "LargeSceneVoxelization.exe" if os.name == "nt" else build / "LargeSceneVoxelization"
+    if not baker.is_file():
+        sys.exit(f"Build the standalone LargeSceneVoxelization target first: {baker}")
+    sys.exit(subprocess.call([str(baker), *sys.argv[1:]]))

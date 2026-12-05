@@ -57,21 +57,18 @@ enum class ProjectionAreaFunctionType : uint32_t
 {
     PrimitiveProjArea = 0,
     PolygonsProjArea = 1,
-    TotalProjArea = 2,
 };
 
 // Same values and missing-mask fallback as the renderer's InternalVisibilityMode.
 enum class InternalVisibilityMode : uint32_t
 {
-    Legacy = 0,
     Bitmask = 1,
     Off = 2,
 };
 
 struct AnalysisOptions
 {
-    bool visibleMaterial = false;
-    bool visibilityBitmask = false;
+    bool visibilityBitmask = true;
     InternalVisibilityMode internalVisibilityMode = InternalVisibilityMode::Bitmask;
     uint32_t sampleFrequency = 1024;
     uint32_t samplesPerPolygon = 4;
@@ -95,8 +92,6 @@ struct ProjectionValidation
     float3 direction = float3(0);
     float exactVisibleArea = 0;
     float octaVisibleArea = 0;
-    float exactTotalArea = 0;
-    float octaTotalArea = 0;
 };
 
 struct FunctionMap
@@ -124,11 +119,12 @@ struct AnalysisResult
     std::string error;
 
     VoxelData voxelData;
+    float geometricArea = 0; // Available before a deferred GPU material fit completes.
     VisibleMaterialFile::Data visibleMaterial;
     VisibilityMask::Data visibilityMask;
     std::vector<VisibleABSDFInput> deferredMaterialInputs; // Filled only for solid nodes in a GPU batch.
     std::vector<ProjectionValidation> projectionValidation;
-    std::array<FunctionMap, 3> projectionMaps;
+    std::array<FunctionMap, 2> projectionMaps;
     // R: direct-geometry MC reference; G: selected baked surface response;
     // B: |R-G|; A: visible-material-only error (before incident visibility).
     Float4Map splittingError;
@@ -137,10 +133,8 @@ struct AnalysisResult
 
 // Conditional surface response, including the incident cosine exactly once.
 // Coverage and inter-voxel shadows are deliberately outside this local diagnostic.
-// A null material selects the legacy four-lobe path; missing/invalid masks use
-// the renderer's bright fallback in the visible-material Bitmask mode.
-float3 evaluateBakedSurface(const VoxelData& voxelData,
-                           const VisibleMaterialFile::Data* visibleMaterial,
+// Missing/invalid mask samples use the renderer's bright fallback.
+float3 evaluateBakedSurface(const VisibleMaterialFile::Data& visibleMaterial,
                            const VisibilityMask::Data* visibilityMask,
                            const float3& wi, const float3& wo,
                            InternalVisibilityMode mode = InternalVisibilityMode::Bitmask);

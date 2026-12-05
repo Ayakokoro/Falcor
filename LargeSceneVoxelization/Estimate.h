@@ -106,7 +106,7 @@ inline const auto& octahedralProjectionDirections()
     return directions;
 }
 
-// Fill three direction-dependent projection-area functions. Each texel is
+// Fill the ellipsoid and visible polygon projection maps. Each texel is
 // supersampled inside its octahedral cell and stores the average area; no
 // Lebedev weight or SH basis evaluation is involved.
 inline void computeOctahedralProjectionAreas(
@@ -118,7 +118,6 @@ inline void computeOctahedralProjectionAreas(
 {
     voxelData.primitiveProjAreaFunc.init();
     voxelData.polygonsProjAreaFunc.init();
-    voxelData.totalProjAreaFunc.init();
 
     const uint32_t frequency = std::max(1u, sampleFrequency);
     constexpr uint32_t samplesPerTexel = OCTA_SAMPLES_PER_TEXEL;
@@ -135,7 +134,6 @@ inline void computeOctahedralProjectionAreas(
             const uint32_t index = y * OCTA_RES + x;
             float primitiveArea = 0.0f;
             float visibleArea = 0.0f;
-            float totalArea = 0.0f;
 
             for (uint32_t sample = 0; sample < samplesPerTexel; ++sample)
             {
@@ -147,8 +145,6 @@ inline void computeOctahedralProjectionAreas(
                 timer.next(timings, BakeTiming::Task::VisibleProjection);
                 visibleArea += range.calcVisibleProjAreaRaster(
                     polygons, direction);
-                timer.next(timings, BakeTiming::Task::TotalProjection);
-                totalArea += range.calcTotalProjArea(polygons, direction);
             }
 
             const float inverseSampleCount = 1.0f / float(samplesPerTexel);
@@ -156,8 +152,6 @@ inline void computeOctahedralProjectionAreas(
                 primitiveArea * inverseSampleCount;
             voxelData.polygonsProjAreaFunc.coefficients[index] =
                 visibleArea * inverseSampleCount;
-            voxelData.totalProjAreaFunc.coefficients[index] =
-                totalArea * inverseSampleCount;
         }
     }
 }

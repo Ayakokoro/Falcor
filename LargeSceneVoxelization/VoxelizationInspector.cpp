@@ -66,9 +66,8 @@ void printUsage()
         << "  --block-size <N>          Outgoing octahedral grid per side\n"
         << "  --ndf-resolution <N>      NDF disk map resolution\n"
         << "  --threads <N>             Map worker threads; 0 = auto\n"
-        << "  --visible-material       Use visible 8-lobe material in diagnostics\n"
-        << "  --visibility-bitmask     Bake and use per-lobe masks; implies visible material\n"
-        << "  --internal-visibility legacy|bitmask|off (default bitmask for visible material)\n"
+        << "  --no-visibility-bitmask   Skip baking the per-lobe visibility masks\n"
+        << "  --internal-visibility bitmask|off (default bitmask)\n"
         << "  --dump-polygons           Write every clipped polygon to polygons.txt\n"
         << "  --out <path>              Output directory (default ./voxel_debug)\n"
         << "  --help                    Show this help\n";
@@ -175,20 +174,15 @@ Arguments parseArguments(int argc, char* argv[])
             args.analysis.threadCount = parseUint(
                 nextValue(i, argc, argv, "--threads"), "--threads");
         else if (option == "--visible-material")
-            args.analysis.visibleMaterial = true;
-        else if (option == "--visibility-bitmask") {
-            args.analysis.visibleMaterial = true;
+            continue; // Compatibility with commands that opted in to visible materials.
+        else if (option == "--visibility-bitmask")
             args.analysis.visibilityBitmask = true;
-        }
+        else if (option == "--no-visibility-bitmask")
+            args.analysis.visibilityBitmask = false;
         else if (option == "--internal-visibility") {
             const std::string mode = nextValue(i, argc, argv, "--internal-visibility");
-            if (mode == "legacy")
-                args.analysis.internalVisibilityMode = VoxelizationCore::InternalVisibilityMode::Legacy;
-            else if (mode == "bitmask") {
+            if (mode == "bitmask")
                 args.analysis.internalVisibilityMode = VoxelizationCore::InternalVisibilityMode::Bitmask;
-                args.analysis.visibleMaterial = true;
-                args.analysis.visibilityBitmask = true;
-            }
             else if (mode == "off")
                 args.analysis.internalVisibilityMode = VoxelizationCore::InternalVisibilityMode::Off;
             else
@@ -382,14 +376,13 @@ void writeSummary(const fs::path& outputDir,
         << node.request.cell.z << '\n';
     out << "polygonCount=" << node.polygons.size() << '\n';
     out << "storedPolygonCount=" << node.storedPolygonCount << '\n';
-    out << "area=" << result.voxelData.ABSDF.area << '\n';
+    out << "area=" << result.geometricArea << '\n';
     out << "sampleFrequency=" << options.sampleFrequency << '\n';
     out << "samplesPerPolygon=" << options.samplesPerPolygon << '\n';
     out << "inputMaterialWorkflow=" << (useSpecGlossMaterials ? "SpecGloss" : "MetalRough") << '\n';
-    out << "materialModel=" << (options.visibleMaterial ? "visible8" : "legacy4") << '\n';
-    const char* visibilityMode = options.internalVisibilityMode == VoxelizationCore::InternalVisibilityMode::Off
-        ? "off" : (options.visibleMaterial && options.internalVisibilityMode == VoxelizationCore::InternalVisibilityMode::Bitmask
-            ? "bitmask" : "legacy");
+    out << "materialModel=visible8\n";
+    const char* visibilityMode = options.visibilityBitmask && options.internalVisibilityMode == VoxelizationCore::InternalVisibilityMode::Bitmask
+        ? "bitmask" : "off";
     out << "internalVisibility=" << visibilityMode << '\n';
     out << "visibilityMaskBaked=" << options.visibilityBitmask << '\n';
     out << "splitting.r=joint surface-integral reference (incident cosine included, no coverage)\n";
@@ -397,35 +390,21 @@ void writeSummary(const fs::path& outputDir,
     out << "splitting.b=abs(r-g)\n";
     out << "splitting.a=material-only error, before internal visibility\n";
     out << "pgmScale=reference and approximation share a zero-based linear range; each PGM header records its range\n";
-    out << "projectionReference=direct 64x64 raster (visible), sampled fitted ellipsoid (primitive), polygon sum (total)\n";
-    if (options.visibleMaterial) {
-        out << "visibleArea=" << result.visibleMaterial.area << '\n';
-        out << "visibleBaked=" << result.visibleMaterial.baked << '\n';
-        for (uint32_t i = 0; i < 8; ++i) {
-            const auto& l = result.visibleMaterial.lobes[i];
-            out << "visibleLobe[" << i << "].weight=" << l.weight << '\n';
-            out << "visibleLobe[" << i << "].normal=" << l.normal[0] << ',' << l.normal[1] << ',' << l.normal[2] << '\n';
-            out << "visibleLobe[" << i << "].diffuse=" << l.diffuse[0] << ',' << l.diffuse[1] << ',' << l.diffuse[2] << '\n';
-            out << "visibleLobe[" << i << "].specular=" << l.specular[0] << ',' << l.specular[1] << ',' << l.specular[2] << '\n';
-            out << "visibleLobe[" << i << "].roughness=" << l.rough << '\n';
-        }
-        if (options.visibilityBitmask) {
-            out << "mask.metadata=" << result.visibilityMask.metadata << '\n';
-            for (uint32_t d = 0; d < 16; ++d)
-                out << "mask[" << d << "]=" << result.visibilityMask.masks[d] << '\n';
-        }
+    out << "projectionReference=direct 64x64 raster (visible), sampled fitted ellipsoid (primitive)\n";
+    out << "visibleArea=" << result.visibleMaterial.area << '\n';
+    out << "visibleBaked=" << result.visibleMaterial.baked << '\n';
+    for (uint32_t i = 0; i < VisibleMaterialFile::LobeCount; ++i) {
+        const auto& l = result.visibleMaterial.lobes[i];
+        out << "visibleLobe[" << i << "].weight=" << l.weight << '\n';
+        out << "visibleLobe[" << i << "].normal=" << l.normal[0] << ',' << l.normal[1] << ',' << l.normal[2] << '\n';
+        out << "visibleLobe[" << i << "].diffuse=" << l.diffuse[0] << ',' << l.diffuse[1] << ',' << l.diffuse[2] << '\n';
+        out << "visibleLobe[" << i << "].specular=" << l.specular[0] << ',' << l.specular[1] << ',' << l.specular[2] << '\n';
+        out << "visibleLobe[" << i << "].roughness=" << l.rough << '\n';
     }
-    for (uint32_t i = 0; i < LOBE_COUNT; ++i)
-    {
-        const ABSDFLobe& lobe = result.voxelData.ABSDF.lobes[i];
-        out << "lobe[" << i << "].weight=" << lobe.weight << '\n';
-        out << "lobe[" << i << "].normal=" << lobe.normal.x << ','
-            << lobe.normal.y << ',' << lobe.normal.z << '\n';
-        out << "lobe[" << i << "].roughness=" << lobe.rough << '\n';
-        out << "lobe[" << i << "].diffuse=" << lobe.diffuse.x << ','
-            << lobe.diffuse.y << ',' << lobe.diffuse.z << '\n';
-        out << "lobe[" << i << "].specular=" << lobe.specular.x << ','
-            << lobe.specular.y << ',' << lobe.specular.z << '\n';
+    if (options.visibilityBitmask) {
+        out << "mask.metadata=" << result.visibilityMask.metadata << '\n';
+        for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
+            out << "mask[" << d << "]=" << result.visibilityMask.masks[d] << '\n';
     }
 }
 
@@ -523,17 +502,15 @@ int main(int argc, char* argv[])
             std::ofstream csv(args.outputDir / "projection.csv");
             if (!csv)
                 throw std::runtime_error("cannot write projection.csv");
-            csv << "index,dx,dy,dz,exactVisible,octaVisible,exactTotal,octaTotal,visibleError,totalError\n";
+            csv << "index,dx,dy,dz,exactVisible,octaVisible,visibleError\n";
             csv << std::setprecision(9);
             for (size_t i = 0; i < result.projectionValidation.size(); ++i)
             {
                 const auto& value = result.projectionValidation[i];
                 csv << i << ',' << value.direction.x << ',' << value.direction.y << ','
                     << value.direction.z << ',' << value.exactVisibleArea << ','
-                    << value.octaVisibleArea << ',' << value.exactTotalArea << ','
-                    << value.octaTotalArea << ','
-                    << std::abs(value.exactVisibleArea - value.octaVisibleArea) << ','
-                    << std::abs(value.exactTotalArea - value.octaTotalArea) << '\n';
+                    << value.octaVisibleArea << ','
+                    << std::abs(value.exactVisibleArea - value.octaVisibleArea) << '\n';
             }
         }
 
@@ -543,8 +520,6 @@ int main(int argc, char* argv[])
                 result.projectionMaps[static_cast<size_t>(VoxelizationCore::ProjectionAreaFunctionType::PrimitiveProjArea)]);
             writeFunctionMap(args.outputDir, "spherical_polygons",
                 result.projectionMaps[static_cast<size_t>(VoxelizationCore::ProjectionAreaFunctionType::PolygonsProjArea)]);
-            writeFunctionMap(args.outputDir, "spherical_total",
-                result.projectionMaps[static_cast<size_t>(VoxelizationCore::ProjectionAreaFunctionType::TotalProjArea)]);
         }
 
         if (args.analysis.computeSplittingError)
@@ -556,7 +531,7 @@ int main(int argc, char* argv[])
                   << "  node level=" << node.request.level
                   << " cell=" << node.request.cell
                   << " polygons=" << node.polygons.size() << '\n'
-                  << "  area=" << result.voxelData.ABSDF.area << '\n'
+                  << "  area=" << result.geometricArea << '\n'
                   << "  output=" << args.outputDir << '\n';
         return 0;
     }

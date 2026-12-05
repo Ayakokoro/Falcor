@@ -159,11 +159,7 @@ bool inline sampleEmmisive<S : ISampleGenerator>(float3 posW, float3 v, RayMarch
 bool inline sampleEnvMap<S : ISampleGenerator>(float3 posW, float3 v, RayMarchingBSDF BSDF, inout S sg, inout LightSample ls)
 {
     RayMarchingSurface BRDF = BSDF.surface; // 采样光源时不考虑delta lobe
-#if USE_VISIBLE_MATERIAL
     float bsdfWeight = BRDF.calcBRDFWeight(v);
-#else
-    float bsdfWeight = BRDF.calcBRDFWeight();
-#endif
     ls.pdf = 0;
 
     if (Next(sg) <= bsdfWeight)

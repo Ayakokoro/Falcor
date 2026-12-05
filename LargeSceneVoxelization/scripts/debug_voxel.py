@@ -37,8 +37,7 @@ POLYGON_HEADER = struct.Struct("<5I3f")
 GRID_SIZE = GRID.size              # 56
 NODE_SIZE = NODE.size              # 12
 LOBE_SIZE = LOBE.size              # 44
-ABSDF_AREA_OFFSET = 4 * LOBE_SIZE # 176
-VOXEL_DATA_MIN_SIZE = ABSDF_AREA_OFFSET + 4
+VMAT_HEADER = struct.Struct("<8I4Q4I")
 
 NODE_KEY_COORD_BITS = 19
 NODE_KEY_LEVEL_SHIFT = NODE_KEY_COORD_BITS * 3
@@ -107,10 +106,23 @@ class VoxelFile:
                 )
             self.voxel_stride = remaining // int(self.solid_count)
 
-        if self.voxel_stride and self.voxel_stride < VOXEL_DATA_MIN_SIZE:
-            raise RuntimeError(
-                f"unexpected VoxelData stride {self.voxel_stride} (minimum {VOXEL_DATA_MIN_SIZE})"
-            )
+        version = int(parse_meta(path).get("version", 0))
+        if version not in (2, 3, 4) or (self.solid_count and self.voxel_stride != (176 if version == 4 else 420)):
+            raise RuntimeError(f"unsupported voxel layout: version {version}, stride {self.voxel_stride}")
+        material_path = Path(str(path) + ".vmat")
+        if not material_path.is_file():
+            raise RuntimeError(f"missing visible materials: {material_path}. Re-bake the original scene.")
+        self._material_file = material_path.open("rb")
+        self.material = mmap.mmap(self._material_file.fileno(), 0, access=mmap.ACCESS_READ)
+        magic, fmt, header, stride, count, lobes, depth, lods, voxel_bytes, *_ = VMAT_HEADER.unpack_from(self.material)
+        if ((magic, fmt, header, stride, lobes, depth) != (0x31544d56, 1, 80, 360, 8, self.max_depth)
+                or lods > depth or voxel_bytes != len(self.raw) or len(self.material) != header + count * stride):
+            raise RuntimeError("visible-material header does not match the voxel file")
+        expected = self.solid_count if version == 2 else sum(self.level_counts[depth - lods:])
+        if count != expected or count > self.solid_count or (version == 4 and count != self.solid_count):
+            raise RuntimeError("invalid visible-material payload count")
+        self.material_base = self.solid_count - count
+        self.first_material_level = depth - lods
 
     def node(self, index: int) -> tuple[int, int, int]:
         return NODE.unpack_from(self.raw, self.nodes_offset + index * NODE_SIZE)
@@ -121,10 +133,15 @@ class VoxelFile:
         return self.gbuffer_offset + data_index * self.voxel_stride
 
     def voxel_data(self, data_index: int) -> dict[str, Any]:
-        base = self.voxel_offset(data_index)
+        if not self.material_base <= data_index < self.solid_count:
+            raise IndexError(f"no visible material at geometry index {data_index}")
+        base = VMAT_HEADER.size + (data_index - self.material_base) * 360
+        area, baked = struct.unpack_from("<fI", self.material, base + 8 * LOBE_SIZE)
+        if baked != 1:
+            raise RuntimeError("missing visible material on a baked level")
         lobes = []
-        for li in range(4):
-            values = LOBE.unpack_from(self.raw, base + li * LOBE_SIZE)
+        for li in range(8):
+            values = LOBE.unpack_from(self.material, base + li * LOBE_SIZE)
             lobes.append({
                 "weight": values[0],
                 "normal": values[1:4],
@@ -132,7 +149,6 @@ class VoxelFile:
                 "diffuse": values[5:8],
                 "specular": values[8:11],
             })
-        area = struct.unpack_from("<f", self.raw, base + ABSDF_AREA_OFFSET)[0]
         return {"lobes": lobes, "area": area}
 
     def find_node(self, cell: tuple[int, int, int], level: int | None = None) -> dict[str, Any] | None:
@@ -143,6 +159,8 @@ class VoxelFile:
         if any(c < 0 or c >= limit for c in cell):
             raise ValueError(f"cell {cell} is outside the level-{target_level} range [0,{limit})")
 
+        if not self.node_count:
+            return None
         node_index = 0
         path = []
         for current_level in range(target_level + 1):
@@ -567,6 +585,9 @@ def print_voxel(vf: VoxelFile, cell: tuple[int, int, int], level: int | None, la
     node = found["node"]
     if node["data_index"] == 0xffffffff:
         print(f"  RESULT: structural node {node['node_index']} has no baked payload")
+        return None
+    if node["level"] < vf.first_material_level:
+        print(f"  RESULT: node {node['node_index']} has no independently baked visible material")
         return None
     data = vf.voxel_data(node["data_index"])
     print(f"  RESULT: node={node['node_index']} dataIndex={node['data_index']} area={data['area']:.9g}")

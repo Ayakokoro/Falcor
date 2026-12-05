@@ -41,16 +41,13 @@ static_assert(sizeof(SlangPolygonRange) == 8);
 
 struct alignas(16) SlangPolygonInput {
     float vertices[6][4]; // Relative to the center of this voxel.
-    float normalArea[4]; // Polygon normal in xyz and its original area in w.
+    float normal[4]; // Geometric normal for visibility-mask occlusion.
     uint32_t vertexCount;
     uint32_t padding[3];
 };
 static_assert(sizeof(SlangPolygonInput) == 128);
 
-struct SlangPolygonResult {
-    std::array<float, 16> visible, total;
-};
-static_assert(sizeof(SlangPolygonResult) == 32 * sizeof(float));
+using SlangPolygonResult = std::array<float, 16>;
 
 struct alignas(16) SlangVisibleNode {
     uint32_t offset, count, seed, padding;

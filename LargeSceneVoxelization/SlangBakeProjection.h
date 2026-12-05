@@ -54,9 +54,7 @@ public:
                     packed.vertices[i][axis] = relative[axis];
             }
             for (int axis = 0; axis < 3; ++axis)
-                packed.normalArea[axis] = polygon.normal[axis];
-            // The CPU reference computes area from the original cell-space vertices.
-            packed.normalArea[3] = polygon.calcArea();
+                packed.normal[axis] = polygon.normal[axis];
         }
         mDestinations.push_back(&voxel);
         if (visible.material)
@@ -86,8 +84,7 @@ public:
         for (size_t i = 0; i < mInputs.size(); ++i) {
             auto& voxel = *mDestinations[i];
             std::ranges::copy(mPrimitiveResults[i], voxel.primitiveProjAreaFunc.coefficients);
-            std::ranges::copy(mPolygonResults[i].visible, voxel.polygonsProjAreaFunc.coefficients);
-            std::ranges::copy(mPolygonResults[i].total, voxel.totalProjAreaFunc.coefficients);
+            std::ranges::copy(mPolygonResults[i], voxel.polygonsProjAreaFunc.coefficients);
         }
         for (size_t i = 0; i < numVisible; ++i) {
             const auto& dest = mVisibleDestinations[i];

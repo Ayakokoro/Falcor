@@ -7,7 +7,7 @@
 #include <cstring>
 
 namespace {
-static_assert(LOBE_COUNT == 4 && sizeof(ABSDF) == 180 && sizeof(VoxelData) == 420 && sizeof(GridData) == 56);
+static_assert(sizeof(VoxelData) == 176 && sizeof(GridData) == 56);
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }

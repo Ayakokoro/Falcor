@@ -113,15 +113,13 @@ void VoxelInspector::execute(RenderContext* context, const ref<Scene>& scene, co
         mDirty = true;
     }
     if (mDirty) clip(context, scene, gridMin, voxelSize);
-    if (!mpRender || mVisible != resources.visible)
+    if (!mpRender)
     {
-        mVisible = resources.visible;
         ProgramDesc desc;
         desc.addShaderLibrary("RenderPasses/Voxelization/InspectVoxel.ps.slang").psEntry("main");
         desc.setShaderModel(ShaderModel::SM6_5);
         desc.addTypeConformances(scene->getTypeConformances());
         auto defines = scene->getSceneDefines();
-        defines.add("USE_VISIBLE_MATERIAL", mVisible ? "1" : "0");
         defines.add("CHECK_COVERAGE", "1");
         defines.add("CHECK_VISIBILITY", "1");
         mpRender = FullScreenPass::create(mpDevice, desc, defines);
@@ -135,7 +133,7 @@ void VoxelInspector::execute(RenderContext* context, const ref<Scene>& scene, co
     scene->bindShaderData(var["gScene"]);
     var["inspectorMaterial"] = resources.material;
     var["inspectorPrimitive"] = resources.primitive;
-    if (mVisible) var["inspectorMasks"] = resources.masks;
+    var["inspectorMasks"] = resources.masks;
     var["clippedTriangles"] = mpTriangles;
     var["clipStats"] = mpStats;
     auto cb = var["CB"];

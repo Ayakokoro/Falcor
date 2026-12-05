@@ -1,5 +1,8 @@
 #include "Estimate.h"
 #include "GridData.h"
+#include "VisibleMaterialFile.h"
+#include "../../Source/RenderPasses/Voxelization/VoxelizationMetadata.h"
+#include <optional>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -206,6 +209,12 @@ std::vector<Case> readCases(const char* path) {
     input.read(reinterpret_cast<char*>(nodes.data()), nodes.size() * sizeof(OctreeNode));
     require(bool(input), "Truncated benchmark octree.");
     const auto voxelStart = input.tellg();
+    VoxelizationMetadata::Metadata metadata;
+    require(VoxelizationMetadata::read(path, metadata), "Missing or incompatible benchmark metadata.");
+    const bool current = metadata.version == VoxelizationMetadata::kCurrentVersion;
+    std::optional<VisibleMaterialFile::Reader> materials;
+    if (current)
+        materials.emplace(std::string(path) + ".vmat", static_cast<uint32_t>(grid.solidVoxelCount), depth, VisibleMaterialFile::fingerprint(path));
     std::vector<int3> cells(nodes.size(), int3(0));
     for (size_t i = 0; i < nodes.size(); ++i) {
         uint32_t child = nodes[i].childBase;
@@ -217,14 +226,22 @@ std::vector<Case> readCases(const char* path) {
     const size_t leafStart = nodes.size() - counts.back();
     std::vector<Case> result;
     for (size_t i = leafStart; i < nodes.size(); i += std::max(size_t(1), size_t(counts.back()) / 1024)) {
-        VoxelData data;
-        require(nodes[i].dataIndex < grid.solidVoxelCount, "Invalid benchmark leaf payload.");
-        input.seekg(voxelStart + std::streamoff(uint64_t(nodes[i].dataIndex) * sizeof(VoxelData)));
-        input.read(reinterpret_cast<char*>(&data), sizeof(data));
-        require(bool(input), "Truncated benchmark voxel data.");
-        if (!data.isSolid()) continue;
+        const auto index = nodes[i].dataIndex;
+        require(index < grid.solidVoxelCount, "Invalid benchmark leaf payload.");
+        if (current) {
+            if (materials->read(index, 1).front().area <= 0) continue;
+            input.seekg(voxelStart + std::streamoff(uint64_t(index) * sizeof(VoxelData)));
+        } else {
+            // V2/V3 have four 44-byte lobes followed by the geometric area and ellipsoid.
+            input.seekg(voxelStart + std::streamoff(uint64_t(index) * 420 + 176));
+            float area = 0;
+            input.read(reinterpret_cast<char*>(&area), sizeof(area));
+            require(bool(input), "Truncated benchmark voxel area.");
+            if (area <= 0) continue;
+        }
         Case item;
-        item.ellipsoid = data.ellipsoid;
+        input.read(reinterpret_cast<char*>(&item.ellipsoid), sizeof(item.ellipsoid));
+        require(bool(input), "Truncated benchmark ellipsoid.");
         item.range.init(cells[i]);
         result.push_back(item);
     }

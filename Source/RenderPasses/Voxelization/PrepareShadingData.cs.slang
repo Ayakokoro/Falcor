@@ -1,3 +1,4 @@
+#define LEGACY_VOXEL_SHADING 1
 #include "Shading.slang"
 
 #ifndef RAY_MARCHING_BUFFER_COUNT

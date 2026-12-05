@@ -166,6 +166,7 @@ struct CookTorrenceCosBRDF
 #endif
 };
 
+#if defined(LEGACY_VOXEL_SHADING)
 // 从此结构体开始接收和返回世界空间方向，法线分布是中心对称的，只存了上半球面的Lobe
 struct LobeBRDF
 {
@@ -486,3 +487,4 @@ struct TEBSDF
 #endif
 };
 
+#endif

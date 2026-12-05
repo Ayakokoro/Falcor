@@ -33,9 +33,8 @@ struct AnalyzeContext
     const std::vector<Texture2D>& specularTextures;
     const std::vector<Texture2D>& metallicTextures;
     const std::vector<Texture2D>& normalMapTextures;
-    std::vector<VisibleMaterialFile::Data>* visibleMaterials = nullptr;
+    std::vector<VisibleMaterialFile::Data>& visibleMaterials;
     std::vector<VisibilityMask::Data>* visibilityMasks = nullptr;
-    size_t firstExtensionNode = 0;
     bool detailedTimings = false;
     BakeProjectionFactory makeProjectionBatch;
 };
@@ -69,26 +68,17 @@ inline void analyzeNode(
         ctx.scene, ctx.grid, ctx.maxDepth, textures};
     VoxelizationCore::AnalysisOptions options;
     options.sampleFrequency = ctx.sampleFrequency;
-    options.visibleMaterial = ctx.visibleMaterials != nullptr;
     options.visibilityBitmask = ctx.visibilityMasks != nullptr;
     options.timings = timings;
     options.deferProjectionMaps = batch && batch->deferMaps(nodePolys.size());
-    options.deferVisibleMaterial = options.deferProjectionMaps && options.visibleMaterial && batch->gpuVisible;
+    options.deferVisibleMaterial = options.deferProjectionMaps && batch->gpuVisible;
 
     const auto result = VoxelizationCore::analyzeNode(
         node, analysisContext, options);
-    auto& voxel = octree.gBuffer.at(octree.octreeNodes[bfsIndex].dataIndex);
-    if (!result.success)
-    {
-        if (ctx.visibleMaterials || batch) throw std::runtime_error(result.error);
-        std::cerr << "  [Analyze] ERROR: " << result.error << std::endl;
-        voxel.init();
-        return;
-    }
-    const size_t extensionIndex = bfsIndex - ctx.firstExtensionNode;
-    storeBakedNode(result, voxel, node,
-                   ctx.visibleMaterials ? &ctx.visibleMaterials->at(extensionIndex) : nullptr,
-                   ctx.visibilityMasks ? &ctx.visibilityMasks->at(extensionIndex) : nullptr, timings,
+    if (!result.success) throw std::runtime_error(result.error);
+    const size_t index = octree.octreeNodes[bfsIndex].dataIndex;
+    storeBakedNode(result, octree.gBuffer.at(index), node, ctx.visibleMaterials.at(index),
+                   ctx.visibilityMasks ? &ctx.visibilityMasks->at(index) : nullptr, timings,
                    options.deferProjectionMaps ? batch : nullptr);
 }
 
@@ -106,17 +96,13 @@ inline void executeNodes(
     std::ifstream idxIn(indexPath, std::ios::binary);
     if (!idxIn)
     {
-        if (ctx.visibleMaterials || ctx.makeProjectionBatch) throw std::runtime_error("Cannot open node index.");
-        std::cerr << "  [Analyze] ERROR: cannot open " << indexPath << std::endl;
-        return;
+        throw std::runtime_error("Cannot open node index: " + indexPath.string());
     }
 
     PolygonSerializer::NodesIdxHeader idxHdr;
     if (!PolygonSerializer::readNodesIdxHeader(idxIn, idxHdr))
     {
-        if (ctx.visibleMaterials || ctx.makeProjectionBatch) throw std::runtime_error("Invalid node index.");
-        std::cerr << "  [Analyze] ERROR: invalid node index " << indexPath << std::endl;
-        return;
+        throw std::runtime_error("Invalid node index: " + indexPath.string());
     }
 
     std::vector<PolygonSerializer::NodeIndex> nodeIndices;
@@ -240,8 +226,8 @@ inline void executeNodes(
         thread.join();
     for (const auto& error : projectionErrors)
         if (error) std::rethrow_exception(error);
-    if (ctx.makeProjectionBatch && (failed || skipped > 0))
-        throw std::runtime_error("Projection analysis did not complete all nodes.");
+    if (failed || skipped > 0)
+        throw std::runtime_error("Voxel analysis did not complete all nodes.");
     finishProjectionLevel(batches);
     if (ctx.detailedTimings)
     {
@@ -250,9 +236,6 @@ inline void executeNodes(
         std::cout << '\n';
         BakeTiming::reportAnalyze(label, timingWorkers, workersWall);
     }
-    if (ctx.visibleMaterials && (failed || skipped > 0))
-        throw std::runtime_error("Visible-material analysis did not complete all nodes.");
-
     std::cout << "\r  [Analyze] " << label << ": " << processed.load()
               << "/" << totalNodes << " nodes (100%)";
     if (skipped.load() > 0)

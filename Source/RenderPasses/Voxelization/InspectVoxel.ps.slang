@@ -141,11 +141,7 @@ float3 shadeVoxel(float3 origin, float3 direction)
         float total = 0; float3 sum = 0;
         for (uint i = 0; i < bsdf.surface.lobeCount; ++i)
         {
-#if USE_VISIBLE_MATERIAL
             float w = bsdf.surface.projectedWeight(i, v);
-#else
-            float w = bsdf.surface.weights[i];
-#endif
             float3 n = bsdf.surface.lobes[i].n;
             if (dot(n, v) < 0) n = -n;
             sum += w * (viewMode == 1 ? n * 0.5f + 0.5f : bsdf.surface.lobes[i].frostBite.diffuse);
@@ -154,10 +150,8 @@ float3 shadeVoxel(float3 origin, float3 direction)
         return coverage * sum / max(total, 1e-8f);
     }
     VisibilityMaskPair pair = {};
-#if USE_VISIBLE_MATERIAL
     if (checkVisibility && internalVisibilityMode == 1 && masksAvailable)
         pair = loadVisibilityMaskPair(inspectorMasks, localIndex * kVisibilityMaskWordsPerRecord, l, v);
-#endif
     float3 result = evalRayMarchingSurface(bsdf, l, v, h, checkVisibility,
         internalVisibilityMode, masksAvailable, pair);
     return coverage * lightIntensity * result;

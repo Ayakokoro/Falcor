@@ -1,3 +1,4 @@
+#define LEGACY_VOXEL_SHADING 1
 #include "Shading.slang"
 
 StructuredBuffer<VoxelData> nodeDataBuffer;

@@ -8,7 +8,7 @@ import struct
 import subprocess
 import sys
 
-from test_visibility_pipeline import extension, legacy, scratch_directory
+from test_visibility_pipeline import extension, geometry, scratch_directory
 
 
 def instanced_scene(root):
@@ -43,7 +43,7 @@ def compare_levels(executable, scene, root):
     assert run.returncode == 0, run.stdout + run.stderr
     scans = re.findall(r'CPU scene scans: (\d+), levels: (\d+), triangles processed: (\d+)', run.stdout)
     assert scans == [('1', '4', '3')], run.stdout
-    data, _, depth, _, _, _ = legacy(cache / 'out.bin')
+    data, _, depth, _, _, _ = geometry(cache / 'out.bin')
     assert depth == 3 and struct.unpack_from('<3I', data, 24) == (8, 8, 4)
     extension(cache / 'out.bin', depth)
 

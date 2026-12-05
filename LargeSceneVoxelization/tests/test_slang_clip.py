@@ -5,7 +5,7 @@ import struct
 import subprocess
 import sys
 
-from test_visibility_pipeline import comparable_memory_legacy, extension, legacy, scratch_directory
+from test_visibility_pipeline import extension, geometry, scratch_directory
 from test_multilevel_clip import instanced_scene
 
 
@@ -44,8 +44,8 @@ def bake_pair(executable, root, scene, options, exact_lods=0, memory=False, mask
                    '--tmp-dir', str(root / backend), '--keep-temp', *options]
         if memory:
             command.append('--in-memory')
-        if masks:
-            command.append('--visibility-bitmask')
+        if not masks:
+            command.append('--no-visibility-bitmask')
         run = subprocess.run(command, cwd=root, capture_output=True, text=True, errors='replace')
         logs[backend] = run.stdout + run.stderr
         assert run.returncode == 0, logs[backend]
@@ -54,7 +54,7 @@ def bake_pair(executable, root, scene, options, exact_lods=0, memory=False, mask
                          r'(\d+) polygons, (\d+) batches', logs['slang'])
     stats = {int(level): tuple(map(int, values)) for level, *values in records}
     cpu, gpu = (root / (name + '.bin') for name in ('cpu', 'slang'))
-    depth = legacy(cpu)[2]
+    depth = geometry(cpu)[2]
     levels = list(range(depth + 1)) if memory else list(range(depth, depth - exact_lods - 1, -1))
     assert [int(record[0]) for record in records] == levels, logs['slang']
     for level in levels:
@@ -68,8 +68,8 @@ def bake_pair(executable, root, scene, options, exact_lods=0, memory=False, mask
                 assert kept == polygons
 
     # Both bakes feed the same CPU analysis and projection stages.
-    cpu_data = comparable_memory_legacy(cpu) if memory else legacy(cpu)[0]
-    gpu_data = comparable_memory_legacy(gpu) if memory else legacy(gpu)[0]
+    cpu_data = geometry(cpu)[0]
+    gpu_data = geometry(gpu)[0]
     assert cpu_data == gpu_data, 'Grid, topology or voxel payload changed'
     if masks:
         assert extension(cpu, exact_lods) == extension(gpu, exact_lods), 'Visible material or mask changed'
@@ -97,7 +97,7 @@ def main():
         scene = boundary_scene(root)
         bake_pair(executable, root, scene, ['--min-resolution', '4', '-l', '2', '--lod-mode', 'brute-force'],
                   exact_lods=2, masks=True)
-        bake_pair(executable, root, scene, ['--min-resolution', '4', '-l', '1'], memory=True, masks=True)
+        bake_pair(executable, root, scene, ['--min-resolution', '4', '-l', '0'], memory=True, masks=True)
         bake_pair(executable, root, instanced_scene(root), ['-r', '1', '-l', '0', '--max-polygons-per-node', '2'],
                   threads=2)
 
@@ -108,8 +108,8 @@ def main():
                          'v 1 1 -1\nv 0.9 1 -1\nv 1 0.9 -1\n'
                          'v -0.51008 -1 -1\nv -0.50992 -1 -1\nv -0.51 -0.99995 -1\n'
                          'f 1 2 3\nf 4 5 6\nf 7 8 9\n', encoding='ascii')
-        bake_pair(executable, root, scene, ['-r', '4', '-l', '1'], memory=True)
-        assert legacy(root / 'slang.bin')[3] == (1, 3, 2)
+        bake_pair(executable, root, scene, ['-r', '4', '-l', '0'], memory=True)
+        assert geometry(root / 'slang.bin')[3] == (1, 3, 2)
 
         # A single slender face spans a 512-wide grid. Its bounding box
         # visits multiple batches even after the empty octants are culled.
@@ -135,7 +135,7 @@ def main():
         stats = bake_pair(executable, root, scene, ['-r', '2', '-l', '0', '--max-polygons-per-node', '1'])
         triangles, candidates, polygons, batches = stats[1]
         assert triangles == polygons == 32769 and candidates >= polygons and batches > 1, stats
-        assert legacy(root / 'slang.bin')[3][-1] == 2
+        assert geometry(root / 'slang.bin')[3][-1] == 2
 
 
 if __name__ == '__main__':

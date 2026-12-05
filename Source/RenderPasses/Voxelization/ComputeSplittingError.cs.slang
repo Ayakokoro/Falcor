@@ -1,6 +1,7 @@
 #include "Math/Polygon.slang"
 #include "Math/Triangle.slang"
 #include "Voxel/VoxelGrid.slang"
+#define LEGACY_VOXEL_SHADING 1
 #include "Shading.slang"
 import Utils.Sampling.UniformSampleGenerator;
 import Scene.SceneTypes;

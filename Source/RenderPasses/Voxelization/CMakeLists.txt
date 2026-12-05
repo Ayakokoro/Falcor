@@ -30,16 +30,9 @@ target_sources(Voxelization PRIVATE
     VisibilityMask.slang
     MixLightSampler.slang
 
-    VoxelizationPass.cpp
-    VoxelizationPass.h
-    AnalyzePolygon.cs.slang
-    PolygonGenerator.h
-    LoadMesh.cs.slang
-
     RayMarchingPass.cpp
     RayMarchingPass.h
     TransmissionLeafBricks.h
-    PrepareShadingData.cs.slang
     RayMarching.ps.slang
     DisplayNDF.ps.slang
     VoxelSelection.slang
@@ -48,11 +41,6 @@ target_sources(Voxelization PRIVATE
     VoxelInspectorShared.slang
     ClipInspector.cs.slang
     InspectVoxel.ps.slang
-
-    ComputeOctahedralMap.cs.slang
-    ComputeSplittingError.cs.slang
-    DisplayOctahedralMap.ps.slang
-    DisplaySplittingError.ps.slang
 )
 target_copy_shaders(Voxelization RenderPasses/Voxelization)
 target_source_group(Voxelization "RenderPasses")

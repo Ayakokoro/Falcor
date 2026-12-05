@@ -56,7 +56,7 @@ bool maskVisible(uint nodeIndex, uint dir, float3 relative, uint sourcePolygon)
     if (nearest.y == 0xffffffffu || nearest.y == sourcePolygon) return true;
 
     ProjectionPolygon occluder = polygons[nodes[nodeIndex].offset + nearest.y];
-    float3 normal = occluder.normalArea.xyz;
+    float3 normal = occluder.normal.xyz;
     float nd = dot(normal, view.direction);
     if (abs(nd) < 1e-6f) return true;
     float2 texel = -1.0f + (float2(pixel) + 0.5f) / 32.0f;

@@ -9,7 +9,7 @@ struct PolygonRange
 struct ProjectionPolygon
 {
     float4 vertices[6]; // Relative to the center of the cell at this LOD.
-    float4 normalArea;   // Unit normal.xyz and Polygon::calcArea() in w.
+    float4 normal;       // Used by the paired visibility-mask pass.
     uint vertexCount;
     uint padding0;
     uint padding1;
@@ -31,7 +31,6 @@ static const uint directionCount = 4;
 static const float pixelSize = 2.0f / float(resolution);
 
 groupshared uint rowHits[resolution * directionCount];
-groupshared float totalByDirection[directionCount];
 
 float3 directionInTexel(uint texel, uint sampleIndex)
 {
@@ -86,14 +85,8 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 
     PolygonRange range = ranges[group.y];
     uint2 mask = uint2(0);
-    float total = 0.0f;
     for (uint i = range.offset; i < range.offset + range.count; ++i)
     {
-        if (row == 0)
-        {
-            float4 normalArea = polygons[i].normalArea;
-            total += normalArea.w * abs(dot(direction, normalArea.xyz));
-        }
         uint count = polygons[i].vertexCount;
         if (count < 3) continue;
         float2 a = projectVertex(polygons[i].vertices[0].xyz, u, w);
@@ -107,7 +100,6 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     }
 
     rowHits[lane] = countbits(mask.x) + countbits(mask.y);
-    if (row == 0) totalByDirection[sampleIndex] = total;
     GroupMemoryBarrierWithGroupSync();
     if (lane < 32)
     {
@@ -123,11 +115,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         uint hits = 0;
         [unroll]
         for (uint i = 0; i < 32; ++i) hits += rowHits[i];
-        float totalArea = 0.0f;
-        [unroll]
-        for (uint i = 0; i < directionCount; ++i) totalArea += totalByDirection[i];
-        uint index = group.y * (2 * texelCount) + group.x;
+        uint index = group.y * texelCount + group.x;
         coefficients[index] = float(hits) * (pixelSize * pixelSize / float(directionCount));
-        coefficients[index + texelCount] = totalArea / float(directionCount);
     }
 }

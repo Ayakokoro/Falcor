@@ -134,13 +134,6 @@ struct PolygonRange {
         return (totalArea > 0) ? sum / totalArea : float3(cellInt) + float3(0.5f);
     }
 
-    float calcTotalProjArea(const std::vector<Polygon>& polygons, const float3& direction) const {
-        float sum = 0;
-        for (uint i = 0; i < count; ++i)
-            sum += polygons[i + localHead].calcProjArea(direction);
-        return sum;
-    }
-
     uint32_t calcVisibleProjCellsRaster(const std::vector<Polygon>& polygons, const float3& direction) const {
         Basis2 b = orthonormal_basis(safeNormalize(direction));
         float3 cubeCenter = float3(cellInt) + float3(0.5f);

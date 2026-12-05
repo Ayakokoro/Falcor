@@ -14,7 +14,6 @@ public:
     {
         ref<Buffer> material, primitive, masks;
         uint32_t localIndex = 0;
-        bool visible = false;
         bool masksAvailable = false;
         uint32_t visibilityMode = 1;
         bool checkEllipsoid = true;
@@ -42,7 +41,6 @@ private:
     ref<Fbo> mpFbo;
     VoxelSelection mSelection = {};
     bool mDirty = true;
-    bool mVisible = false;
     bool mDragging = false;
     bool mFollowRenderer = true;
     bool mEllipsoid = true;

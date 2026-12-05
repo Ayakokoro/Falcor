@@ -118,10 +118,6 @@ struct Polygon {
         return safeSqrt(dot(s, s)) / 2.0f;
     }
 
-    float calcProjArea(const float3& direction) const {
-        return calcArea() * std::abs(dot(direction, normal));
-    }
-
     float3 calcCentroid(float& totalArea) const {
         const float3& v0 = vertices[0];
         float3 sum(0);

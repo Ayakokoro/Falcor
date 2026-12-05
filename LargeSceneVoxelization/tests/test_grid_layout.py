@@ -5,7 +5,7 @@ import struct
 import subprocess
 import sys
 
-from test_visibility_pipeline import legacy, scratch_directory
+from test_visibility_pipeline import geometry, scratch_directory
 
 
 def check_layout(executable, root, extent, options, expected_counts, expected_depth):
@@ -22,7 +22,7 @@ def check_layout(executable, root, extent, options, expected_counts, expected_de
     subprocess.run([str(executable), str(model), '-o', str(output), '-s', '8', '-t', '1',
                     '--tmp-dir', str(root / 'cache'), '--clean', *options], check=True)
 
-    data, _, depth, _, node_start, _ = legacy(output)
+    data, _, depth, _, node_start, _ = geometry(output)
     origin = struct.unpack_from('<3f', data, 0)
     spacing = struct.unpack_from('<3f', data, 12)
     counts = struct.unpack_from('<3I', data, 24)

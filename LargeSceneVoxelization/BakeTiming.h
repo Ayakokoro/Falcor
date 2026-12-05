@@ -62,7 +62,6 @@ enum class Task : size_t
     EllipsoidFit,
     PrimitiveProjection,
     VisibleProjection,
-    TotalProjection,
     VisibleSetup,
     VisibleRaster,
     VisibleAccumulate,
@@ -70,17 +69,16 @@ enum class Task : size_t
     MaskSetup,
     MaskRaster,
     MaskSampling,
-    ParentAggregation,
     Count
 };
 
 inline constexpr std::array<const char*, size_t(Task::Count)> TaskNames = {
     "polygon read/deserialize/allocate", "node polygon copy", "prepare geometry",
-    "texture/material inputs + legacy ABSDF", "ellipsoid fit",
-    "primitive projection samples", "legacy visible-area raster", "total projected area",
+    "texture/material inputs", "ellipsoid fit",
+    "primitive projection samples", "visible-area raster",
     "visible material setup", "visible material depth raster", "visible material pixel accumulation",
     "visible material finalize/pack", "mask setup", "mask depth raster + eligibility",
-    "mask CDF/rejection/visibility", "approximate parent aggregation"
+    "mask CDF/rejection/visibility"
 };
 
 // Owned by exactly one worker, then reduced after join. No profiling atomics or

@@ -6,24 +6,23 @@ import struct
 import subprocess
 import sys
 
-from test_visibility_pipeline import extension, legacy, scratch_directory
+from test_visibility_pipeline import extension, geometry, scratch_directory
 
 
-TABLES = ('ellipsoid', 'visible', 'total')
+TABLES = ('ellipsoid', 'visible')
 VISIBLE_PIXEL_AREA = (2.0 / 64) ** 2
 
 
-def compare_bakes(cpu_path, gpu_path, frequency, approximate):
-    cpu, nodes, depth, counts, node_start, voxel_start = legacy(cpu_path)
-    gpu, gpu_nodes, gpu_depth, gpu_counts, _, gpu_start = legacy(gpu_path)
+def compare_bakes(cpu_path, gpu_path, frequency, lods):
+    cpu, nodes, depth, counts, node_start, voxel_start = geometry(cpu_path)
+    gpu, gpu_nodes, gpu_depth, gpu_counts, _, gpu_start = geometry(gpu_path)
     assert (nodes, depth, counts, voxel_start) == (gpu_nodes, gpu_depth, gpu_counts, gpu_start)
     assert cpu[:voxel_start] == gpu[:voxel_start], 'Grid or octree changed'
 
     # The ellipsoid tolerance follows ProjectionTests.cpp (in sample hits).
     # Visible area can differ at a raster boundary by one pixel per direction.
-    # Total area sums projected polygons and has only floating-point error.
     absolute = (2.35619449 * max(1, frequency // 256) / frequency + 1e-6,
-                VISIBLE_PIXEL_AREA, 1e-6)
+                VISIBLE_PIXEL_AREA)
     worst = dict.fromkeys(TABLES, 0.0)
     first = 0
     for level, count in enumerate(counts):
@@ -33,39 +32,22 @@ def compare_bakes(cpu_path, gpu_path, frequency, approximate):
             child_base, child_mask, index = struct.unpack_from('<3I', gpu, node_start + node * 12)
             if index == 0xffffffff:
                 continue
-            start = voxel_start + 420 * index
-            area = struct.unpack_from('<f', cpu, start + 176)[0]
-            # Area-zero nodes have no fitted ellipsoid (the in-memory path leaves
-            # those bytes unspecified). Other fields are still defined there.
-            geometry_end = start + (228 if area > 0 else 180)
-            assert cpu[start:geometry_end] == gpu[start:geometry_end], ('material or geometry', node)
-            solid_count += int(area > 0)
-            expected = struct.unpack_from('<48f', cpu, start + 228)
-            actual = struct.unpack_from('<48f', gpu, start + 228)
-            contributors = 1
-            if approximate and level == depth - 1:
-                contributors = bin(child_mask).count('1')
-                assert contributors > 0
-                child_maps = []
-                for child in range(child_base, child_base + contributors):
-                    child_index = struct.unpack_from('<I', gpu, node_start + child * 12 + 8)[0]
-                    child_maps.append(struct.unpack_from('<48f', gpu, voxel_start + 420 * child_index + 228))
-                for k, child_values in enumerate(zip(*child_maps)):
-                    assert math.isclose(actual[k], sum(child_values), rel_tol=1e-6, abs_tol=1e-6), (
-                        'parent sum', TABLES[k // 16], node, k % 16)
+            start = voxel_start + 176 * index
+            assert cpu[start:start + 48] == gpu[start:start + 48], ('ellipsoid', node)
+            solid_count += 1
+            expected = struct.unpack_from('<32f', cpu, start + 48)
+            actual = struct.unpack_from('<32f', gpu, start + 48)
             for k, (ref, value) in enumerate(zip(expected, actual)):
                 table = k // 16
                 name = TABLES[table]
                 if value > 0:
                     positive.add(name)
                 error = abs(ref - value)
-                tolerance = contributors * absolute[table]
-                if name == 'total':
-                    tolerance += 2e-5 * abs(ref)
+                tolerance = absolute[table]
                 assert math.isfinite(value) and error <= tolerance, (name, level, node, k % 16, ref, value, tolerance)
                 if level == depth:
                     worst[name] = max(worst[name], error)
-        if level >= depth - 1:
+        if level >= depth - lods:
             assert solid_count and positive == set(TABLES), ('missing projection results', level, positive)
         first += count
     return counts[-1], worst
@@ -86,21 +68,19 @@ def bake_pair(executable, scene, root, options, threads=1):
     assert any(n > 0 and b > 0 for n, b, _ in dispatches), 'No GPU batches reported: ' + run.stdout
     visible = [(int(n), int(m), int(b)) for n, m, b in re.findall(
         r'\[Slang\] visible materials=(\d+), visibility masks=(\d+), visibility batches=(\d+)', run.stdout)]
-    with_masks = '--visibility-bitmask' in options
+    with_masks = '--no-visibility-bitmask' not in options
     if with_masks and 'GPU lacks FP64' in run.stdout:
         assert not visible
-    elif with_masks or '--visible-material' in options:
+    else:
         assert visible == [
             (n, n if with_masks else 0, b) for n, b, _ in dispatches if n], (visible, dispatches)
-    else:
-        assert not visible
     if sampling:
         assert sampling['cpu'] == sampling['slang'] and any(int(s[1]) for s in sampling['slang']), sampling
     return dispatches
 
 
 def compare_extensions(root, lods, with_masks):
-    # Each backend fingerprints its own legacy file and mask. Compare decoded
+    # Each backend fingerprints its own geometry file and mask. Compare decoded
     # records, allowing roundoff in the parallel reduction of visible texels.
     cpu, cpu_masks = extension(root / 'cpu.bin', lods, with_masks)
     gpu, gpu_masks = extension(root / 'slang.bin', lods, with_masks)
@@ -140,16 +120,16 @@ def check_oversized_node(executable, root):
                      + 'f 1 2 3\n' * 16385 + 'f 4 5 6\n', encoding='ascii')
     dispatches = bake_pair(executable, scene, root, ['-r', '2', '-s', '256', '-l', '0', '--visibility-bitmask'])
     assert dispatches == [(1, 1, 1)], dispatches
-    cpu, nodes, _, _, _, start = legacy(root / 'cpu.bin')
-    gpu = legacy(root / 'slang.bin')[0]
+    cpu, nodes, _, _, _, start = geometry(root / 'cpu.bin')
+    gpu = geometry(root / 'slang.bin')[0]
     assert cpu[:start] == gpu[:start]
     # Only the overlapping polygons have a summed area greater than one.
-    dense, = [start + 420 * i for i in range(nodes) if struct.unpack_from('<f', cpu, start + 420 * i + 176)[0] > 1]
-    for offset in (228, 292, 356):
-        assert max(struct.unpack_from('<16f', cpu, dense + offset)) > 0
-    assert cpu[dense:dense + 420] == gpu[dense:dense + 420], 'Oversized voxel differs from its CPU bake'
-    index = (dense - start) // 420
     cpu_material, cpu_masks = extension(root / 'cpu.bin', 0)
+    index, = [i for i in range(nodes) if struct.unpack_from('<f', cpu_material, i * 360 + 352)[0] > 1]
+    dense = start + index * 176
+    for offset in (48, 112):
+        assert max(struct.unpack_from('<16f', cpu, dense + offset)) > 0
+    assert cpu[dense:dense + 176] == gpu[dense:dense + 176], 'Oversized voxel differs from its CPU bake'
     gpu_material, gpu_masks = extension(root / 'slang.bin', 0)
     for ref, actual, stride in ((cpu_material, gpu_material, 360), (cpu_masks, gpu_masks, 68)):
         assert ref[index*stride:(index+1)*stride] == actual[index*stride:(index+1)*stride]
@@ -165,26 +145,21 @@ def main():
     with scratch_directory(work) as root:
         # 67 samples also exercises a partially filled sampling workgroup.
         frequency = 67
-        for mode, extra in [('approximate', []), ('approximate', ['--in-memory']), ('brute-force', [])]:
-            # Multiple workers share the GPU queue and flush their own partial batches.
-            resolution = 32 if mode == 'approximate' and not extra else 8
-            options = ['--min-resolution', str(resolution), '-s', str(frequency), '-l', '1', '--lod-mode', mode, *extra]
-            if mode == 'brute-force':
-                options.append('--visibility-bitmask')
-            elif extra:
-                options.append('--visible-material')
+        for resolution, lods, extra in [(32, 1, ['--no-visibility-bitmask']),
+                                        (8, 0, ['--in-memory', '--no-visibility-bitmask']),
+                                        (8, 1, ['--visibility-bitmask'])]:
+            options = ['--min-resolution', str(resolution), '-s', str(frequency), '-l', str(lods), *extra]
             dispatches = bake_pair(executable, scene, root, options, threads=2 if resolution == 32 else 1)
             if resolution == 32 and len(sys.argv) == 3:
                 assert any(b > 1 for _, b, _ in dispatches), 'Expected a multi-batch scene'
-            leaves, errors = compare_bakes(root / 'cpu.bin', root / 'slang.bin', frequency, mode == 'approximate')
-            if mode == 'brute-force':
-                compare_extensions(root, 1, True)
-            elif extra:
-                compare_extensions(root, 0, False)
+            leaves, errors = compare_bakes(root / 'cpu.bin', root / 'slang.bin', frequency, lods)
+            with_masks = '--no-visibility-bitmask' not in extra
+            compare_extensions(root, lods, with_masks)
+            if not with_masks:
                 assert not (root / 'slang.bin.vbm').exists()
-            pipeline = 'memory' if extra else 'disk'
+            pipeline = 'memory' if '--in-memory' in extra else 'disk'
             summary = ', '.join(f'{name}={value:.8g}' for name, value in errors.items())
-            print(f'{scene.name} {pipeline} {mode}: {leaves} leaves, max leaf error {summary}')
+            print(f'{scene.name} {pipeline} LOD{lods}: {leaves} leaves, max leaf error {summary}')
         check_layered_material(executable, root)
         check_oversized_node(executable, root)
 

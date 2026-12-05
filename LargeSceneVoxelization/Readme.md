@@ -12,10 +12,10 @@ example use
 
 ## 用 CPU 一次裁剪多个精确 LOD
 
-在磁盘模式下，`--clip-backend cpu --lod-mode brute-force -l N` 让每个实例三角形只遍历一次八叉树，同时写出叶层和请求的 N 个粗层。每个节点直接使用原三角形裁剪，并按该层的尺度写出顶点。随后按层合并和分析，可以与 Slang 投影、可见材质及掩码一起使用。例如在 `LargeSceneVoxelization` 目录运行
+在磁盘模式下，`--clip-backend cpu -l N` 让每个实例三角形只遍历一次八叉树，同时写出叶层和请求的 N 个粗层。每个节点直接使用原三角形裁剪，并按该层的尺度写出顶点。随后按层合并和分析，可以与 Slang 投影、可见材质及掩码一起使用。例如在 `LargeSceneVoxelization` 目录运行
 
 ```powershell
-.\build\Release\LargeSceneVoxelization.exe "..\Scene\Metropolis\Metropolis.glb" --min-resolution 128 -t 16 -s 256 -l 2 --lod-mode brute-force --clip-backend cpu --projection-backend slang --visibility-bitmask --tmp-dir ".\build\metropolis-tmp" --clean -o ".\build\metropolis.bin"
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\Metropolis\Metropolis.glb" --min-resolution 128 -t 16 -s 256 -l 2 --clip-backend cpu --projection-backend slang --tmp-dir ".\build\metropolis-tmp" --clean -o ".\build\metropolis.bin"
 ```
 
 每个工作线程为每个目标层保留 64 KiB 分片写缓冲。裁剪结束时，各层尚未合并的分片同时占用临时磁盘空间。合并器一次读取一层，完成后释放该层分片。`--keep-temp` 可保留每层合并后的索引和多边形供检查。`[Clip] CPU scene scans` 给出遍历次数、层数和处理的实例三角形数。
@@ -27,21 +27,21 @@ example use
 ```powershell
 cmake -S . -B build -DLSV_ENABLE_SLANG=ON
 cmake --build build --config Release --target LargeSceneVoxelization
-.\build\Release\LargeSceneVoxelization.exe "..\Scene\BoxBunny\Bunny.obj" --min-resolution 64 -s 1024 -l 1 --lod-mode brute-force --clip-backend slang --projection-backend slang --visibility-bitmask -o ".\build\bunny-slang.bin"
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\BoxBunny\Bunny.obj" --min-resolution 64 -s 1024 -l 1 --clip-backend slang --projection-backend slang -o ".\build\bunny-slang.bin"
 ```
 
 `SLANG_ROOT` 默认指向仓库的 `../external/packman/slang`。Windows 构建从同仓库的 `dxcompiler` 包部署 DXC，运行库及着色器随可执行文件部署。默认后端为 `cpu`，构建独立的 CPU 版本可设置 `-DLSV_ENABLE_SLANG=OFF`。
 
 `--clip-backend slang` 单独启用 GPU 裁剪。CPU 将三角形变换到体素坐标，对包围盒较大的三角形先剔除空八分区。GPU 对每个候选单元沿八叉树路径执行裁剪和面积判定，返回按原绕序排列的顶点。每批最多处理 32,768 个候选，跨越多个批次的三角形会继续处理。裁剪专用的设备缓冲为 5.5 MiB，另有共 5.5 MiB 的上传和回读缓冲。场景、磁盘合并索引及分析阶段分别使用自己的内存。
 
-Slang 裁剪在磁盘模式下使用相同的 64 KiB 缓冲器写出 GPU 回读结果，`--lod-mode brute-force` 对每个请求的粗层独立裁剪。`--in-memory` 模式逐层标记占用并保存叶层多边形。两种模式都支持矩形网格，并沿用各自的面顺序及 `--max-polygons-per-node` 上限。日志中的 `[Slang clip]` 给出本层的输入三角形、候选单元、输出多边形和批次数。
+Slang 裁剪在磁盘模式下使用相同的 64 KiB 缓冲器写出 GPU 回读结果，对每个请求的粗层独立裁剪。`--in-memory` 可在仅烘焙叶层时使用，多层请求自动走磁盘流程。两种模式都支持矩形网格，并沿用各自的面顺序及 `--max-polygons-per-node` 上限。日志中的 `[Slang clip]` 给出本层的输入三角形、候选单元、输出多边形和批次数。
 
-`--projection-backend slang` 独立启用 GPU 节点分析。GPU 为每个实心节点计算三张各含 16 个方向系数的表。椭球投影使用 `-s` 指定的射线采样数。多边形可见投影在每个采样方向的 64 × 64 栅格上合并覆盖，同一像素只计一次。多边形总投影按面积与法线累加，保留重叠表面的贡献。CPU 负责场景加载、纹理采样、基础 ABSDF 和椭球拟合。
+`--projection-backend slang` 独立启用 GPU 节点分析。GPU 为每个实心节点计算两张各含 16 个方向系数的表。椭球投影使用 `-s` 指定的射线采样数。多边形可见投影在每个采样方向的 64 × 64 栅格上合并覆盖，同一像素只计一次。CPU 负责场景加载、纹理采样和椭球拟合。
 
-- 加 `--visible-material` 生成 `.bin.vmat`。GPU 对最多八个材质主方向做深度光栅化，按像素最近的多边形累加可见法线、颜色和粗糙度，再拟合方向权重。
-- 加 `--visibility-bitmask` 同时生成配对的 `.bin.vmat` 和 `.bin.vbm`。GPU 复用深度缓冲，按 16 个固定方向筛选可见面、采样表面并生成方向掩码。该内核使用双精度浮点进行面积分布采样。设备缺少双精度支持时，CPU 烘焙这两个配对文件，GPU 继续计算三张投影表。CPU 和 GPU 遵循相同的种子和样本顺序。边界像素或深度几乎相同的表面可能选中不同的多边形，影响个别材质方向或掩码位。
+- 可见材质写入 `.bin.vmat`。GPU 对最多八个材质主方向做深度光栅化，按像素最近的多边形累加可见法线、颜色和粗糙度，再拟合方向权重。
+- 默认生成与材质配对的 `.bin.vbm`，`--no-visibility-bitmask` 可省去掩码。GPU 复用深度缓冲，按 16 个固定方向筛选可见面、采样表面并生成方向掩码。该内核使用双精度浮点进行面积分布采样。设备缺少双精度支持时，CPU 烘焙这两个配对文件，GPU 继续计算两张投影表。CPU 和 GPU 遵循相同的种子和样本顺序。边界像素或深度几乎相同的表面可能选中不同的多边形，影响个别材质方向或掩码位。
 
-工作线程读入节点时就地打包。所有线程共用一套 GPU 缓冲区，每批最多容纳 1024 个节点和 16384 个裁剪后的多边形。可见材质和掩码每次只保留 16 个节点的深度和面编号，共用 8 MiB 临时缓冲，整批只读回最终记录及采样统计。单节点超过多边形批容量时，该节点请求的所有输出由 CPU 完整计算。`--max-polygons-per-node` 独立控制裁剪阶段的数量上限。近似 LOD 的扩展数据覆盖叶节点，精确 LOD 逐层独立烘焙扩展数据。日志中的 `[Slang]` 显示实际处理的材质、掩码节点数，以及批数和 CPU 回退数。
+工作线程读入节点时就地打包。所有线程共用一套 GPU 缓冲区，每批最多容纳 1024 个节点和 16384 个裁剪后的多边形。可见材质和掩码每次只保留 16 个节点的深度和面编号，共用 8 MiB 临时缓冲，整批只读回最终记录及采样统计。单节点超过多边形批容量时，该节点请求的所有输出由 CPU 完整计算。`--max-polygons-per-node` 独立控制裁剪阶段的数量上限。每个请求的层都基于自身裁剪几何拟合材质与掩码。日志中的 `[Slang]` 显示实际处理的材质、掩码节点数，以及批数和 CPU 回退数。
 
 有物理 GPU 的机器可以在配置时加上 `-DLSV_TEST_SLANG_GPU=ON`，然后运行 `ctest --test-dir build -C Release -R Slang --output-on-failure` 对照同一场景的 CPU 与 GPU 裁剪和烘焙。
 
@@ -54,13 +54,13 @@ CPU 精确多层裁剪用 `Clip leaves + exact LODs` 报告一次遍历的总耗
 在现有命令后增加 `--timings`，开启 Analyze 热点与线程统计。例如从 `LargeSceneVoxelization` 目录运行：
 
 ```powershell
-.\build\Release\LargeSceneVoxelization.exe "..\Scene\Greasewood\greasewood.glb" -o "..\resource\greasewood_profile.bin" -r 512 -s 1024 --visibility-bitmask --lod-levels 4 --lod-mode brute-force --tmp-dir ".\tmp_profile" --timings 2>&1 | Tee-Object -FilePath bake-timing.log
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\Greasewood\greasewood.glb" -o "..\resource\greasewood_profile.bin" -r 512 -s 1024 --lod-levels 4 --tmp-dir ".\tmp_profile" --timings 2>&1 | Tee-Object -FilePath bake-timing.log
 ```
 
 详细输出包含：
 
-- Analyze：节点多边形读取/反序列化/分配、节点复制、几何准备、纹理采样与旧材质聚合、椭球拟合。
-- 投影面积：primitive 射线采样、旧可见面积光栅化、总投影面积，分别计时。
+- Analyze 分别统计节点多边形读取、反序列化、分配与复制、几何准备、材质输入采样以及椭球拟合。
+- 投影面积分别统计椭球射线采样和多边形可见投影光栅化的时间。
 - 可见材质：准备、depth/owner 光栅化、像素材质累积、最终拟合/打包。
 - Visibility mask：准备、16 方向光栅化与候选面筛选、CDF/拒绝采样/可见性查询。
 - Clip 各线程的实例/三角形/多边形数量与耗时；Analyze 各线程的节点/多边形数量与耗时。
@@ -73,8 +73,7 @@ CPU 精确多层裁剪用 `Clip leaves + exact LODs` 报告一次遍历的总耗
 mask 的 `retained/candidates` 是最终保留效率：未填满而失效的 lobe，其部分接受样本不会计入 retained。
 
 详细计时使用每线程独立统计，在方向/节点级别取时，不对每条射线或每个像素取时。
-它仍有额外开销，测正常吞吐量时去掉 `--timings`。`--in-memory` 也支持，叶节点分析与近似父级
-处于同一循环，阶段总时间合并报告，父级聚合在详细任务中单列。计时不写入 `.bin/.meta/.vmat/.vbm`。
+测正常吞吐量时去掉 `--timings`。`--in-memory` 也支持叶节点分析计时。
 
 ## CPU 投影采样优化
 
@@ -100,41 +99,30 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\Release\ProjectionTests.exe --benchmark "..\resource\greasewood_visible_lod0.bin"
 ```
 
-## 可选：可见材质与 visibility mask
+## 可见材质与双向可见性掩码
 
-CPU 烘焙默认写出 version 3。`.bin` 保存完整的八叉树拓扑，仅为 `--lod-levels` 指定的层和叶层存储椭球、投影面积及 4-lobe 材质。
-新版 RayMarchingPass 可读取 version 2 和 version 3。要用旧版渲染器打开资产，需使用 version 2 文件。
-`--visible-material` 额外生成 8-lobe 的 `.bin.vmat`。`--visibility-bitmask` 同时生成配对的 `.bin.vbm` 并启用 `--visible-material`。
-重新以默认模式覆盖输出时，
-同名 `.vmat/.vbm` 会被移除，避免留下过期扩展。
+独立烘焙器默认写出 version 4。`.bin` 保存完整八叉树拓扑，并为叶层及 `--lod-levels` 请求的每一层保存椭球和两张投影面积表。`.bin.vmat` 是配套的 8-lobe 可见材质，`.bin.vbm` 保存默认开启的双向可见性掩码。指定 `--no-visibility-bitmask` 可以只写出几何与材质。
+
+新版 `RayMarchingPass` 也能读取配有 `.vmat` 的 v2/v3 资产。旧近似多层资产可使用已有的可见材质层级，通常只有叶层；要使用独立拟合的父层，需从场景重新烘焙。仅有旧四瓣材质的资产也需要重烘。
 
 ```powershell
 # 叶节点扩展；从 LargeSceneVoxelization 目录运行
-.\build\Release\LargeSceneVoxelization.exe "..\Scene\Metropolis\Metropolis.fbx" -o "..\resource\Metropolis_visible.bin" -r 1024 -s 1024 --visibility-bitmask
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\Metropolis\Metropolis.fbx" -o "..\resource\Metropolis_visible.bin" -r 1024 -s 1024
 
 # 额外为两层父级独立烘焙扩展
-.\build\Release\LargeSceneVoxelization.exe "..\Scene\Metropolis\Metropolis.fbx" -o "..\resource\Metropolis_visible_lod2.bin" -r 1024 -s 1024 --visibility-bitmask --lod-levels 2 --lod-mode brute-force
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\Metropolis\Metropolis.fbx" -o "..\resource\Metropolis_visible_lod2.bin" -r 1024 -s 1024 --lod-levels 2
 ```
 
-Renderer 中选择文件，勾选 **Visible material (reload)** 即加载扩展，选择 **Draw Mode → Default** 查看材质着色；关闭可见材质开关后重新加载旧模式。
-新模式中的 **Internal visibility** 提供 `Legacy VPA/TPA`、`Bitmask`、`Off`。
+Renderer 中选择文件并按 **Read** 加载材质和配对掩码，选择 **Draw Mode → Default** 查看材质着色。**Internal visibility** 提供 `Bitmask` 和 `Off`。
 选择 `Bitmask` 时，渲染器在 4×4 八面体方向图上为入射和出射方向各取四个相邻掩码，跨接缝连续插值。每个 lobe 的可见性等于加权的共同可见样本数除以加权的出射可见样本数。两个方向重合且有可见样本时，结果为 1。已有的 `.bin.vbm` 可直接使用。
-这里的 Legacy 只切换内部可见性公式，材质仍是 8-lobe 可见材质。
-没有烘焙 mask 时，Bitmask 使用 `Q=1`；无效、错配或损坏的扩展会报告加载错误，
-不会将其按旧结构解释。`InternalVisibility` 绘制模式可查看所选入射方向与 lobe 的 Q，
-洋红色表示没有有效样本。
+启用 `Off` 或未烘焙掩码时使用 `Q=1`。错配或损坏的文件会报告加载错误。`InternalVisibility` 绘制模式显示指定入射方向与 lobe 的 Q，洋红色表示该方向缺少有效样本。
 
-`approximate` 父级仍按原流程生成旧材质；其可见材质扩展仅包含叶节点。
-Renderer 的新模式会限制到扩展实际覆盖的 LOD。`brute-force` 父级则从自身几何独立烘焙，
-不会合并孩子的 mask。`--in-memory` 支持叶节点扩展，沿用原有的父级生成限制。
-
-脚本也可选择新模式，`drawMode=0` 使用材质着色：
+脚本可以用 `drawMode=0` 查看材质着色。
 
 ```python
 createPass("RayMarchingPass", {
     "voxelFile": "E:/syc/Falcor/resource/Metropolis_visible.bin",
-    "visibleMaterial": True,
-    "internalVisibilityMode": 1,  # 0=VPA/TPA, 1=Bitmask, 2=Off
+    "internalVisibilityMode": 1,  # 1=Bitmask, 2=Off
     "drawMode": 0,
     "maxBounce": 3,
 })
@@ -146,7 +134,7 @@ createPass("RayMarchingPass", {
 
 **Check Coverage** 默认开启。材质着色先按观察方向的覆盖率 `C` 抽取事件。以概率 `C` 命中表面时，采样直接光照并查询阴影，表面贡献由这次抽签计入覆盖率。以概率 `1 − C` 直穿时，跳过光照采样与阴影查询。可见材质在 **Max Bounce** 为 0 时也能沿空隙直穿，最终命中的表面仍接收直接光照。
 
-直接光照（含环境光）使用随机透过阴影。每条阴影射线抽取一个独立随机数，沿途累计遮挡率，首次超过它时判定遮挡。多个样本的平均可见性收敛到 `∏(1 − cᵢ)`，其中 `cᵢ` 沿用前向着色的方向覆盖率、**Coverage Blend** 和透过阈值。关闭 **Check Coverage** 后，第一个命中的代理即完全遮光。两种材质模式均可直接使用已有烘焙。
+直接光照（含环境光）使用随机透过阴影。每条阴影射线抽取一个独立随机数，沿途累计遮挡率，首次超过它时判定遮挡。多个样本的平均可见性收敛到 `∏(1 − cᵢ)`，其中 `cᵢ` 沿用前向着色的方向覆盖率、**Coverage Blend** 和透过阈值。关闭 **Check Coverage** 后，第一个命中的代理即完全遮光。
 
 **Reflection LOD** 默认选 **Inherit hit LOD**，后续射线继承命中节点的层级。选 **Material ray cone** 可按真实反射射线沿途的足迹选择已烘焙的层级。单击 **Material spread scale** 输入非负倍率，按 Enter 应用。脚本可传入 `{"reflectionLodMode": 1, "materialSpreadScale": 1.0, "maxBounce": 3}`。相机仍按像素足迹选层，随机直穿和阴影查询继承出发节点的层级。
 
@@ -163,13 +151,8 @@ createPass("RayMarchingPass", {
 可用 `transmissionRouletteStart` 调整触发次数（1 到 1024），用 `transmissionRouletteSurvival` 调整存活概率（0.01 到 1）。存活率为 1 时与关闭轮盘赌等效。零次反射模式也支持直穿轮盘赌。
 **Max null transmissions** 仍限制整条路径的直穿总数。触发次数超过该上限时，路径会先到达上限。
 
-Inspector 从保留的节点 polygons 调用与体素化相同的 `analyzeNode()`，重新生成材质、面积表和可选 mask；
-不从 `.vmat` 反推几何。`--visible-material` 使用当前平均可见法线拟合的 8-lobe 材质。
-若体素化时使用了 `--spec-gloss`，Inspector 也应传入该参数，以保持材质输入转换一致。
-`--visibility-bitmask` 同时启用可见材质和 mask 烘焙，并在 splitting 图中逐 lobe 应用与渲染器相同的连续双向可见性，
-`summary.txt` 也会写出 mask metadata 和方向位值。
-`--internal-visibility legacy|bitmask|off` 选择渲染时的内部可见性模式；显式选择 `bitmask` 同时启用其烘焙。
-可见材质默认选择 Bitmask，没有烘焙 mask 时使用 `Q=1`，与 Renderer 一致；旧 4-lobe 材质默认使用 VPA/TPA。
+Inspector 读取保留的裁剪多边形，调用与烘焙器相同的 `analyzeNode()` 生成 8-lobe 材质、两张面积表和掩码。使用过 `--spec-gloss` 的场景，在 Inspector 中也应指定相同参数。默认的 `--internal-visibility bitmask` 逐 lobe 应用与渲染器相同的连续双向可见性；`--internal-visibility off` 给出 `Q=1` 的材质消融结果。`--no-visibility-bitmask` 省去掩码烘焙，且同样使用 `Q=1`。`summary.txt` 记录当前设置、材质参数和已烘焙的掩码。
+对比不同版本时可分别指定 `--out`。Inspector 只覆盖本次所选模式的输出文件，同目录中其他实验的图会保留。
 
 `splitting_error.csv` 的 `r` 为逐点材质及局部遮挡的联合积分参考值，`g` 为所选烘焙材质和内部可见性的实际求值，
 `b=abs(r-g)`，`a` 为加入入射可见性之前的材质误差。两种响应均包含一次入射余弦，不包含 coverage。
@@ -184,12 +167,12 @@ coverage blend 和 transmittance threshold，并共用材质求值函数。取�
 
 扩展布局与内存：
 
-- 主文件的逐层计数之和是拓扑节点数，`GridData.solidVoxelCount` 是主数据记录数。仅用于遍历的节点以 `UINT32_MAX` 标记 `dataIndex`。其余节点按原有广度优先顺序从 0 连续编号。
+- 主文件的逐层计数之和是拓扑节点数，`GridData.solidVoxelCount` 是主数据记录数。仅用于遍历的节点以 `UINT32_MAX` 标记 `dataIndex`。其余节点按原有广度优先顺序从 0 连续编号。 每条主记录为 176 字节，其中椭球占 48 字节，两张 `4 × 4` FP32 投影面积表各占 64 字节。
 - `.vmat` 使用 VMT1，80 字节头部，每个可见材质烘焙节点 360 字节，包含 8 个有向材质 lobe、面积及烘焙标记。
 - `.vbm` 使用 VBM1，48 字节头部，每个可见材质烘焙节点 68 字节。16 个完整球面方向共享 32 个表面样本。
-- 两个扩展按相同的广度优先顺序从 0 编号，层数取自 `.vmat` 头部的 `lodLevels`。近似多层烘焙的主文件含聚合父层，两个扩展仅含叶层。两者都校验主文件的长度和哈希，`.vmat` 额外校验配对的 `.vbm`。
+- 两个扩展按相同的广度优先顺序从 0 编号，层数取自 `.vmat` 头部的 `lodLevels`。v4 的主文件与材质覆盖相同的烘焙层。两者都校验主文件的长度和哈希，`.vmat` 额外校验配对的 `.vbm`。
 - mask 使用完整球面方向编码，和折叠正反方向的 Octahedral 面积表独立。
-- Renderer 给完整拓扑分配遍历缓冲区，仅上传当前材质模式实际支持层的椭球、材质和可选掩码。
+- Renderer 给完整拓扑分配遍历缓冲区，仅上传可见材质实际支持层的椭球、材质和可选掩码。
 - CPU 的两个扩展数组合计占约 `428 × 可见材质烘焙节点数` 字节，另加每个工作线程的临时投影数组。
 
 此功能迁移保留当前分支的文件流程；实验分支已有的 VPW3/SH 主文件不能直接作为这里的输入。
@@ -207,13 +190,8 @@ cmake --build build --config Release --target VoxelizationCore VoxelizationInspe
 # 只生成最精细层级（LOD 0）；默认使用原有安全的单节点多边形上限
 .\build\Release\LargeSceneVoxelization.exe "..\Scene\Old tree\OldTree.fbx" -o "..\resource\OldTree.bin" -r 128 -s 256 -t 2
 
-# 在 approximate 模式下额外生成 2 层父节点 LOD
-.\build\Release\LargeSceneVoxelization.exe "..\Scene\Old tree\OldTree.fbx" -o "..\resource\OldTree_lod2.bin" -r 128 -s 256 -t 2 -l 2 --lod-mode approximate
-
-# 在 brute-force 模式下额外生成 2 层父节点 LOD。
-# CPU 裁剪一次遍历写出三层，各层独立执行 Merge 和 Analyze。
-# brute-force 使用默认的 disk-backed 流程，不要附加 --in-memory。
-.\build\Release\LargeSceneVoxelization.exe "..\Scene\Old tree\OldTree.fbx" -o "..\resource\OldTree_exact_lod2.bin" -r 128 -s 256 -t 2 -l 2 --lod-mode brute-force --tmp-dir ".\tmp_oldtree_exact" --clean
+# 为叶层及两个父层独立烘焙材质和掩码。CPU 裁剪一次遍历写出三层，按层分别执行 Merge 和 Analyze。
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\Old tree\OldTree.fbx" -o "..\resource\OldTree_exact_lod2.bin" -r 128 -s 256 -t 2 -l 2 --tmp-dir ".\tmp_oldtree_exact" --clean
 
 # 取消单节点多边形截断（可能显著增加当前层 Merge 的内存和磁盘占用）
 .\build\Release\LargeSceneVoxelization.exe "..\Scene\Old tree\OldTree.fbx" -o "..\resource\OldTree_unlimited.bin" -r 128 -s 256 -t 2 --max-polygons-per-node 0
@@ -227,7 +205,7 @@ cmake --build build --config Release --target VoxelizationCore VoxelizationInspe
 
 .\build\Release\LargeSceneVoxelization.exe "..\Scene\Metropolis\Metropolis.fbx" -o "..\resource\Metropolis_1.bin" -r 256 -s 1024
 
-.\build\Release\LargeSceneVoxelization.exe "..\Scene\RainbowCoralReef\coral_reef.glb" -o "..\resource\Coral_reef_appx.bin" -r 512 -s 1024 --lod-levels 2 --lod-mode approximate
+.\build\Release\LargeSceneVoxelization.exe "..\Scene\RainbowCoralReef\coral_reef.glb" -o "..\resource\Coral_reef_lod2.bin" -r 512 -s 1024 --lod-levels 2
 
 
 # 先生成并保留中间文件。为了查看节点内全部多边形，建议关闭单节点截断：
@@ -247,14 +225,13 @@ build\Release\VoxelizationInspector.exe --scene "..\Scene\SimplePlane\simpleplan
 # 查看 splitting 和 NDF：
 build\Release\VoxelizationInspector.exe --scene "..\Scene\SimplePlane\simpleplane.fbx" --bin "build\simple_plane.bin" --tmp-dir "tmp_inspect" --lod 0 --cell 263 5 107 --mode splitting --block-count 8 --block-size 32 --out "build\inspect_splitting"
 build\Release\VoxelizationInspector.exe --scene "..\Scene\SimplePlane\simpleplane.fbx" --bin "build\simple_plane.bin" --tmp-dir "tmp_inspect" --lod 0 --cell 263 5 107 --mode ndf --ndf-resolution 256 --out "build\inspect_ndf"
-# 生成两层 brute-force LOD，并检查上一层：
-build\Release\LargeSceneVoxelization.exe "..\Scene\SimplePlane\simpleplane.fbx" -o "build\simple_plane_exact.bin" -r 512 -s 1024 -t 4 -l 2 --lod-mode brute-force --tmp-dir "tmp_exact" --keep-temp --max-polygons-per-node 0
+# 生成两个粗 LOD，并检查上一层：
+build\Release\LargeSceneVoxelization.exe "..\Scene\SimplePlane\simpleplane.fbx" -o "build\simple_plane_exact.bin" -r 512 -s 1024 -t 4 -l 2 --tmp-dir "tmp_exact" --keep-temp --max-polygons-per-node 0
 build\Release\VoxelizationInspector.exe --scene "..\Scene\SimplePlane\simpleplane.fbx" --bin "build\simple_plane_exact.bin" --tmp-dir "tmp_exact" --lod 1 --cell x y z --mode all --out "build\inspect_lod1" --dump-polygons
 # 输出目录中主要包括：
 projection.csv
 spherical_primitive_*.csv / *.pgm
 spherical_polygons_*.csv / *.pgm
-spherical_total_*.csv / *.pgm
 splitting_error.csv / *.pgm
 ndf.csv / *.pgm
 polygons.txt

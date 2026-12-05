@@ -27,7 +27,7 @@ public:
 
 private:
     void readFileRange(std::ifstream& f, size_t& offset, size_t bytes, void* dst, size_t fileSize);
-    bool useTransmissionRoulette() const { return mVisibleMaterialActive && mTransmissionRoulette && mTransmissionRouletteSurvival < 1.f; }
+    bool useTransmissionRoulette() const { return mTransmissionRoulette && mTransmissionRouletteSurvival < 1.f; }
 
     ref<Scene> mpScene;
     ref<Device> mpDevice;
@@ -93,11 +93,8 @@ private:
     std::string mVoxelLodMode;
     std::string mVoxelProducer;
     bool mHasVoxelMetadata = false;
-    bool mUseVisibleMaterial = false; // Opt-in; existing files/rendering stay on four lobes.
-    bool mVisibleMaterialActive = false;
     bool mVisibilityMasksAvailable = false;
-    uint32_t mVisibleLODLevels = 0;
-    uint32_t mInternalVisibilityMode = 1; // Legacy=0, Bitmask=1, Off=2 (visible mode only).
+    uint32_t mInternalVisibilityMode = 1; // Bitmask=1, Off=2.
     uint32_t mMaxTransmission = 128;
     bool mTransmissionRoulette = false;
     uint32_t mTransmissionRouletteStart = 5;

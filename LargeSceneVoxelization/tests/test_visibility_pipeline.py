@@ -1,4 +1,4 @@
-"""Legacy layout/content regression and opt-in material/mask integration."""
+"""Exact geometry, visible material and mask integration."""
 from pathlib import Path
 import struct
 import subprocess
@@ -31,7 +31,7 @@ def fingerprint(data):
     return len(data), value
 
 
-def legacy(path):
+def geometry(path):
     data = bytearray(path.read_bytes())
     # GridData has four alignment bytes before its size_t; they are not data.
     data[36:40] = bytes(4)
@@ -41,9 +41,9 @@ def legacy(path):
     nodes = sum(counts)
     node_start = 60 + 4 * len(counts)
     voxel_start = node_start + nodes * 12
-    assert len(data) == voxel_start + payloads * 420, 'Legacy 4-lobe ABI changed'
+    assert len(data) == voxel_start + payloads * 176, 'Unexpected v4 geometry stride'
     meta = dict(line.split('=', 1) for line in Path(str(path) + '.meta').read_text().splitlines() if '=' in line)
-    assert meta['version'] == '3' and meta['projectionEncoding'] == 'octahedral'
+    assert meta['version'] == '4' and meta['projectionEncoding'] == 'octahedral'
     assert int(meta['totalNodes']) == nodes
     first_baked = sum(counts[:depth - int(meta['generatedLodLevels'])])
     assert payloads == nodes - first_baked
@@ -54,7 +54,7 @@ def legacy(path):
 
 
 def extension(path, expected_lods, with_masks=True):
-    _, _, depth, counts, _, _ = legacy(path)
+    _, _, depth, counts, _, _ = geometry(path)
     records = sum(counts[depth - expected_lods:])
     source = path.read_bytes()
     material = Path(str(path) + '.vmat').read_bytes()
@@ -85,22 +85,9 @@ def extension(path, expected_lods, with_masks=True):
     return material[80:], masks[48:] if masks else None
 
 
-def comparable_memory_legacy(path):
-    data, nodes, _, _, _, voxel_start = legacy(path)
-    data = bytearray(data)
-    # The existing in-memory path leaves Ellipsoid uninitialized for unbaked
-    # (area == 0) parents. Compare all defined fields without making allocator
-    # contents part of the instrumentation regression contract.
-    for node in range(nodes):
-        start = voxel_start + node * 420
-        if struct.unpack_from('<f', data, start + 176)[0] == 0:
-            data[start + 180:start + 228] = bytes(48)
-    return data
-
-
 def check_inspector(inspector, model, path, cache, root):
     """Compare re-analysis with the actual serialized production bake at two LODs."""
-    data, _, depth, _, node_start, _ = legacy(path)
+    data, _, depth, _, node_start, _ = geometry(path)
     materials = Path(str(path) + '.vmat').read_bytes()
     masks = Path(str(path) + '.vbm').read_bytes()
     for lod in (0, 1):
@@ -139,8 +126,7 @@ def check_inspector(inspector, model, path, cache, root):
                 return stream.readline()
 
         for name, reference_suffix in [('splitting_error', 'gt'), ('ndf', 'gt'),
-                                        ('spherical_primitive', 'exact'), ('spherical_polygons', 'exact'),
-                                        ('spherical_total', 'exact')]:
+                                        ('spherical_primitive', 'exact'), ('spherical_polygons', 'exact')]:
             assert range_line(output / f'{name}_{reference_suffix}.pgm') == range_line(output / f'{name}_approx.pgm')
         with (output / 'splitting_error.csv').open() as stream:
             rows = list(csv.DictReader(stream))
@@ -198,24 +184,27 @@ f 2//6 3//6 7//6 6//6
             logs[name] = result.stdout
             return output
 
-        for lod_mode in ['approximate', 'brute-force']:
-            options = ['--lod-levels', '1', '--lod-mode', lod_mode, '-t', '1']
-            old = run(lod_mode + '-old', *options)
-            new = run(lod_mode + '-visible', *options, '--visible-material')
-            mask = run(lod_mode + '-mask', *options, '--visibility-bitmask', '--keep-temp')
-            assert legacy(old)[0] == legacy(new)[0] == legacy(mask)[0], 'Opt-in bake changed legacy content'
-            lods = int(lod_mode == 'brute-force')
-            assert extension(new, lods, False)[0] == extension(mask, lods)[0]
-            assert not Path(str(old) + '.vmat').exists()
-            if inspector and lod_mode == 'brute-force':
-                check_inspector(inspector, model, mask, root / (lod_mode + '-mask-cache'), root)
+        run('removed-approximate', '-l', '1', '--lod-mode', 'approximate', succeeds=False)
+        for lods in (0, 1):
+            options = ['--lod-levels', str(lods), '-t', '1']
+            name = f'lod{lods}'
+            no_mask = run(name + '-no-mask', *options, '--no-visibility-bitmask')
+            mask = run(name, *options, '--keep-temp')
+            assert geometry(no_mask)[0] == geometry(mask)[0]
+            assert extension(no_mask, lods, False)[0] == extension(mask, lods)[0]
+            assert not Path(str(no_mask) + '.vbm').exists()
+            if inspector and lods:
+                check_inspector(inspector, model, mask, root / (name + '-cache'), root)
+                memory = run('memory-multilevel', *options, '--in-memory')
+                assert geometry(memory)[0] == geometry(mask)[0]
+                assert extension(memory, lods) == extension(mask, lods)
 
-            timed_name = lod_mode + '-timed'
-            timed = run(timed_name, *options, '--visibility-bitmask', '--timings')
-            assert legacy(timed)[0] == legacy(mask)[0], 'Timing changed legacy bake data'
-            assert extension(timed, lods) == extension(mask, lods), 'Timing changed extension payloads'
-            assert '[Timing] Load scene wall=' in logs[lod_mode + '-old']
-            assert 'summed worker elapsed=' not in logs[lod_mode + '-old'], 'Detailed timing must be opt-in'
+            timed_name = name + '-timed'
+            timed = run(timed_name, *options, '--timings')
+            assert geometry(timed)[0] == geometry(mask)[0]
+            assert extension(timed, lods) == extension(mask, lods)
+            assert '[Timing] Load scene wall=' in logs[name]
+            assert 'summed worker elapsed=' not in logs[name]
             clip_workers = 'Clip exact LODs workers' if lods else 'Clip clip workers'
             assert clip_workers in logs[timed_name]
             if lods:
@@ -224,7 +213,7 @@ f 2//6 3//6 7//6 6//6
 
             # Check real work accounting per level, not timing thresholds that
             # depend on machine load. Cube leaves and coarse nodes are solid.
-            _, _, _, counts, _, _ = legacy(timed)
+            _, _, _, counts, _, _ = geometry(timed)
             totals = re.findall(r'analyzed nodes=(\d+), polygons=(\d+), solid=(\d+), primitive samples=(\d+)', logs[timed_name])
             expected_counts = [counts[-1]] + ([counts[-2]] if lods else [])
             assert [int(row[0]) for row in totals] == expected_counts
@@ -233,7 +222,7 @@ f 2//6 3//6 7//6 6//6
                 assert int(samples) == int(solid) * 16 * 4 * 8
             for section in logs[timed_name].split('    task totals:')[1:]:
                 task_values = re.findall(r'^      .+: ([\d.]+) s \(([\d.]+)%\)', section, re.MULTILINE)
-                assert len(task_values) == 17  # 16 disjoint tasks + unaccounted time
+                assert len(task_values) == 15  # 14 timed tasks + unaccounted time
                 assert all(float(seconds) >= 0 for seconds, _ in task_values)
                 assert abs(sum(float(percent) for _, percent in task_values) - 100) < 0.01
 
@@ -247,20 +236,18 @@ f 2//6 3//6 7//6 6//6
         for name, options in [('disk2', ['-t', '2']), ('memory', ['--in-memory', '-t', '1'])]:
             timed = run(name + '-timed', '--visibility-bitmask', '--timings', *options)
             untimed = root / (name + '.bin')
-            if name == 'memory':
-                assert comparable_memory_legacy(timed) == comparable_memory_legacy(untimed)
-            else:
-                assert legacy(timed)[0] == legacy(untimed)[0]
+            assert geometry(timed)[0] == geometry(untimed)[0]
             assert extension(timed, 0) == outputs[0], 'Profiling changed threaded/in-memory results'
             assert 'worker 0: wall=' in logs[name + '-timed']
             assert ('worker 1: wall=' in logs[name + '-timed']) == (name == 'disk2')
 
-        # Replacing a bake in legacy mode must invalidate its optional extensions.
-        old = run('memory', '--in-memory', '-t', '1')
-        assert not Path(str(old) + '.vmat').exists() and not Path(str(old) + '.vbm').exists()
+        # Replacing a masked bake with a no-mask bake must retire the stale mask.
+        material = run('memory', '--in-memory', '--no-visibility-bitmask', '-t', '1')
+        extension(material, 0, False)
+        assert not Path(str(material) + '.vbm').exists()
         Path(str(root / 'broken.bin') + '.vbm').mkdir()
         run('broken', '--visibility-bitmask', succeeds=False)
-    print('Visibility pipeline: legacy compatibility, LODs, paired masks, determinism, timing and output failure passed.')
+    print('Visibility pipeline: v4 geometry, exact LODs, paired masks, determinism, timing and output failure passed.')
     if inspector:
         print('Inspector pipeline: serialized material/mask parity at two LODs, visibility modes and common image scales passed.')
 

@@ -249,12 +249,8 @@ struct VisibleSurfaceBRDF
 struct VisibleTEBSDF
 {
     VisibleSurfaceBRDF surface;
-#if !defined(HOST_CODE)
-    DeltaBTDF delta; // GPU上，没有成员变量的结构体不占空间(人为添加无意义的成员变量也会被优化掉)
-#endif
     ProjectionAreaFunc primitiveProjAreaFunc;
     ProjectionAreaFunc polygonsProjAreaFunc; // 所有多边形的可见投影面积
-    ProjectionAreaFunc totalProjAreaFunc;    // 所有多边形的总投影面积
     float area;
 
     float coverage; // 临时变量
@@ -287,39 +283,6 @@ struct VisibleTEBSDF
             coverage = 1;
     }
 
-    // 自遮挡导致入射光减少
-    float calcInternalVisibility(float3 direction)
-    {
-#if !CHECK_VISIBILITY
-        return 1.f;
-#endif
-        float totalProjArea = totalProjAreaFunc.calc(direction);
-        if (totalProjArea <= 0)
-            return 1;
-        float polygonsProjArea = polygonsProjAreaFunc.calc(direction);
-        return saturate(polygonsProjArea / totalProjArea);
-    }
-
-    VoxelScatterSample sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
-    {
-        if (coverage == 1 || Next(sg) <= coverage)
-            return surface.sample(v, l, h, sg);
-        return delta.sample(v, l, h, sg);
-    }
-
-    float3 eval(float3 l, float3 v, float3 h)
-    {
-        if (coverage < 1 && all(h == 0))
-            return (1 - coverage) * delta.eval(l, v, h);
-        return coverage * surface.eval(l, v, h) * calcInternalVisibility(l);
-    }
-
-    float evalPdf(float3 l, float3 v, float3 h)
-    {
-        if (coverage < 1 && all(h == 0))
-            return (1 - coverage) * delta.evalPdf(l, v, h);
-        return coverage * surface.evalPdf(l, v, h);
-    }
 #endif
 };
 
