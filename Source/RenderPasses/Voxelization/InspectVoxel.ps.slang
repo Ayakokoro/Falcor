@@ -8,7 +8,8 @@ import Rendering.Materials.StandardMaterial;
 import Rendering.Materials.TexLODTypes;
 import Utils.Sampling.UniformSampleGenerator;
 
-StructuredBuffer<RayMarchingBSDF> inspectorMaterial;
+StructuredBuffer<VisibleMaterialRecord> inspectorMaterial;
+StructuredBuffer<PackedVisibleLobe> inspectorLobes;
 StructuredBuffer<Ellipsoid> inspectorPrimitive;
 StructuredBuffer<uint> inspectorMasks;
 StructuredBuffer<InspectorTriangle> clippedTriangles;
@@ -120,10 +121,9 @@ float3 shadeVoxel(float3 origin, float3 direction)
         if (interval.x < 0) return 0;
         position = lerp(start, end, interval.x);
     }
-    RayMarchingBSDF bsdf = inspectorMaterial[localIndex];
+    VisibleMaterialRecord material = inspectorMaterial[localIndex];
     float3 v = -direction, l = lightDirection, h = safeNormalize(l + v);
-    bsdf.updateCoverage(v, transmittanceThreshold, coverageBlend);
-    float coverage = checkCoverage ? bsdf.coverage : 1.f;
+    float coverage = checkCoverage ? material.thresholdedCoverage(v, transmittanceThreshold, coverageBlend) : 1.f;
     if (viewMode == 3)
     {
         float3 n = safeNormalize(mul(primitive.B, position - primitive.center));
@@ -136,15 +136,16 @@ float3 shadeVoxel(float3 origin, float3 direction)
         }
         return coverage * (abs(dot(n, v)) < 0.15f ? float3(1) : float3(0.04f));
     }
+    RayMarchingSurface surface = material.loadSurface(inspectorLobes);
     if (viewMode == 1 || viewMode == 2)
     {
         float total = 0; float3 sum = 0;
-        for (uint i = 0; i < bsdf.surface.lobeCount; ++i)
+        for (uint i = 0; i < surface.lobeCount; ++i)
         {
-            float w = bsdf.surface.projectedWeight(i, v);
-            float3 n = bsdf.surface.lobes[i].n;
+            float w = surface.projectedWeight(i, v);
+            float3 n = surface.lobes[i].n;
             if (dot(n, v) < 0) n = -n;
-            sum += w * (viewMode == 1 ? n * 0.5f + 0.5f : bsdf.surface.lobes[i].frostBite.diffuse);
+            sum += w * (viewMode == 1 ? n * 0.5f + 0.5f : surface.lobes[i].frostBite.diffuse);
             total += w;
         }
         return coverage * sum / max(total, 1e-8f);
@@ -152,7 +153,7 @@ float3 shadeVoxel(float3 origin, float3 direction)
     VisibilityMaskPair pair = {};
     if (checkVisibility && internalVisibilityMode == 1 && masksAvailable)
         pair = loadVisibilityMaskPair(inspectorMasks, localIndex * kVisibilityMaskWordsPerRecord, l, v);
-    float3 result = evalRayMarchingSurface(bsdf, l, v, h, checkVisibility,
+    float3 result = evalRayMarchingSurface(surface, l, v, h, checkVisibility,
         internalVisibilityMode, masksAvailable, pair);
     return coverage * lightIntensity * result;
 }

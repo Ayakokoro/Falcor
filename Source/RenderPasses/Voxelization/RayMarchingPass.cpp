@@ -98,34 +98,24 @@ static_assert(sizeof(VoxelGeometry) == 176 && std::is_trivially_copyable_v<Voxel
 constexpr size_t kLegacyGeometryOffset = 180;
 constexpr size_t kLegacyVoxelStride = 420;
 
-VisibleTEBSDF convertVisibleMaterial(const VoxelGeometry& geometry, const VisibleMaterialFile::Data& material)
+PackedVisibleLobe convertVisibleLobe(const VisibleMaterialFile::Lobe& source)
 {
-    VisibleTEBSDF result{};
-    result.area = material.area;
-    result.coverage = 12345.0f;
-    result.primitiveProjAreaFunc = geometry.primitiveProjAreaFunc;
-    result.polygonsProjAreaFunc = geometry.polygonsProjAreaFunc;
-    const uint32_t sourceLobes = material.sourceLobes();
-    for (uint32_t i = 0; i < VisibleMaterialFile::LobeCount; ++i)
-    {
-        if (!(sourceLobes & (1u << i))) continue;
-        const auto& source = material.lobes[i];
-        const uint32_t compact = result.surface.lobeCount++;
-        auto& lobe = result.surface.lobes[compact];
-        lobe.n = float3(source.normal[0], source.normal[1], source.normal[2]);
-        buildTBNHost(lobe.n, lobe.t, lobe.b);
-        const float rough = std::max(source.rough, 0.01f);
-        lobe.frostBite.diffuse = float3(source.diffuse[0], source.diffuse[1], source.diffuse[2]);
-        lobe.frostBite.rough = rough;
-        lobe.cookTorrence.specular = float3(source.specular[0], source.specular[1], source.specular[2]);
-        lobe.cookTorrence.alpha = rough * rough;
-        const auto spec = lobe.cookTorrence.specular;
-        lobe.specularWeight = saturate((20 * (spec.x + spec.y + spec.z) / 3 + 1) / 21.0f);
-        result.surface.weights[compact] = source.weight;
-    }
+    PackedVisibleLobe result{};
+    result.weight = source.weight;
+    auto& lobe = result.brdf;
+    lobe.n = float3(source.normal[0], source.normal[1], source.normal[2]);
+    buildTBNHost(lobe.n, lobe.t, lobe.b);
+    const float rough = std::max(source.rough, 0.01f);
+    lobe.frostBite.diffuse = float3(source.diffuse[0], source.diffuse[1], source.diffuse[2]);
+    lobe.frostBite.rough = rough;
+    lobe.cookTorrence.specular = float3(source.specular[0], source.specular[1], source.specular[2]);
+    lobe.cookTorrence.alpha = rough * rough;
+    const auto spec = lobe.cookTorrence.specular;
+    lobe.specularWeight = saturate((20 * (spec.x + spec.y + spec.z) / 3 + 1) / 21.0f);
     return result;
 }
-static_assert(VISIBLE_LOBE_COUNT == VisibleMaterialFile::LobeCount && sizeof(VisibleTEBSDF) == 748);
+static_assert(VISIBLE_LOBE_COUNT == VisibleMaterialFile::LobeCount);
+static_assert(sizeof(VisibleMaterialRecord) == 140 && sizeof(PackedVisibleLobe) == 76);
 static_assert(sizeof(VoxelSelection) == 48);
 static_assert(sizeof(VisibilityMask::Data) == 17 * sizeof(uint32_t));
 } // namespace
@@ -352,12 +342,12 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
                 std::cout << "Transmission leaf bricks unavailable for this octree; using normal traversal.\n";
         }
 
-        // Split data across buffers to avoid D3D12 i32 offset overflow:
-        // structured buffer byte offset = elementIndex * stride.
-        // The maximum element count is derived from the current TEBSDF size.
-        constexpr size_t materialStride = sizeof(VisibleTEBSDF);
-        const size_t maxElemsPerBuffer = kRayMarchingBufferByteLimit / materialStride;
-        FALCOR_CHECK(maxElemsPerBuffer > 0, "TEBSDF is larger than the ray-marching buffer limit.");
+        // Each split has its own pool. Bound its worst-case byte offset (eight
+        // lobes per node), then allocate only the actual lobes found in the split.
+        constexpr size_t materialStride = sizeof(VisibleMaterialRecord);
+        constexpr size_t maxBytesPerNode = std::max({materialStride, VISIBLE_LOBE_COUNT * sizeof(PackedVisibleLobe),
+            sizeof(Ellipsoid), sizeof(VisibilityMask::Data)});
+        constexpr size_t maxElemsPerBuffer = kRayMarchingBufferByteLimit / maxBytesPerNode;
 
         const size_t splitCount64 = totalVoxels == 0
             ? 1
@@ -391,6 +381,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         }
 
         std::vector<ref<Buffer>> gBuffers(splitCount);
+        std::vector<ref<Buffer>> lobeBuffers(splitCount);
         std::vector<ref<Buffer>> pBuffers(splitCount);
         std::vector<ref<Buffer>> maskBuffers(splitCount);
 
@@ -400,7 +391,8 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         {
             // D3D12 needs a bindable resource even when clipping left this mode with zero payloads.
             const uint32_t allocated = std::max(1u, counts[b]);
-            std::vector<VisibleTEBSDF> visibleChunk(allocated);
+            std::vector<VisibleMaterialRecord> visibleChunk(allocated);
+            std::vector<PackedVisibleLobe> lobeChunk;
             std::vector<Ellipsoid> pChunk(allocated);
             std::vector<VisibilityMask::Data> maskChunk(maskReader ? allocated : 0);
             // Sidecars in a compact bake start at the first visible LOD, which
@@ -410,11 +402,15 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             {
                 const auto& run = payloadRuns[runIndex];
                 const uint32_t disk = run.first + usedInRun;
-                const uint32_t count = std::min(counts[b] - dst, run.count - usedInRun);
+                // Limit disk scratch even when a contiguous run spans millions of nodes.
+                const uint32_t count = std::min({counts[b] - dst, run.count - usedInRun, 32768u});
                 std::vector<std::byte> rawGeometry(size_t(count) * fileStride);
                 size_t readOffset = payloadOffset + size_t(disk) * fileStride;
                 readFileRange(f, readOffset, rawGeometry.size(), rawGeometry.data(), fileSize);
-                const auto materials = materialReader.read(disk - visibleBase, count);
+                const auto materials = materialReader.readPacked(disk - visibleBase, count);
+                const auto firstLobe = static_cast<uint32_t>(lobeChunk.size());
+                for (const auto& source : materials.lobes)
+                    lobeChunk.push_back(convertVisibleLobe(source));
                 if (maskReader)
                 {
                     const auto masks = maskReader->read(disk - visibleBase, count);
@@ -422,13 +418,14 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
                 }
                 for (uint32_t j = 0; j < count; ++j)
                 {
-                    FALCOR_CHECK(materials[j].baked, "Visible material missing for a rendered LOD.");
+                    const auto& material = materials.records[j];
                     if (maskReader)
-                        FALCOR_CHECK(maskChunk[dst + j].sourceLobes() == materials[j].sourceLobes(), "Mask/material lobe order mismatch.");
+                        FALCOR_CHECK(maskChunk[dst + j].sourceLobes() == material.sourceMask, "Mask/material lobe order mismatch.");
                     VoxelGeometry geometry;
                     std::memcpy(&geometry, rawGeometry.data() + size_t(j) * fileStride + geometryOffset, sizeof(geometry));
                     pChunk[dst + j] = geometry.ellipsoid;
-                    visibleChunk[dst + j] = convertVisibleMaterial(geometry, materials[j]);
+                    visibleChunk[dst + j] = {geometry.primitiveProjAreaFunc, geometry.polygonsProjAreaFunc,
+                        material.area, firstLobe + material.firstLobe, material.lobeCount()};
                 }
                 dst += count;
                 usedInRun += count;
@@ -442,6 +439,13 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             maskBuffers[b]->setBlob(maskReader ? maskChunk.data() : &empty, 0,
                 (maskReader ? size_t(allocated) : 1) * sizeof(empty));
 
+            std::cout << "Visible lobes[" << b << "]: " << lobeChunk.size()
+                      << ", materialBytes=" << (size_t(allocated) * materialStride +
+                          std::max(size_t(1), lobeChunk.size()) * sizeof(PackedVisibleLobe)) << std::endl;
+            // An all-empty split still needs a bindable descriptor. No material references this element.
+            if (lobeChunk.empty()) lobeChunk.emplace_back();
+            lobeBuffers[b] = mpDevice->createStructuredBuffer(sizeof(PackedVisibleLobe), static_cast<uint32_t>(lobeChunk.size()),
+                ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, lobeChunk.data());
             gBuffers[b] = mpDevice->createStructuredBuffer(
                 materialStride, allocated,
                 ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
@@ -477,6 +481,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         mVisibilityMasksAvailable = maskReader != nullptr;
         mExtensionStatus = maskReader ? "Visible material + paired masks" : "Visible material; no masks (Q=1)";
         mGBuffers = std::move(gBuffers);
+        mLobeBuffers = std::move(lobeBuffers);
         mPBuffers = std::move(pBuffers);
         mVisibilityMaskBuffers = std::move(maskBuffers);
         mGBufferSplits = std::move(splits);
@@ -506,6 +511,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             const size_t buffer = size_t(split - mGBufferSplits.begin());
             VoxelInspector::Resources resources;
             resources.material = mGBuffers[buffer];
+            resources.lobes = mLobeBuffers[buffer];
             resources.primitive = mPBuffers[buffer];
             resources.localIndex = mSelection.gbIndex - (buffer ? mGBufferSplits[buffer - 1] : 0);
             resources.masksAvailable = mVisibilityMasksAvailable;
@@ -587,6 +593,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         for (size_t i = 0; i < mGBuffers.size(); ++i)
         {
             var["gBuffer"][i] = mGBuffers[i];
+            var["lobeBuffer"][i] = mLobeBuffers[i];
             var["pBuffer"][i] = mPBuffers[i];
             var["visibilityMaskBuffer"][i] = mVisibilityMaskBuffers[i];
         }
@@ -650,7 +657,10 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         }
         auto var = mpDisplayNDFPass->getRootVar();
         for (size_t i = 0; i < mGBuffers.size(); ++i)
+        {
             var["gBuffer"][i] = mGBuffers[i];
+            var["lobeBuffer"][i] = mLobeBuffers[i];
+        }
         var["selectedVoxel"] = mSelectedVoxel;
 
         auto cb = var["CB"];
@@ -750,6 +760,7 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         // old resources and passes before execute() computes the new count.
         // All file I/O is deferred to that single load attempt.
         mGBuffers.clear();
+        mLobeBuffers.clear();
         mPBuffers.clear();
         mVisibilityMaskBuffers.clear();
         mVisibilityMasksAvailable = false;

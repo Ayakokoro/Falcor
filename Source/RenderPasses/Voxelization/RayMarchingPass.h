@@ -79,6 +79,7 @@ private:
     // The data index stored in the octree remains a global voxel index. The
     // buffers below contain consecutive ranges of that index space.
     std::vector<ref<Buffer>> mGBuffers;
+    std::vector<ref<Buffer>> mLobeBuffers;
     std::vector<ref<Buffer>> mPBuffers;
     std::vector<uint32_t> mGBufferSplits; // Exclusive global end index per buffer.
     uint32_t mBufferCount = 1;

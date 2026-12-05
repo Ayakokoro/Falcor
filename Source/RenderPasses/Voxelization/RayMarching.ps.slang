@@ -20,7 +20,8 @@ import Utils.Sampling.UniformSampleGenerator;
 
 #define RAY_BIAS 1e-4f // cell-space t-offset to avoid self-intersection
 
-StructuredBuffer<RayMarchingBSDF> gBuffer[RAY_MARCHING_BUFFER_COUNT];
+StructuredBuffer<VisibleMaterialRecord> gBuffer[RAY_MARCHING_BUFFER_COUNT];
+StructuredBuffer<PackedVisibleLobe> lobeBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<uint> visibilityMaskBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<Ellipsoid> pBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<OctreeNode> octreeBuffer;
@@ -120,16 +121,21 @@ uint getBufferOffset(uint globalIdx, uint bufferIndex)
     return globalIdx - (bufferIndex == 0 ? 0 : gbSplits[bufferIndex - 1]);
 }
 
-RayMarchingBSDF loadGBuffer(uint globalIdx)
+VisibleMaterialRecord loadGBuffer(uint globalIdx)
 {
     uint bufferIndex = getBufferIndex(globalIdx);
-    return gBuffer[bufferIndex][getBufferOffset(globalIdx, bufferIndex)];
+    return gBuffer[NonUniformResourceIndex(bufferIndex)][getBufferOffset(globalIdx, bufferIndex)];
+}
+
+RayMarchingSurface loadSurface(uint globalIdx, VisibleMaterialRecord material)
+{
+    return material.loadSurface(lobeBuffer[NonUniformResourceIndex(getBufferIndex(globalIdx))]);
 }
 
 Ellipsoid loadPBuffer(uint globalIdx)
 {
     uint bufferIndex = getBufferIndex(globalIdx);
-    return pBuffer[bufferIndex][getBufferOffset(globalIdx, bufferIndex)];
+    return pBuffer[NonUniformResourceIndex(bufferIndex)][getBufferOffset(globalIdx, bufferIndex)];
 }
 
 VisibilityMaskPair loadVisibilityMaskPair(uint index, float3 l, float3 v)
@@ -137,17 +143,17 @@ VisibilityMaskPair loadVisibilityMaskPair(uint index, float3 l, float3 v)
     if (!visibilityMasksAvailable) return (VisibilityMaskPair)0;
     uint buffer = getBufferIndex(index);
     uint first = getBufferOffset(index, buffer) * kVisibilityMaskWordsPerRecord;
-    return loadVisibilityMaskPair(visibilityMaskBuffer[buffer], first, l, v);
+    return loadVisibilityMaskPair(visibilityMaskBuffer[NonUniformResourceIndex(buffer)], first, l, v);
 }
 
-float3 evalVisibleSurface(RayMarchingBSDF bsdf, uint index, float3 l, float3 v, float3 h)
+float3 evalVisibleSurface(RayMarchingSurface surface, uint index, float3 l, float3 v, float3 h)
 {
     VisibilityMaskPair pair = {};
 #if CHECK_VISIBILITY
     if (internalVisibilityMode == 1 && visibilityMasksAvailable)
         pair = loadVisibilityMaskPair(index, l, v);
 #endif
-    return evalRayMarchingSurface(bsdf, l, v, h, true,
+    return evalRayMarchingSurface(surface, l, v, h, true,
         internalVisibilityMode, visibilityMasksAvailable, pair);
 }
 
@@ -517,18 +523,18 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
                         if (nodeLOD < subtreeLod) hit.transmissionParent = hitParent;
                         if (query == OctreeQuery::FirstHit) return hit;
 
-                        RayMarchingBSDF bsdf = loadGBuffer(gbIndex);
+                        VisibleMaterialRecord material = loadGBuffer(gbIndex);
                         if (query == OctreeQuery::Shadow)
                         {
-                            bsdf.updateCoverage(-direction, transmittanceThreshold, coverageBlend);
-                            coverage += (1.0f - coverage) * bsdf.coverage;
+                            float c = material.thresholdedCoverage(-direction, transmittanceThreshold, coverageBlend);
+                            coverage += (1.0f - coverage) * c;
                             // One uniform threshold samples the first blocker along the whole connection.
                             if (shadowSample < coverage) return hit;
                         }
                         else
                         {
                             if (!firstHit.hit) firstHit = hit;
-                            float c = bsdf.calcCoverage(-direction, coverageBlend);
+                            float c = material.calcCoverage(-direction, coverageBlend);
                             coverage += (1.0f - coverage) * c;
                             if (coverage >= 1.0f) return firstHit;
                         }
@@ -682,13 +688,13 @@ float calcLightVisibility(HitResult hit, float3 direction, float3 mainNormal, fl
 float3 debugShading(HitResult hit, float3 v)
 {
     uint offset = hit.gbIndex;
-    RayMarchingBSDF bsdf = loadGBuffer(offset);
+    VisibleMaterialRecord material = loadGBuffer(offset);
     Ellipsoid e = loadPBuffer(offset);
     float result = 0;
     switch (drawMode)
     {
     case ABSDFDrawMode::Normal:
-        return bsdf.surface.getMainNormal(v, v) * 0.5 + 0.5;
+        return loadSurface(offset, material).getMainNormal(v, v) * 0.5 + 0.5;
     case ABSDFDrawMode::Ellipsoid:
         float3 localPos = hit.cell - hit.cellInt;
         float3 d = localPos - e.center;
@@ -700,20 +706,20 @@ float3 debugShading(HitResult hit, float3 v)
         float t = 1.0f - safeSqrt(val);
         return pdfToColor(t, 1.0f);
     case ABSDFDrawMode::PolygonsProjArea:
-        result = bsdf.polygonsProjAreaFunc.calc(v);
+        result = material.polygonsProjAreaFunc.calc(v);
         break;
     case ABSDFDrawMode::PrimitiveProjArea:
-        result = bsdf.primitiveProjAreaFunc.calc(v);
+        result = material.primitiveProjAreaFunc.calc(v);
         break;
     case ABSDFDrawMode::InternalVisibility:
     {
         if (!visibilityMasksAvailable || internalVisibilityMode == 2) return float3(1);
         VisibilityMaskQuery q = queryVisibilityMask(loadVisibilityMaskPair(hit.gbIndex, maskIncidentDirection, v),
-            maskLobe, bsdf.surface.lobeCount);
+            maskLobe, material.lobeCount);
         return q.supported ? float3(q.value) : float3(1, 0, 1);
     }
     case ABSDFDrawMode::TotalArea:
-        result = bsdf.area;
+        result = material.area;
         break;
     default:
         break;
@@ -730,22 +736,22 @@ bool sampleNullEvent(float coverage, inout UniformSampleGenerator sg, out float 
 }
 
 // Called only for a sampled surface. Its selection probability already accounts for C(v).
-float3 shadingDirect(HitResult hit, RayMarchingBSDF BSDF, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
+float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
 {
     float3 posW = gridMin + hit.cell * voxelSize;
     LightSample ls = {};
-    bool valid = sampleLight(posW, v, BSDF, sg, ls);
+    bool valid = sampleLight(posW, v, surface, sg, ls);
 
     if (!valid || ls.pdf <= 0 || all(ls.h == 0))
         return 0;
 
     ls.pdf = max(ls.pdf, minPdf);
-    float3 mainNormal = BSDF.surface.getMainNormal(ls.l, v);
+    float3 mainNormal = surface.getMainNormal(ls.l, v);
     float visibility = calcLightVisibility(hit, ls.l, mainNormal, ls.distance / voxelSize.x, cone, shadowSg);
 
     if (visibility <= 0) return 0;
-    float3 surface = evalVisibleSurface(BSDF, hit.gbIndex, ls.l, v, ls.h);
-    return visibility * (ls.lightColor * surface) / ls.pdf;
+    float3 response = evalVisibleSurface(surface, hit.gbIndex, ls.l, v, ls.h);
+    return visibility * (ls.lightColor * response) / ls.pdf;
 }
 
 float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
@@ -762,11 +768,11 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
     while (true)
     {
         uint offset = hit.gbIndex;
-        RayMarchingBSDF BSDF = loadGBuffer(offset);
-        BSDF.updateCoverage(v, transmittanceThreshold, coverageBlend);
+        VisibleMaterialRecord material = loadGBuffer(offset);
+        float coverage = material.thresholdedCoverage(v, transmittanceThreshold, coverageBlend);
 
         float coverageSample;
-        bool passThrough = sampleNullEvent(BSDF.coverage, sg, coverageSample);
+        bool passThrough = sampleNullEvent(coverage, sg, coverageSample);
 
         float3 l, h;
         RayCone nextCone = cone;
@@ -779,7 +785,7 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             {
                 // Given a null event, (u - C) / (1 - C) is uniform. Reuse it so
                 // surviving paths keep the same light and BSDF samples.
-                if (coverageSample - BSDF.coverage >= transmissionRouletteSurvival * (1.0f - BSDF.coverage))
+                if (coverageSample - coverage >= transmissionRouletteSurvival * (1.0f - coverage))
                     break;
                 throughput /= transmissionRouletteSurvival;
             }
@@ -796,21 +802,22 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             if (reflectionCount == 0 && checkHitEmissive(gridMin + hit.cell * voxelSize, voxelSize.x, emission))
                 return radiance + throughput * emission;
 #endif
-            radiance += throughput * shadingDirect(hit, BSDF, v, sg, cone, shadowSg);
+            RayMarchingSurface surface = loadSurface(offset, material);
+            radiance += throughput * shadingDirect(hit, surface, v, sg, cone, shadowSg);
             // The last allowed surface still receives direct light.
             if (reflectionCount >= MAX_BOUNCE)
                 break;
 
-            VoxelScatterSample scatter = BSDF.surface.sample(v, l, h, sg);
+            VoxelScatterSample scatter = surface.sample(v, l, h, sg);
             if (scatter.kind == VoxelScatterKind::Invalid) break;
-            float surfacePdf = BSDF.surface.evalPdf(l, v, h);
+            float surfacePdf = surface.evalPdf(l, v, h);
             if (surfacePdf <= 0.0f)
                 break;
 
             // C cancels between the surface BSDF and its event probability.
             // The same surface evaluator serves direct light and reflection.
             // Do not apply coverage twice or clamp the conditional PDF.
-            throughput *= evalVisibleSurface(BSDF, offset, l, v, h) / surfacePdf;
+            throughput *= evalVisibleSurface(surface, offset, l, v, h) / surfacePdf;
             if (all(throughput <= 0.0f))
                 break;
             if (reflectionLodMode == 1u)
@@ -882,11 +889,11 @@ float4 renderBackground(float3 direction)
 // LOD heatmap hue modulated by N·L and shadow.
 float3 lambertShading(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, float3 baseColor, inout UniformSampleGenerator shadowSg)
 {
-    RayMarchingBSDF BSDF = loadGBuffer(hit.gbIndex);
+    RayMarchingSurface surface = loadSurface(hit.gbIndex, loadGBuffer(hit.gbIndex));
     float3 posW = gridMin + hit.cell * voxelSize;
 
     LightSample ls = {};
-    bool valid = sampleLight(posW, v, BSDF, sg, ls);
+    bool valid = sampleLight(posW, v, surface, sg, ls);
 
     // Ambient fallback (no valid light sample)
     float3 ambient = baseColor * 0.04;
@@ -894,7 +901,7 @@ float3 lambertShading(HitResult hit, float3 v, inout UniformSampleGenerator sg, 
     if (!valid || ls.pdf <= 0)
         return ambient;
 
-    float3 N = BSDF.surface.getMainNormal(ls.l, v);
+    float3 N = surface.getMainNormal(ls.l, v);
     float NdotL = saturate(dot(N, ls.l));
 
     float visibility = calcLightVisibility(hit, ls.l, N, ls.distance / voxelSize.x, cone, shadowSg);
@@ -976,14 +983,6 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
             color = float3(coverage);
             break;
         case ABSDFDrawMode::LODHeatmap:
-        {
-            Ellipsoid e = loadPBuffer(hit.gbIndex);
-            RayMarchingBSDF bsdf = loadGBuffer(hit.gbIndex);
-
-            RayMarchingSurface surface = bsdf.surface;
-
-
-        }
             break;
         case ABSDFDrawMode::LODLevel:
         {

@@ -84,12 +84,14 @@ def compare_extensions(root, lods, with_masks):
     # records, allowing roundoff in the parallel reduction of visible texels.
     cpu, cpu_masks = extension(root / 'cpu.bin', lods, with_masks)
     gpu, gpu_masks = extension(root / 'slang.bin', lods, with_masks)
-    record = struct.Struct('<89fI')
-    for node, (ref, actual) in enumerate(zip(record.iter_unpack(cpu), record.iter_unpack(gpu))):
-        assert ref[-2:] == actual[-2:], ('surface area or baked flag', node)
-        for field in range(88):
-            assert math.isclose(ref[field], actual[field], abs_tol=5e-5, rel_tol=1e-5), (
-                'visible lobe', node, field, ref[field], actual[field])
+    assert len(cpu) == len(gpu)
+    for node, (ref, actual) in enumerate(zip(cpu, gpu)):
+        assert ref.area == actual.area and ref.lobes.keys() == actual.lobes.keys(), ('surface area or source slots', node)
+        for source in ref.lobes:
+            expected = struct.unpack('<11f', ref.lobes[source])
+            observed = struct.unpack('<11f', actual.lobes[source])
+            for field, (a, b) in enumerate(zip(expected, observed)):
+                assert math.isclose(a, b, abs_tol=5e-5, rel_tol=1e-5), ('visible lobe', node, source, field, a, b)
     assert cpu_masks == gpu_masks, 'Visibility sample identity or occlusion changed on the fixture'
 
 
@@ -105,7 +107,7 @@ def check_layered_material(executable, root):
     bake_pair(executable, scene, root, ['-r', '1', '-s', '64', '-l', '0', '--visibility-bitmask', '--timings'])
     compare_extensions(root, 0, True)
     material, masks = extension(root / 'slang.bin', 0)
-    lobes = [struct.unpack_from('<11f', material, i * 44) for i in range(8)]
+    lobes = [struct.unpack('<11f', raw) for raw in material[0].lobes.values()]
     front, = [l for l in lobes if l[0] > 0 and l[3] > 0.99]
     back, = [l for l in lobes if l[0] > 0 and l[3] < -0.99]
     assert front[7] > front[5] and back[5] > back[7], 'Front/back material ownership changed'
@@ -125,14 +127,14 @@ def check_oversized_node(executable, root):
     assert cpu[:start] == gpu[:start]
     # Only the overlapping polygons have a summed area greater than one.
     cpu_material, cpu_masks = extension(root / 'cpu.bin', 0)
-    index, = [i for i in range(nodes) if struct.unpack_from('<f', cpu_material, i * 360 + 352)[0] > 1]
+    index, = [i for i, record in enumerate(cpu_material) if record.area > 1]
     dense = start + index * 176
     for offset in (48, 112):
         assert max(struct.unpack_from('<16f', cpu, dense + offset)) > 0
     assert cpu[dense:dense + 176] == gpu[dense:dense + 176], 'Oversized voxel differs from its CPU bake'
     gpu_material, gpu_masks = extension(root / 'slang.bin', 0)
-    for ref, actual, stride in ((cpu_material, gpu_material, 360), (cpu_masks, gpu_masks, 68)):
-        assert ref[index*stride:(index+1)*stride] == actual[index*stride:(index+1)*stride]
+    assert cpu_material[index] == gpu_material[index]
+    assert cpu_masks[index*68:(index+1)*68] == gpu_masks[index*68:(index+1)*68]
     print('oversized.obj: 1 CPU fallback and 1 GPU node, fallback record is bit-exact')
 
 

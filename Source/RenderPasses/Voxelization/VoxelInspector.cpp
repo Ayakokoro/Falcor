@@ -132,6 +132,7 @@ void VoxelInspector::execute(RenderContext* context, const ref<Scene>& scene, co
     auto var = mpRender->getRootVar();
     scene->bindShaderData(var["gScene"]);
     var["inspectorMaterial"] = resources.material;
+    var["inspectorLobes"] = resources.lobes;
     var["inspectorPrimitive"] = resources.primitive;
     var["inspectorMasks"] = resources.masks;
     var["clippedTriangles"] = mpTriangles;

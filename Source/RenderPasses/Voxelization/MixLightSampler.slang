@@ -53,7 +53,7 @@ bool checkHitEmissive(float3 posW, float tolerance, out float3 lightColor)
     return false;
 }
 
-bool inline sampleGeneralLight<S : ISampleGenerator>(float3 posW, float3 v, RayMarchingBSDF BSDF, inout S sg, inout LightSample ls)
+bool inline sampleGeneralLight<S : ISampleGenerator>(float3 posW, float3 v, inout S sg, inout LightSample ls)
 {
     uint lightCount = min(gScene.lightCount, MAX_LIGHT_COUNT - 1);
     float totalIlluminance = 0;
@@ -130,7 +130,7 @@ bool inline sampleGeneralLight<S : ISampleGenerator>(float3 posW, float3 v, RayM
     return true;
 }
 
-bool inline sampleEmmisive<S : ISampleGenerator>(float3 posW, float3 v, RayMarchingBSDF BSDF, inout S sg, inout LightSample ls)
+bool inline sampleEmmisive<S : ISampleGenerator>(float3 posW, float3 v, inout S sg, inout LightSample ls)
 {
     TriangleLightSample tls;
     uint triangleCount = gScene.lightCollection.getActiveTriangleCount();
@@ -156,9 +156,8 @@ bool inline sampleEmmisive<S : ISampleGenerator>(float3 posW, float3 v, RayMarch
     return true;
 }
 
-bool inline sampleEnvMap<S : ISampleGenerator>(float3 posW, float3 v, RayMarchingBSDF BSDF, inout S sg, inout LightSample ls)
+bool inline sampleEnvMap<S : ISampleGenerator>(float3 posW, float3 v, RayMarchingSurface BRDF, inout S sg, inout LightSample ls)
 {
-    RayMarchingSurface BRDF = BSDF.surface; // 采样光源时不考虑delta lobe
     float bsdfWeight = BRDF.calcBRDFWeight(v);
     ls.pdf = 0;
 
@@ -183,7 +182,7 @@ bool inline sampleEnvMap<S : ISampleGenerator>(float3 posW, float3 v, RayMarchin
     return true;
 }
 
-inline bool sampleLight<S : ISampleGenerator>(float3 posW, float3 v, RayMarchingBSDF BSDF, inout S sg, inout LightSample ls)
+inline bool sampleLight<S : ISampleGenerator>(float3 posW, float3 v, RayMarchingSurface surface, inout S sg, inout LightSample ls)
 {
     float weights[LIGHT_TYPES]; // 一般光源，环境光，自发光
     weights[0] = gScene.getLightCount() > 0 ? 1 : 0;
@@ -222,16 +221,16 @@ inline bool sampleLight<S : ISampleGenerator>(float3 posW, float3 v, RayMarching
     switch (selected)
     {
     case 0:
-        valid = sampleGeneralLight(posW, v, BSDF, sg, ls);
+        valid = sampleGeneralLight(posW, v, sg, ls);
         break;
     case 1:
 #if USE_ENV_MAP
-        valid = sampleEnvMap(posW, v, BSDF, sg, ls);
+        valid = sampleEnvMap(posW, v, surface, sg, ls);
 #endif
         break;
     case 2:
 #if USE_EMISSIVE_LIGHTS
-        valid = sampleEmmisive(posW, v, BSDF, sg, ls);
+        valid = sampleEmmisive(posW, v, sg, ls);
 #endif
         break;
     }

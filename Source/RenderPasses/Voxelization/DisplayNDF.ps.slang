@@ -8,7 +8,8 @@
 #define RAY_MARCHING_BUFFER_COUNT 1
 #endif
 
-StructuredBuffer<RayMarchingBSDF> gBuffer[RAY_MARCHING_BUFFER_COUNT];
+StructuredBuffer<VisibleMaterialRecord> gBuffer[RAY_MARCHING_BUFFER_COUNT];
+StructuredBuffer<PackedVisibleLobe> lobeBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<VoxelSelection> selectedVoxel;
 
 cbuffer CB
@@ -28,11 +29,11 @@ uint getBufferIndex(uint globalIdx)
     return RAY_MARCHING_BUFFER_COUNT - 1;
 }
 
-RayMarchingBSDF loadGBuffer(uint globalIdx)
+RayMarchingSurface loadSurface(uint globalIdx)
 {
     uint bufferIndex = getBufferIndex(globalIdx);
     uint localIdx = globalIdx - (bufferIndex == 0 ? 0 : gbSplits[bufferIndex - 1]);
-    return gBuffer[bufferIndex][localIdx];
+    return gBuffer[bufferIndex][localIdx].loadSurface(lobeBuffer[bufferIndex]);
 }
 
 struct PsOut
@@ -42,7 +43,7 @@ struct PsOut
 
 float3 calcColor(float2 localCoord, int offset, float3 v)
 {
-    RayMarchingSurface BRDF = loadGBuffer(offset).surface;
+    RayMarchingSurface BRDF = loadSurface(offset);
     float3 t, b;
     buildTBN(t, b, v);
 

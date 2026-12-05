@@ -1,17 +1,18 @@
 #pragma once
 
 #include "VoxelizationCore.h"
+#include "BakedMaterialStore.h"
 
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <span>
 
-// Each analysis worker owns its staging memory. Destinations belong to the
-// octree and stay valid until every worker has flushed the current level.
+// Each analysis worker owns its staging memory. Its material writer and all
+// output destinations stay valid until the last batch of the level is flushed.
 struct BakeVisibleNode {
     std::span<const VisibleABSDFInput> inputs;
-    VisibleMaterialFile::Data* material;
+    BakedMaterialStore::Destination material;
     VisibilityMask::Data* mask;
     uint32_t level;
     BakeTiming::Worker* timings;
@@ -41,17 +42,17 @@ private:
 using BakeProjectionFactory = std::function<std::unique_ptr<BakeProjectionBatch>()>;
 
 inline void storeBakedNode(const VoxelizationCore::AnalysisResult& result, VoxelData& voxel,
-                           const VoxelizationCore::NodeData& node, VisibleMaterialFile::Data& material,
+                           const VoxelizationCore::NodeData& node, BakedMaterialStore::Destination material,
                            VisibilityMask::Data* mask, BakeTiming::Worker* timings, BakeProjectionBatch* deferredBatch) {
     voxel = result.voxelData;
     if (result.deferredMaterialInputs.empty()) {
-        material = result.visibleMaterial;
+        material.set(result.visibleMaterial);
         if (mask) *mask = result.visibilityMask;
     }
     if (deferredBatch && result.geometricArea > 0.0f) {
         const bool deferMaterial = !result.deferredMaterialInputs.empty();
         deferredBatch->add(voxel, node.request.cell, node.polygons,
-                           {result.deferredMaterialInputs, deferMaterial ? &material : nullptr,
+                           {result.deferredMaterialInputs, material,
                             deferMaterial ? mask : nullptr, node.request.level, timings});
     }
 }

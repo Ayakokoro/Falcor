@@ -292,6 +292,90 @@ void testMaterialFiles(const std::filesystem::path& dir) {
     requireThrows([&]{ VisibleMaterialFile::validate(invalid); },"Non-finite material accepted.");
 }
 
+void testPackedMaterials(const std::filesystem::path& dir) {
+    namespace VM = VisibleMaterialFile;
+    const auto path = (dir/"packed-material.vmat").string();
+    VM::Fingerprint voxel;
+    VM::Data empty;
+    empty.baked = 1;
+    empty.area = 0.125f;
+    VM::Data sparse = empty;
+    for (uint32_t slot : {1u, 7u}) {
+        auto& l = sparse.lobes[slot];
+        l.normal[0] = 1;
+        l.weight = float(slot);
+        l.rough = 0.25f;
+        l.diffuse[2] = float(slot) / 8;
+    }
+    VM::Data full = empty;
+    for (auto& l : full.lobes) l = sparse.lobes[1];
+    const std::vector<VM::Data> input{sparse, empty, sparse, full};
+    VM::write(path, input, 6, 2, voxel);
+    const uint64_t poolStart = sizeof(VM::Header) + input.size() * sizeof(VM::PackedRecord);
+    require(std::filesystem::file_size(path) == poolStart + 12 * sizeof(VM::Lobe), "VMT2 retained unused lobe slots.");
+    {
+        VM::Reader reader(path, 4, 6, voxel);
+        require(reader.header.version == 2 && reader.packedLobeCount() == 12, "Wrong VMT2 pool size.");
+        const auto chunk = reader.readPacked(1, 3);
+        require(chunk.records.size() == 3 && chunk.lobes.size() == 10 &&
+                chunk.records[0].sourceMask == 0 && chunk.records[0].firstLobe == 0 &&
+                chunk.records[1].sourceMask == 0x82 && chunk.records[1].firstLobe == 0 &&
+                chunk.records[2].sourceMask == 0xff && chunk.records[2].firstLobe == 2,
+                "Incorrect relative VMT2 chunk offsets.");
+        require(chunk.lobes[0].weight == 1 && chunk.lobes[1].weight == 7, "Sparse source slots changed order.");
+        require(reader.readPacked(4, 0).records.empty(), "Empty VMT2 range failed.");
+        const auto expanded = reader.read(0, 4);
+        require(std::memcmp(input.data(), expanded.data(), input.size() * sizeof(VM::Data)) == 0,
+                "VMT2 round trip changed active floats, source slots or baked flag.");
+    }
+    // Change bytes independently so a bad offset cannot borrow another voxel's lobe.
+    const auto patched = (dir/"bad-packed-material.vmat").string();
+    auto patch = [&](uint64_t offset, uint32_t value) {
+        std::filesystem::copy_file(path, patched, std::filesystem::copy_options::overwrite_existing);
+        std::fstream file(patched, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(offset);
+        file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+        require(bool(file), "Could not write corrupt VMT2 fixture.");
+    };
+    patch(sizeof(VM::Header) + sizeof(VM::PackedRecord), 1);
+    requireThrows([&]{ VM::Reader r(patched, 4, 6, voxel); }, "Overlapping VMT2 directory spans accepted.");
+    patch(sizeof(VM::Header) + offsetof(VM::PackedRecord, sourceMask), 0x102);
+    requireThrows([&]{ VM::Reader r(patched, 4, 6, voxel); }, "Invalid VMT2 source mask accepted.");
+    patch(poolStart, 0);
+    requireThrows([&]{ VM::Reader r(patched, 4, 6, voxel); r.readPacked(0, 1); }, "Zero-weight VMT2 pool lobe accepted.");
+    std::filesystem::resize_file(patched, std::filesystem::file_size(patched) - sizeof(VM::Lobe));
+    requireThrows([&]{ VM::Reader r(patched, 4, 6, voxel); }, "Missing VMT2 pool lobe accepted.");
+    VM::write(path, {}, 6, 0, voxel);
+    {
+        VM::Reader reader(path, 0, 6, voxel);
+        require(reader.packedLobeCount() == 0 && reader.read(0, 0).empty(), "Empty VMT2 bake failed.");
+    }
+
+    // VMT1 can mark unbaked dense LODs. The renderer requests only baked ranges.
+    VM::Header h;
+    h.magic = 0x31544d56u;
+    h.version = 1;
+    h.recordBytes = sizeof(VM::Data);
+    h.nodeCount = 3;
+    h.maxDepth = 6;
+    h.voxelBytes = voxel.bytes;
+    h.voxelHash = voxel.hash;
+    const VM::Data legacy[] = {VM::Data{}, sparse, empty};
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(&h), sizeof(h));
+        file.write(reinterpret_cast<const char*>(legacy), sizeof(legacy));
+        require(bool(file), "Could not write VMT1 fixture.");
+    }
+    VM::Reader legacyReader(path, 3, 6, voxel);
+    require(!legacyReader.read(0, 1)[0].baked && legacyReader.packedLobeCount() == 2, "Legacy baked flag lost.");
+    const auto legacyChunk = legacyReader.readPacked(1, 2);
+    require(legacyChunk.records[0].sourceMask == 0x82 && legacyChunk.records[1].firstLobe == 2 &&
+            legacyChunk.lobes.size() == 2 && legacyChunk.lobes[1].weight == 7,
+            "Legacy VMT1 active material differs from VMT2.");
+    requireThrows([&]{ legacyReader.readPacked(0, 1); }, "Unbaked legacy voxel accepted for rendering.");
+}
+
 void testFiles(const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir);
     const auto path = (dir / "roundtrip.vbm").string();
@@ -325,6 +409,7 @@ int main(int argc, char** argv) {
         testVisibleMaterials();
         testVisibleNormalAreaFit();
         testMaterialFiles(argc > 1 ? argv[1] : "visibility-mask-test-output");
+        testPackedMaterials(argc > 1 ? argv[1] : "visibility-mask-test-output");
         testLayers();
         testThinLayersAndEdges();
         testOppositeShadows();

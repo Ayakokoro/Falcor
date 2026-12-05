@@ -12,7 +12,7 @@ class VoxelInspector
 public:
     struct Resources
     {
-        ref<Buffer> material, primitive, masks;
+        ref<Buffer> material, lobes, primitive, masks;
         uint32_t localIndex = 0;
         bool masksAvailable = false;
         uint32_t visibilityMode = 1;

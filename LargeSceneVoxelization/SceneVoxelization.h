@@ -137,6 +137,7 @@ public:
         BakeTiming::Scope analyzeTimer(timings ? &timings->wall : nullptr);
         const size_t firstLeaf = gen.mOctreeNodes.size() - gen.mOctreeNodeCounts.back();
         auto batch = mMakeProjectionBatch ? mMakeProjectionBatch() : nullptr;
+        BakedMaterialStore::Writer materialWriter(mVisibleMaterials);
         for (size_t nodeIdx = gen.mOctreeNodes.size(); nodeIdx-- > firstLeaf;) {
             const uint32_t dataIndex = gen.mOctreeNodes[nodeIdx].dataIndex;
             VoxelizationCore::NodeData node;
@@ -167,7 +168,7 @@ public:
             const auto result = VoxelizationCore::analyzeNode(
                 node, context, options);
             if (!result.success) throw std::runtime_error(result.error);
-            storeBakedNode(result, gen.gBuffer[dataIndex], node, mVisibleMaterials[dataIndex],
+            storeBakedNode(result, gen.gBuffer[dataIndex], node, {materialWriter, dataIndex},
                            mConfig.visibilityBitmask ? &mVisibilityMasks[dataIndex] : nullptr, timings,
                            options.deferProjectionMaps ? batch.get() : nullptr);
         }
@@ -212,11 +213,11 @@ private:
     GridData mGrid;
     uint mMaxDepth = 0;
     uint mGeneratedLodLevels = 0;
-    std::vector<VisibleMaterialFile::Data> mVisibleMaterials;
+    BakedMaterialStore mVisibleMaterials;
     std::vector<VisibilityMask::Data> mVisibilityMasks;
 
     void initExtensions(size_t count) {
-        mVisibleMaterials.assign(count, {});
+        mVisibleMaterials.reset(count);
         mVisibilityMasks.assign(mConfig.visibilityBitmask ? count : 0, {});
     }
 
@@ -447,7 +448,8 @@ private:
         } else if (std::filesystem::is_regular_file(outputPath + ".vbm")) {
             std::filesystem::remove(outputPath + ".vbm");
         }
-        VisibleMaterialFile::write(outputPath + ".vmat", mVisibleMaterials, mMaxDepth, mGeneratedLodLevels,
+        const uint64_t activeLobes = VisibleMaterialFile::writePacked(outputPath + ".vmat", mVisibleMaterials.size(),
+            [&](size_t i) { return mVisibleMaterials[i]; }, mMaxDepth, mGeneratedLodLevels,
             voxel, mConfig.visibilityBitmask ? &masks : nullptr);
         VoxelizationMetadata::Metadata metadata;
         metadata.version = VoxelizationMetadata::kCurrentVersion;
@@ -461,6 +463,7 @@ private:
         if (!VoxelizationMetadata::write(outputPath, metadata))
             throw std::runtime_error("Cannot complete voxel metadata: " + outputPath);
         std::cout << "Visible material: " << mVisibleMaterials.size() << " records, "
+                  << activeLobes << " active lobes, "
                   << mGeneratedLodLevels << " coarse LODs; masks=" << mConfig.visibilityBitmask << std::endl;
     }
 

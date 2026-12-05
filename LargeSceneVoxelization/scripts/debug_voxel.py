@@ -38,6 +38,7 @@ GRID_SIZE = GRID.size              # 56
 NODE_SIZE = NODE.size              # 12
 LOBE_SIZE = LOBE.size              # 44
 VMAT_HEADER = struct.Struct("<8I4Q4I")
+VMAT_NODE = struct.Struct("<IIf")
 
 NODE_KEY_COORD_BITS = 19
 NODE_KEY_LEVEL_SHIFT = NODE_KEY_COORD_BITS * 3
@@ -114,15 +115,25 @@ class VoxelFile:
             raise RuntimeError(f"missing visible materials: {material_path}. Re-bake the original scene.")
         self._material_file = material_path.open("rb")
         self.material = mmap.mmap(self._material_file.fileno(), 0, access=mmap.ACCESS_READ)
+        if len(self.material) < VMAT_HEADER.size:
+            raise RuntimeError("truncated visible-material header")
         magic, fmt, header, stride, count, lobes, depth, lods, voxel_bytes, *_ = VMAT_HEADER.unpack_from(self.material)
-        if ((magic, fmt, header, stride, lobes, depth) != (0x31544d56, 1, 80, 360, 8, self.max_depth)
-                or lods > depth or voxel_bytes != len(self.raw) or len(self.material) != header + count * stride):
+        if ((magic, fmt, stride) not in ((0x31544d56, 1, 360), (0x32544d56, 2, VMAT_NODE.size))
+                or (header, lobes, depth) != (VMAT_HEADER.size, 8, self.max_depth)
+                or lods > depth or voxel_bytes != len(self.raw)):
             raise RuntimeError("visible-material header does not match the voxel file")
         expected = self.solid_count if version == 2 else sum(self.level_counts[depth - lods:])
         if count != expected or count > self.solid_count or (version == 4 and count != self.solid_count):
             raise RuntimeError("invalid visible-material payload count")
         self.material_base = self.solid_count - count
         self.first_material_level = depth - lods
+        self.material_format = fmt
+        self.material_count = count
+        self.pool_offset = header + count * stride
+        tail_bytes = len(self.material) - self.pool_offset
+        if tail_bytes < 0 or (fmt == 1 and tail_bytes) or tail_bytes % LOBE_SIZE or tail_bytes > count * 8 * LOBE_SIZE:
+            raise RuntimeError("invalid visible-material file size")
+        self.pool_count = tail_bytes // LOBE_SIZE
 
     def node(self, index: int) -> tuple[int, int, int]:
         return NODE.unpack_from(self.raw, self.nodes_offset + index * NODE_SIZE)
@@ -135,13 +146,35 @@ class VoxelFile:
     def voxel_data(self, data_index: int) -> dict[str, Any]:
         if not self.material_base <= data_index < self.solid_count:
             raise IndexError(f"no visible material at geometry index {data_index}")
-        base = VMAT_HEADER.size + (data_index - self.material_base) * 360
-        area, baked = struct.unpack_from("<fI", self.material, base + 8 * LOBE_SIZE)
-        if baked != 1:
-            raise RuntimeError("missing visible material on a baked level")
+        index = data_index - self.material_base
+        if self.material_format == 1:
+            offset = VMAT_HEADER.size + index * 360
+            area, baked = struct.unpack_from("<fI", self.material, offset + 8 * LOBE_SIZE)
+            if baked != 1:
+                raise RuntimeError("missing visible material on a baked level")
+            mask = 0xff
+        else:
+            entry = VMAT_HEADER.size + index * VMAT_NODE.size
+            first, mask, area = VMAT_NODE.unpack_from(self.material, entry)
+            expected_first = 0
+            if index:
+                prev, prev_mask, _ = VMAT_NODE.unpack_from(self.material, entry - VMAT_NODE.size)
+                expected_first = prev + prev_mask.bit_count()
+            end = first + mask.bit_count()
+            next_first = (struct.unpack_from("<I", self.material, entry + VMAT_NODE.size)[0]
+                          if index + 1 < self.material_count else self.pool_count)
+            if mask > 0xff or first != expected_first or end != next_first or end > self.pool_count:
+                raise RuntimeError(f"invalid packed lobe range at material {index}")
+            offset = self.pool_offset + first * LOBE_SIZE
         lobes = []
         for li in range(8):
-            values = LOBE.unpack_from(self.material, base + li * LOBE_SIZE)
+            if mask & (1 << li):
+                values = LOBE.unpack_from(self.material, offset)
+                offset += LOBE_SIZE
+                if self.material_format == 2 and not (values[0] > 0 and sum(n*n for n in values[1:4]) > 0):
+                    raise RuntimeError(f"inactive lobe stored at material {index}, source {li}")
+            else:
+                values = (0.0,) * 11
             lobes.append({
                 "weight": values[0],
                 "normal": values[1:4],
@@ -593,7 +626,7 @@ def print_voxel(vf: VoxelFile, cell: tuple[int, int, int], level: int | None, la
     print(f"  RESULT: node={node['node_index']} dataIndex={node['data_index']} area={data['area']:.9g}")
     active = []
     for li, lobe in enumerate(data["lobes"]):
-        if lobe["weight"] > 1e-8:
+        if lobe["weight"] > 0:
             active.append(li)
             print(
                 f"    lobe[{li}] weight={lobe['weight']:.9g} "
@@ -648,7 +681,7 @@ def print_polygons(polygons: list[dict[str, Any]] | None, target_level: int, fbx
         print(f"  CPU-equivalent sampled baseColor (linear)={fmt_vec(sampled)}")
 
         if target_data is not None:
-            active = [l for l in target_data["lobes"] if l["weight"] > 1e-8]
+            active = [l for l in target_data["lobes"] if l["weight"] > 0]
             if len(active) == 1:
                 print(f"  final active-lobe diffuse={fmt_vec(active[0]['diffuse'])}")
                 if expected_metallic is None:
@@ -690,7 +723,7 @@ def compare_results(first: dict[str, Any] | None, second: dict[str, Any] | None)
     print("\n[compare]")
     print(f"  area: {a['area']:.9g} vs {b['area']:.9g}  delta={a['area'] - b['area']:.9g}")
     for li, (la, lb) in enumerate(zip(a["lobes"], b["lobes"])):
-        if la["weight"] <= 1e-8 and lb["weight"] <= 1e-8:
+        if la["weight"] <= 0 and lb["weight"] <= 0:
             continue
         print(
             f"  lobe[{li}] rough {la['rough']:.9g} vs {lb['rough']:.9g}; "

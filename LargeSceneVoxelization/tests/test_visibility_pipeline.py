@@ -9,6 +9,7 @@ import re
 import csv
 import math
 from contextlib import contextmanager
+from typing import NamedTuple
 
 
 @contextmanager
@@ -53,17 +54,21 @@ def geometry(path):
     return bytes(data), payloads, depth, counts, node_start, voxel_start
 
 
+class Material(NamedTuple):
+    area: float
+    lobes: dict[int, bytes]  # original source slot -> unmodified FP32 payload
+
+
 def extension(path, expected_lods, with_masks=True):
     _, _, depth, counts, _, _ = geometry(path)
     records = sum(counts[depth - expected_lods:])
     source = path.read_bytes()
     material = Path(str(path) + '.vmat').read_bytes()
     h = struct.unpack_from('<8I4Q4I', material)
-    assert h[:8] == (0x31544d56, 1, 80, 360, records, 8, depth, expected_lods)
+    assert h[:8] == (0x32544d56, 2, 80, 12, records, 8, depth, expected_lods)
     assert h[8:10] == fingerprint(source) and h[12:] == (0, 0, 0, 0)
-    assert len(material) == 80 + records * 360
     masks = Path(str(path) + '.vbm').read_bytes() if with_masks else None
-    if masks:
+    if with_masks:
         assert h[10:12] == fingerprint(masks), 'Material/mask pairing differs'
         mh = struct.unpack_from('<8I2Q', masks)
         assert mh[:8] == (0x314d4256, 1, 48, 68, 4, 32, records, 0)
@@ -71,25 +76,35 @@ def extension(path, expected_lods, with_masks=True):
         assert len(masks) == 48 + 68 * records
     else:
         assert h[10:12] == (0, 0)
+    decoded = []
+    next_lobe = 0
+    pool = 80 + records * 12
     for index in range(records):
-        record = 80 + index * 360
-        assert struct.unpack_from('<I', material, record + 356)[0] == 1
-        source_lobes = 0
+        first, source_lobes, area = struct.unpack_from('<IIf', material, 80 + index * 12)
+        assert first == next_lobe and source_lobes <= 0xff, ('invalid packed range', index)
+        assert math.isfinite(area) and area >= 0
+        lobes = {}
         for k in range(8):
-            w, nx, ny, nz = struct.unpack_from('<4f', material, record + k * 44)
-            if w > 0 and nx*nx + ny*ny + nz*nz > 0:
-                source_lobes |= 1 << k
-        if masks:
+            if source_lobes & (1 << k):
+                start = pool + next_lobe * 44
+                raw = material[start:start + 44]
+                fields = struct.unpack('<11f', raw)
+                assert all(map(math.isfinite, fields)) and fields[0] > 0
+                assert 0.99 <= sum(n*n for n in fields[1:4]) <= 1.01
+                lobes[k] = raw
+                next_lobe += 1
+        decoded.append(Material(area, lobes))
+        if with_masks:
             metadata = struct.unpack_from('<I', masks, 48 + index * 68 + 64)[0]
             assert metadata & 255 == source_lobes
-    return material[80:], masks[48:] if masks else None
+    assert len(material) == pool + next_lobe * 44, 'Trailing bytes after packed lobe pool'
+    return decoded, masks[48:] if with_masks else None
 
 
-def check_inspector(inspector, model, path, cache, root):
+def check_inspector(inspector, model, path, cache, root, lods):
     """Compare re-analysis with the actual serialized production bake at two LODs."""
     data, _, depth, _, node_start, _ = geometry(path)
-    materials = Path(str(path) + '.vmat').read_bytes()
-    masks = Path(str(path) + '.vbm').read_bytes()
+    materials, masks = extension(path, lods)
     for lod in (0, 1):
         output = root / f'inspect-lod{lod}'
         base = [str(inspector), '--scene', str(model), '--bin', str(path),
@@ -107,17 +122,21 @@ def check_inspector(inspector, model, path, cache, root):
             assert mask & 1, 'Fixture must contain cell 0,0,0'
             node = child
         index = struct.unpack_from('<I', data, node_start + node * 12 + 8)[0]
+        material = materials[index]
         for k in range(8):
-            fields = struct.unpack_from('<11f', materials, 80 + index * 360 + k * 44)
             observed = []
             for name in ('weight', 'normal', 'roughness', 'diffuse', 'specular'):
                 observed.extend(map(float, summary[f'visibleLobe[{k}].{name}'].split(',')))
             assert len(observed) == 11
+            active = observed[0] > 0 and any(observed[1:4])
+            assert active == (k in material.lobes), ('source slot differs from inspector', lod, k)
+            if not active:
+                continue
+            fields = struct.unpack('<11f', material.lobes[k])
             assert all(math.isclose(a, b, rel_tol=2e-6, abs_tol=2e-7) for a, b in zip(fields, observed)), (lod, k, fields, observed)
-        area, baked = struct.unpack_from('<fI', materials, 80 + index * 360 + 352)
-        assert math.isclose(float(summary['visibleArea']), area, rel_tol=2e-6)
-        assert int(summary['visibleBaked']) == baked == 1
-        words = struct.unpack_from('<17I', masks, 48 + index * 68)
+        assert math.isclose(float(summary['visibleArea']), material.area, rel_tol=2e-6)
+        assert int(summary['visibleBaked']) == 1
+        words = struct.unpack_from('<17I', masks, index * 68)
         assert [int(summary[f'mask[{d}]']) for d in range(16)] + [int(summary['mask.metadata'])] == list(words)
 
         def range_line(file):
@@ -194,7 +213,7 @@ f 2//6 3//6 7//6 6//6
             assert extension(no_mask, lods, False)[0] == extension(mask, lods)[0]
             assert not Path(str(no_mask) + '.vbm').exists()
             if inspector and lods:
-                check_inspector(inspector, model, mask, root / (name + '-cache'), root)
+                check_inspector(inspector, model, mask, root / (name + '-cache'), root, lods)
                 memory = run('memory-multilevel', *options, '--in-memory')
                 assert geometry(memory)[0] == geometry(mask)[0]
                 assert extension(memory, lods) == extension(mask, lods)

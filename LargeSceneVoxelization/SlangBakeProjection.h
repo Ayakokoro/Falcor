@@ -57,7 +57,7 @@ public:
                 packed.normal[axis] = polygon.normal[axis];
         }
         mDestinations.push_back(&voxel);
-        if (visible.material)
+        if (!visible.inputs.empty())
             packVisible(visible, center, cell, polygons);
     }
 
@@ -89,7 +89,7 @@ public:
         for (size_t i = 0; i < numVisible; ++i) {
             const auto& dest = mVisibleDestinations[i];
             VisibleMaterialFile::validate(mMaterialResults[i]);
-            *dest.material = mMaterialResults[i];
+            dest.material.set(mMaterialResults[i]);
             if (withMasks) {
                 VisibilityMaskFile::validate(mMaskResults[i]);
                 if (mMaskResults[i].sourceLobes() != mMaterialResults[i].sourceLobes())
@@ -119,7 +119,7 @@ public:
 
 private:
     struct VisibleDestination {
-        VisibleMaterialFile::Data* material;
+        BakedMaterialStore::Destination material;
         VisibilityMask::Data* mask;
         BakeTiming::Worker* timings;
     };

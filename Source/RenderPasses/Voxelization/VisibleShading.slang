@@ -246,16 +246,36 @@ struct VisibleSurfaceBRDF
 #endif
 };
 
-struct VisibleTEBSDF
+// The GPU pools contain only active lobes, in ascending source-slot order.
+struct PackedVisibleLobe
 {
-    VisibleSurfaceBRDF surface;
+    VisibleLobeBRDF brdf;
+    float weight;
+};
+
+struct VisibleMaterialRecord
+{
     ProjectionAreaFunc primitiveProjAreaFunc;
     ProjectionAreaFunc polygonsProjAreaFunc; // 所有多边形的可见投影面积
     float area;
 
-    float coverage; // 临时变量
+    uint firstLobe; // Relative to this split's lobe pool.
+    uint lobeCount;
 
 #if !defined(HOST_CODE)
+    VisibleSurfaceBRDF loadSurface(StructuredBuffer<PackedVisibleLobe> pool)
+    {
+        VisibleSurfaceBRDF surface = {};
+        surface.lobeCount = lobeCount;
+        for (uint i = 0; i < lobeCount; ++i)
+        {
+            PackedVisibleLobe packed = pool[firstLobe + i];
+            surface.lobes[i] = packed.brdf;
+            surface.weights[i] = packed.weight;
+        }
+        return surface;
+    }
+
     float calcCoverage(float3 direction, float coverageBlend)
     {
 #if !CHECK_COVERAGE
@@ -271,16 +291,10 @@ struct VisibleTEBSDF
         return saturate(coverage);
     }
     // 采样前必须调用此函数
-    [mutating]
-    void updateCoverage(float3 direction, float threshould, float coverageBlend)
+    float thresholdedCoverage(float3 direction, float threshold, float coverageBlend)
     {
-#if !CHECK_COVERAGE
-        coverage = 1;
-        return;
-#endif
-        coverage = calcCoverage(direction, coverageBlend);
-        if (1 - coverage < threshould)
-            coverage = 1;
+        float coverage = calcCoverage(direction, coverageBlend);
+        return 1 - coverage < threshold ? 1 : coverage;
     }
 
 #endif

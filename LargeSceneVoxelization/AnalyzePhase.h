@@ -33,7 +33,7 @@ struct AnalyzeContext
     const std::vector<Texture2D>& specularTextures;
     const std::vector<Texture2D>& metallicTextures;
     const std::vector<Texture2D>& normalMapTextures;
-    std::vector<VisibleMaterialFile::Data>& visibleMaterials;
+    BakedMaterialStore& visibleMaterials;
     std::vector<VisibilityMask::Data>* visibilityMasks = nullptr;
     bool detailedTimings = false;
     BakeProjectionFactory makeProjectionBatch;
@@ -44,6 +44,7 @@ inline void analyzeNode(
     uint32_t bfsIndex,
     const std::vector<Polygon>& nodePolys,
     const AnalyzeContext& ctx,
+    BakedMaterialStore::Writer& materialWriter,
     BakeTiming::Worker* timings = nullptr,
     BakeProjectionBatch* batch = nullptr)
 {
@@ -76,8 +77,8 @@ inline void analyzeNode(
     const auto result = VoxelizationCore::analyzeNode(
         node, analysisContext, options);
     if (!result.success) throw std::runtime_error(result.error);
-    const size_t index = octree.octreeNodes[bfsIndex].dataIndex;
-    storeBakedNode(result, octree.gBuffer.at(index), node, ctx.visibleMaterials.at(index),
+    const uint32_t index = octree.octreeNodes[bfsIndex].dataIndex;
+    storeBakedNode(result, octree.gBuffer.at(index), node, {materialWriter, index},
                    ctx.visibilityMasks ? &ctx.visibilityMasks->at(index) : nullptr, timings,
                    options.deferProjectionMaps ? batch : nullptr);
 }
@@ -123,6 +124,11 @@ inline void executeNodes(
     std::atomic<uint64_t> skipped{0};
     std::atomic<bool> failed{false};
     std::vector<BakeTiming::Worker> timingWorkers(ctx.detailedTimings ? numThreads : 0);
+    // Deferred GPU readbacks can complete after the worker threads join.
+    std::vector<BakedMaterialStore::Writer> materialWriters;
+    materialWriters.reserve(numThreads);
+    for (uint32_t i = 0; i < numThreads; ++i)
+        materialWriters.emplace_back(ctx.visibleMaterials);
     std::vector<std::unique_ptr<BakeProjectionBatch>> batches;
     std::vector<std::exception_ptr> projectionErrors;
     if (ctx.makeProjectionBatch) {
@@ -188,7 +194,7 @@ inline void executeNodes(
 
             try {
                 if (!polyIn) throw std::runtime_error("Truncated node polygon data.");
-                analyzeNode(octree, bfsIt->second, nodePolys, ctx, timings, batch);
+                analyzeNode(octree, bfsIt->second, nodePolys, ctx, materialWriters[threadId], timings, batch);
             } catch (const std::exception& error) {
                 failed = true;
                 if (batch) {
