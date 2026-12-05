@@ -336,7 +336,7 @@ inline MergeResult execute(
     const ClipPhase::ClipResult& clipResult,
     const std::filesystem::path& tmpDir,
     uint32_t maxDepth,
-    uint32_t maxPolygonsPerNode = 0)
+    uint32_t maxPolygonsPerNode = 0, uint32_t firstBakedLevel = 0)
 {
     namespace fs = std::filesystem;
 
@@ -373,7 +373,7 @@ inline MergeResult execute(
         return {};
 
     auto octree = std::make_shared<OctreeBuilder::OctreeResult>(
-        OctreeBuilder::buildFromLeafKeys(leafKeys, maxDepth));
+        OctreeBuilder::buildFromLeafKeys(leafKeys, maxDepth, firstBakedLevel));
 
     return MergeResult{
         level.nodesIdxPath,

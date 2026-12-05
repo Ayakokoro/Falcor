@@ -9,7 +9,7 @@ struct GridData {
     float3 gridMin;
     float3 voxelSize;
     uint3 voxelCount;
-    size_t solidVoxelCount = 0;
+    size_t solidVoxelCount = 0; // Number of voxel payloads; BFS level counts give the topology size.
     uint maxPolygonCount = 0;
     uint totalPolygonCount = 0;
 

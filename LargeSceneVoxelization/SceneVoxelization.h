@@ -146,19 +146,21 @@ public:
         }
 
         stage.next("Build octree (in-memory)");
-        gen.finalizeBFS(mMaxDepth, 0, int3(0, 0, 0));
+        gen.finalizeBFS(mMaxDepth, 0, int3(0, 0, 0), mMaxDepth - generatedLodLevels);
         stage.next("Initialize extensions");
-        initExtensions(gen.gBuffer.size());
+        const size_t firstExtensionNode = initExtensions(gen.mOctreeNodeCounts);
 
         // ---- Phase 2: Per-node analysis (reverse BFS: leaves first) ----
         stage.next("Analyze + approximate parents (in-memory)");
         std::vector<BakeTiming::Worker> timingWorkers(mConfig.detailedTimings ? 1 : 0);
         auto* timings = mConfig.detailedTimings ? &timingWorkers[0] : nullptr;
         BakeTiming::Scope analyzeTimer(timings ? &timings->wall : nullptr);
-        const size_t firstLeaf = gen.gBuffer.size() - gen.mOctreeNodeCounts.back();
+        const size_t firstLeaf = gen.mOctreeNodes.size() - gen.mOctreeNodeCounts.back();
         auto batch = mMakeProjectionBatch ? mMakeProjectionBatch() : nullptr;
-        for (int nodeIdx = (int)gen.gBuffer.size() - 1; nodeIdx >= 0; nodeIdx--) {
+        const size_t firstBakedNode = gen.mOctreeNodes.size() - gen.gBuffer.size();
+        for (size_t nodeIdx = gen.mOctreeNodes.size(); nodeIdx-- > firstBakedNode;) {
             uint level = gen.mBFSOrder[nodeIdx].level;
+            VoxelData& vd = gen.gBuffer[gen.mOctreeNodes[nodeIdx].dataIndex];
 
             if (level == mMaxDepth) {
                 // Keep the in-memory path on the same node-analysis code as
@@ -192,23 +194,23 @@ public:
                 const auto debugResult = VoxelizationCore::analyzeNode(
                     debugNode, debugContext, debugOptions);
                 if (debugResult.success) {
-                    storeBakedNode(debugResult, gen.gBuffer[nodeIdx], debugNode,
-                                   debugOptions.visibleMaterial ? &mVisibleMaterials[nodeIdx] : nullptr,
-                                   debugOptions.visibilityBitmask ? &mVisibilityMasks[nodeIdx] : nullptr, timings,
+                    const size_t extensionIndex = nodeIdx - firstExtensionNode;
+                    storeBakedNode(debugResult, vd, debugNode,
+                                   debugOptions.visibleMaterial ? &mVisibleMaterials[extensionIndex] : nullptr,
+                                   debugOptions.visibilityBitmask ? &mVisibilityMasks[extensionIndex] : nullptr, timings,
                                    debugOptions.deferProjectionMaps ? batch.get() : nullptr);
                 } else {
                     if (batch || debugOptions.visibleMaterial) throw std::runtime_error(debugResult.error);
                     std::cerr << "  [Analyze] ERROR: " << debugResult.error << std::endl;
-                    gen.gBuffer[nodeIdx].init();
+                    vd.init();
                 }
                 // Reverse BFS reaches the first leaf immediately before it starts reading children for LODs.
-                if (batch && size_t(nodeIdx) == firstLeaf)
+                if (batch && nodeIdx == firstLeaf)
                     finishProjectionLevel({&batch, 1});
                 continue;
 #if 0 // Legacy inline leaf analysis; now implemented by VoxelizationCore.
 
                 // ── LEAF: analyze from own polygon data ──
-                VoxelData& vd = gen.gBuffer[nodeIdx];
                 PolygonRange& range = gen.polygonRangeBuffer[nodeIdx];
 
                 for (uint pi = 0; pi < range.count; pi++) {
@@ -342,11 +344,9 @@ public:
                 }
 
 #endif
-            } else if (mConfig.lodMode == LODBuildMode::Approximate &&
-                       level >= mMaxDepth - generatedLodLevels) {
+            } else if (mConfig.lodMode == LODBuildMode::Approximate) {
                 BakeTiming::Scope parentTimer(timings, BakeTiming::Task::ParentAggregation);
                 // ── NON-LEAF: aggregate from children's VoxelData ──
-                VoxelData& vd = gen.gBuffer[nodeIdx];
                 vd.init();
 
                 const OctreeNode& oct = gen.mOctreeNodes[nodeIdx];
@@ -362,7 +362,7 @@ public:
                     uint childBFS = oct.childBase;
                     for (uint ci = 0; ci < 8; ci++) {
                         if (!(oct.childMask & (1u << ci))) continue;
-                        VoxelData& childVd = gen.gBuffer[childBFS];
+                        VoxelData& childVd = gen.gBuffer[gen.mOctreeNodes[childBFS].dataIndex];
                         float childArea = childVd.ABSDF.area;
 
                         vd.ABSDF.area += childArea;
@@ -408,7 +408,7 @@ public:
                     uint childBFS = oct.childBase;
                     for (uint ci = 0; ci < 8; ci++) {
                         if (!(oct.childMask & (1u << ci))) continue;
-                        VoxelData& childVd = gen.gBuffer[childBFS];
+                        VoxelData& childVd = gen.gBuffer[gen.mOctreeNodes[childBFS].dataIndex];
                         Ellipsoid& childE = childVd.ellipsoid;
                         if (childE.B[0][0] == 0 && childE.B[1][1] == 0 && childE.B[2][2] == 0) {
                             childBFS++; continue;
@@ -438,10 +438,6 @@ public:
                     if (extPoints.size() >= 6)
                         vd.ellipsoid.fitFromPoints(extPoints, gen.mBFSOrder[nodeIdx].cellInt);
                 }
-            } else {
-                // Keep the structural node, but leave its data unavailable
-                // when this level was not requested.
-                gen.gBuffer[nodeIdx].init();
             }
         }
 
@@ -450,9 +446,16 @@ public:
         if (timings) BakeTiming::reportAnalyze("in-memory + parents", timingWorkers, timings->wall);
 
         // ---- Phase 3: Write output ----
-        stage.next("Write legacy binary + metadata");
+        stage.next("Write voxel binary + metadata");
         std::cout << "Writing output: " << outputPath << std::endl;
-        writeOutput(outputPath, gen);
+        uint64_t totalPolygons = 0;
+        uint32_t maxPolyPerNode = 0;
+        for (const auto& polygons : gen.polygonArrays) {
+            totalPolygons += polygons.size();
+            maxPolyPerNode = std::max(maxPolyPerNode, uint32_t(polygons.size()));
+        }
+        writeOutput(outputPath, gen.mOctreeNodes, gen.gBuffer, gen.mOctreeNodeCounts,
+                    totalPolygons, maxPolyPerNode);
         stage.next("Write extensions (including fingerprints)");
         if (!writeExtensions(outputPath)) return false;
 
@@ -480,10 +483,18 @@ private:
     std::vector<VisibleMaterialFile::Data> mVisibleMaterials;
     std::vector<VisibilityMask::Data> mVisibilityMasks;
 
-    void initExtensions(size_t nodes) {
+    uint32_t visibleLodLevels() const {
+        // Approximate parents carry only the original material. Exact parents have their own visible bake.
+        return mConfig.lodMode == LODBuildMode::BruteForce ? mGeneratedLodLevels : 0;
+    }
+
+    size_t initExtensions(const std::vector<uint32_t>& nodeCounts) {
+        const size_t first = firstNodeAtLevel(nodeCounts, mMaxDepth - visibleLodLevels());
+        const size_t count = firstNodeAtLevel(nodeCounts, uint32_t(nodeCounts.size())) - first;
         mVisibleMaterials.clear(); mVisibilityMasks.clear();
-        if (mConfig.visibleMaterial || mConfig.visibilityBitmask) mVisibleMaterials.resize(nodes);
-        if (mConfig.visibilityBitmask) mVisibilityMasks.resize(nodes);
+        if (mConfig.visibleMaterial || mConfig.visibilityBitmask) mVisibleMaterials.resize(count);
+        if (mConfig.visibilityBitmask) mVisibilityMasks.resize(count);
+        return first;
     }
 
     bool writeExtensions(const std::string& path) {
@@ -500,9 +511,7 @@ private:
                 VisibilityMaskFile::write(path + ".vbm", mVisibilityMasks, voxel);
                 masks = VisibleMaterialFile::fingerprint(path + ".vbm");
             }
-            // Approximate parents keep their original material; only leaves have
-            // extensions. Exact parents were independently analyzed above.
-            const uint32_t levels = mConfig.lodMode == LODBuildMode::BruteForce ? mGeneratedLodLevels : 0;
+            const uint32_t levels = visibleLodLevels();
             VisibleMaterialFile::write(path + ".vmat", mVisibleMaterials, mMaxDepth, levels,
                 voxel, mConfig.visibilityBitmask ? &masks : nullptr);
             std::cout << "Visible material: " << mVisibleMaterials.size() << " records, "
@@ -699,189 +708,72 @@ private:
 
     // ---- Output writer ----
 
-    void writeOutput(const std::string& outputPath, const PolygonGenerator& gen) {
-        std::ofstream f(outputPath, std::ios::binary);
-        if (!f) {
-            std::cerr << "Cannot open output: " << outputPath << std::endl;
-            return;
-        }
+    void writeOutput(const std::string& outputPath,
+                     const std::vector<OctreeNode>& nodes,
+                     const std::vector<VoxelData>& data,
+                     const std::vector<uint32_t>& nodeCounts,
+                     uint64_t totalPolygons, uint32_t maxPolyPerNode) const {
+        const size_t firstBaked = firstNodeAtLevel(nodeCounts, mMaxDepth - mGeneratedLodLevels);
+        if (firstBaked > nodes.size() || data.size() != nodes.size() - firstBaked)
+            throw std::runtime_error("Inconsistent octree payload count.");
 
-        uint totalNodes = (uint)gen.gBuffer.size();
-
-        std::vector<uint32_t> nodeCounts(mMaxDepth + 1, 0);
-        for (auto& bfn : gen.mBFSOrder)
-            nodeCounts[bfn.level]++;
-
-        uint totalPoly = 0, maxPolyPerNode = 0, nonEmptyNodes = 0;
-        for (auto& pa : gen.polygonArrays) {
-            uint pc = (uint)pa.size();
-            totalPoly += pc;
-            maxPolyPerNode = std::max(maxPolyPerNode, pc);
-            if (pc > 0) nonEmptyNodes++;
-        }
-        std::cout << "  [Output] nodes=" << totalNodes << " totalPoly=" << totalPoly
-                  << " maxPolyPerNode=" << maxPolyPerNode << std::endl;
+        std::cout << "  [Output] nodes=" << nodes.size() << " payloads=" << data.size()
+                  << " totalPoly=" << totalPolygons << " maxPolyPerNode=" << maxPolyPerNode << std::endl;
         std::cout << "  [Output] per-level:";
-        for (uint l = 0; l <= mMaxDepth; l++)
-            std::cout << " L" << l << "=" << nodeCounts[l];
+        size_t start = 0;
+        for (uint32_t level = 0; level <= mMaxDepth; ++level) {
+            const size_t end = start + nodeCounts[level];
+            if (end > nodes.size()) throw std::runtime_error("Invalid octree level count.");
+            std::cout << " L" << level << "=" << nodeCounts[level];
+            for (size_t i = start; i < end; ++i) {
+                const auto& node = nodes[i];
+                const uint32_t expectedIndex = i < firstBaked ? OctreeNode::NoData : uint32_t(i - firstBaked);
+                if (node.dataIndex != expectedIndex)
+                    throw std::runtime_error("Invalid octree payload index at node " + std::to_string(i));
+                if (node.childMask && (level == mMaxDepth || node.childBase < end ||
+                    size_t(node.childBase) + countbits(node.childMask) > end + nodeCounts[level + 1]))
+                    throw std::runtime_error("Invalid octree child range at node " + std::to_string(i));
+            }
+            start = end;
+        }
+        if (start != nodes.size()) throw std::runtime_error("Invalid total octree node count.");
         std::cout << std::endl;
 
-        // Consistency check
-        {
-            uint errors = 0;
-            uint offset = 0;
-            for (uint l = 0; l <= mMaxDepth; l++) {
-                uint count = nodeCounts[l];
-                uint nextOff = offset + count;
-                for (uint i = offset; i < nextOff; i++) {
-                    if (gen.mOctreeNodes[i].dataIndex != i) {
-                        if (errors < 5) std::cerr << "  [CONSISTENCY] dataIndex mismatch at node[" << i << "]" << std::endl;
-                        errors++;
-                    }
-                    if (gen.mOctreeNodes[i].childMask) {
-                        uint childCount = countbits(gen.mOctreeNodes[i].childMask);
-                        uint childStart = gen.mOctreeNodes[i].childBase;
-                        uint childLevelOff = 0;
-                        for (uint cl = 0; cl <= l; cl++) childLevelOff += nodeCounts[cl];
-                        if (childStart < childLevelOff || childStart + childCount > childLevelOff + nodeCounts[l+1]) {
-                            if (errors < 5) std::cerr << "  [CONSISTENCY] childBase OOB at node[" << i << "]" << std::endl;
-                            errors++;
-                        }
-                    }
-                }
-                offset = nextOff;
-            }
-            if (errors == 0)
-                std::cout << "  [CONSISTENCY] All checks passed." << std::endl;
-            else
-                std::cerr << "  [CONSISTENCY] " << errors << " errors found!" << std::endl;
-        }
-
         GridData outGrid = mGrid;
-        outGrid.solidVoxelCount = totalNodes;
+        outGrid.solidVoxelCount = data.size();
         outGrid.maxPolygonCount = maxPolyPerNode;
-        outGrid.totalPolygonCount = totalPoly;
-
-        f.write((const char*)&outGrid, sizeof(GridData));
-        f.write((const char*)&mMaxDepth, sizeof(uint32_t));
-        f.write((const char*)nodeCounts.data(), (mMaxDepth + 1) * sizeof(uint32_t));
-        f.write((const char*)gen.mOctreeNodes.data(), totalNodes * sizeof(OctreeNode));
-        f.write((const char*)gen.gBuffer.data(), totalNodes * sizeof(VoxelData));
-
+        outGrid.totalPolygonCount = uint32_t(totalPolygons);
+        std::ofstream f(outputPath, std::ios::binary);
+        if (!f) throw std::runtime_error("Cannot open output: " + outputPath);
+        f.write(reinterpret_cast<const char*>(&outGrid), sizeof(GridData));
+        f.write(reinterpret_cast<const char*>(&mMaxDepth), sizeof(uint32_t));
+        f.write(reinterpret_cast<const char*>(nodeCounts.data()), nodeCounts.size() * sizeof(uint32_t));
+        f.write(reinterpret_cast<const char*>(nodes.data()), nodes.size() * sizeof(OctreeNode));
+        f.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(VoxelData));
         f.close();
+        if (!f) throw std::runtime_error("Cannot complete voxel output: " + outputPath);
+
         VoxelizationMetadata::Metadata metadata;
+        metadata.version = VoxelizationMetadata::kCurrentVersion;
         metadata.maxDepth = mMaxDepth;
         metadata.generatedLodLevels = mGeneratedLodLevels;
         metadata.projectionEncoding = "octahedral";
         metadata.projectionResolution = OCTA_RES;
-        metadata.lodMode = mConfig.lodMode == LODBuildMode::Approximate
-            ? "approximate" : "brute-force";
+        metadata.lodMode = mConfig.lodMode == LODBuildMode::Approximate ? "approximate" : "brute-force";
         metadata.producer = "LargeSceneVoxelization";
-        metadata.totalNodes = totalNodes;
+        metadata.totalNodes = nodes.size();
         if (!VoxelizationMetadata::write(outputPath, metadata))
-            std::cerr << "  [Output] WARNING: failed to write metadata sidecar." << std::endl;
-        std::cout << "Wrote " << totalNodes << " nodes." << std::endl;
+            throw std::runtime_error("Cannot complete voxel metadata: " + outputPath);
     }
 
-    // ---- Disk-backed output writer (works with OctreeResult) ----
-    void writeOutputDisk(const std::string& outputPath,
-                         const OctreeBuilder::OctreeResult& octree,
-                         uint64_t totalPolygons,
-                         uint32_t maxPolyPerNode) {
-        std::ofstream f(outputPath, std::ios::binary);
-        if (!f) {
-            std::cerr << "Cannot open output: " << outputPath << std::endl;
-            return;
-        }
-
-        uint32_t totalNodes = octree.totalNodes();
-
-        std::cout << "  [Output] nodes=" << totalNodes << " totalPoly=" << totalPolygons
-                  << " maxPolyPerNode=" << maxPolyPerNode << std::endl;
-        std::cout << "  [Output] per-level:";
-        for (uint32_t l = 0; l <= mMaxDepth; l++)
-            std::cout << " L" << l << "=" << octree.levelNodeCounts[l];
-        std::cout << std::endl;
-
-        // Consistency check
-        {
-            uint32_t errors = 0;
-            uint32_t offset = 0;
-            for (uint32_t l = 0; l <= mMaxDepth; l++) {
-                uint32_t count = octree.levelNodeCounts[l];
-                uint32_t nextOff = offset + count;
-                for (uint32_t i = offset; i < nextOff; i++) {
-                    if (octree.octreeNodes[i].dataIndex != i) {
-                        if (errors < 5) std::cerr << "  [CONSISTENCY] dataIndex mismatch at node[" << i << "]" << std::endl;
-                        errors++;
-                    }
-                    if (octree.octreeNodes[i].childMask) {
-                        uint32_t childCount = countbits(octree.octreeNodes[i].childMask);
-                        uint32_t childStart = octree.octreeNodes[i].childBase;
-                        uint32_t childLevelOff = 0;
-                        for (uint32_t cl = 0; cl <= l; cl++) childLevelOff += octree.levelNodeCounts[cl];
-                        if (childStart < childLevelOff || childStart + childCount > childLevelOff + octree.levelNodeCounts[l+1]) {
-                            if (errors < 5) std::cerr << "  [CONSISTENCY] childBase OOB at node[" << i << "]" << std::endl;
-                            errors++;
-                        }
-                    }
-                }
-                offset = nextOff;
-            }
-            if (errors == 0)
-                std::cout << "  [CONSISTENCY] All checks passed." << std::endl;
-            else
-                std::cerr << "  [CONSISTENCY] " << errors << " errors found!" << std::endl;
-        }
-
-        GridData outGrid = mGrid;
-        outGrid.solidVoxelCount = totalNodes;
-        outGrid.maxPolygonCount = maxPolyPerNode;
-        outGrid.totalPolygonCount = (uint32_t)totalPolygons;
-
-        f.write((const char*)&outGrid, sizeof(GridData));
-        f.write((const char*)&mMaxDepth, sizeof(uint32_t));
-        f.write((const char*)octree.levelNodeCounts.data(), (mMaxDepth + 1) * sizeof(uint32_t));
-        f.write((const char*)octree.octreeNodes.data(), totalNodes * sizeof(OctreeNode));
-        f.write((const char*)octree.gBuffer.data(), totalNodes * sizeof(VoxelData));
-
-        f.close();
-        VoxelizationMetadata::Metadata metadata;
-        metadata.maxDepth = mMaxDepth;
-        metadata.generatedLodLevels = mGeneratedLodLevels;
-        metadata.projectionEncoding = "octahedral";
-        metadata.projectionResolution = OCTA_RES;
-        metadata.lodMode = mConfig.lodMode == LODBuildMode::Approximate
-            ? "approximate" : "brute-force";
-        metadata.producer = "LargeSceneVoxelization";
-        metadata.totalNodes = totalNodes;
-        if (!VoxelizationMetadata::write(outputPath, metadata))
-            std::cerr << "  [Output] WARNING: failed to write metadata sidecar." << std::endl;
-        std::cout << "Wrote " << totalNodes << " nodes." << std::endl;
-    }
-
-    // ---- Parent aggregation from children's VoxelData ----
-    // Works identically for both in-memory (PolygonGenerator) and disk
-    // (OctreeResult) paths. Only the requested number of parent levels is
-    // populated; the remaining structural nodes keep initialized empty data.
-    static void aggregateParents(OctreeBuilder::OctreeResult& octree,
-                                 uint32_t maxDepth,
-                                 uint32_t generatedLodLevels) {
-        generatedLodLevels = std::min(generatedLodLevels, maxDepth);
-        uint32_t firstGeneratedLevel = maxDepth - generatedLodLevels;
-        int totalNodes = (int)octree.totalNodes();
-        for (int nodeIdx = totalNodes - 1; nodeIdx >= 0; nodeIdx--) {
-            uint32_t level = octree.bfsOrder[nodeIdx].level;
-
-            if (level == maxDepth) continue;  // leaves already filled
-
-            VoxelData& vd = octree.gBuffer[nodeIdx];
-            vd.init();
-
-            if (level < firstGeneratedLevel)
-                continue;
-
+    // Aggregate the requested parent levels from previously computed children in reverse BFS order.
+    static void aggregateParents(OctreeBuilder::OctreeResult& octree) {
+        const size_t firstBaked = octree.octreeNodes.size() - octree.gBuffer.size();
+        const size_t firstLeaf = octree.octreeNodes.size() - octree.levelNodeCounts.back();
+        for (size_t nodeIdx = firstLeaf; nodeIdx-- > firstBaked;) {
             const OctreeNode& oct = octree.octreeNodes[nodeIdx];
+            VoxelData& vd = octree.gBuffer[oct.dataIndex];
+            vd.init();
             if (!oct.childMask) continue;
 
             float rawLobeWeight[LOBE_COUNT] = {};
@@ -894,7 +786,7 @@ private:
                 uint32_t childBFS = oct.childBase;
                 for (uint32_t ci = 0; ci < 8; ci++) {
                     if (!(oct.childMask & (1u << ci))) continue;
-                    VoxelData& childVd = octree.gBuffer[childBFS];
+                    VoxelData& childVd = octree.gBuffer[octree.octreeNodes[childBFS].dataIndex];
                     float childArea = childVd.ABSDF.area;
 
                     vd.ABSDF.area += childArea;
@@ -938,7 +830,7 @@ private:
                 uint32_t childBFS = oct.childBase;
                 for (uint32_t ci = 0; ci < 8; ci++) {
                     if (!(oct.childMask & (1u << ci))) continue;
-                    VoxelData& childVd = octree.gBuffer[childBFS];
+                    VoxelData& childVd = octree.gBuffer[octree.octreeNodes[childBFS].dataIndex];
                     Ellipsoid& childE = childVd.ellipsoid;
                     if (childE.B[0][0] == 0 && childE.B[1][1] == 0 && childE.B[2][2] == 0) {
                         childBFS++; continue;
@@ -1052,7 +944,7 @@ inline bool SceneVoxelization::processDisk(
     std::cout << "\n=== Phase 2: Merge ===" << std::endl;
     stage.next("Merge leaves + build octree");
     auto mergeResult = MergePhase::execute(
-        clipResult, mTmpDir, mMaxDepth, mConfig.maxPolygonsPerNode);
+        clipResult, mTmpDir, mMaxDepth, mConfig.maxPolygonsPerNode, mMaxDepth - generatedLodLevels);
     clipResult = {}; // MergePhase has removed this level's shards.
     if (mergeResult.totalLeaves == 0) {
         std::cerr << "Merge phase produced no leaves." << std::endl;
@@ -1061,14 +953,14 @@ inline bool SceneVoxelization::processDisk(
 
     // ---- Phase 3: Stream-based leaf analysis ----
     stage.next("Initialize extensions");
-    initExtensions(mergeResult.octree->gBuffer.size());
+    const size_t firstExtensionNode = initExtensions(mergeResult.octree->levelNodeCounts);
     std::cout << "\n=== Phase 3: Analyze ===" << std::endl;
     AnalyzePhase::AnalyzeContext actx{
         scene, mGrid, mMaxDepth, mConfig.sampleFrequency,
         mBaseColorTextures, mSpecularTextures, mMetallicTextures, mNormalMapTextures,
         mVisibleMaterials.empty() ? nullptr : &mVisibleMaterials,
         mVisibilityMasks.empty() ? nullptr : &mVisibilityMasks,
-        mConfig.detailedTimings, mMakeProjectionBatch
+        firstExtensionNode, mConfig.detailedTimings, mMakeProjectionBatch
     };
     stage.next("Analyze leaves");
     AnalyzePhase::execute(mergeResult, actx, mNumThreads);
@@ -1079,7 +971,7 @@ inline bool SceneVoxelization::processDisk(
     if (mConfig.lodMode == LODBuildMode::Approximate) {
         std::cout << "\n=== Phase 4: Approximate Parent Aggregation ===" << std::endl;
         stage.next("Approximate parent aggregation");
-        aggregateParents(octree, mMaxDepth, generatedLodLevels);
+        aggregateParents(octree);
         stage.stop();
     } else if (generatedLodLevels > 0) {
         std::cout << "\n=== Phase 4: Brute-Force Parent LODs ===" << std::endl;
@@ -1133,9 +1025,9 @@ inline bool SceneVoxelization::processDisk(
 
     // ---- Phase 5: Write output ----
     std::cout << "\n=== Phase 5: Write Output ===" << std::endl;
-    stage.next("Write legacy binary + metadata");
-    writeOutputDisk(outputPath, octree, mergeResult.totalPolygons,
-                    mergeResult.maxPolyPerNode);
+    stage.next("Write voxel binary + metadata");
+    writeOutput(outputPath, octree.octreeNodes, octree.gBuffer, octree.levelNodeCounts,
+                mergeResult.totalPolygons, mergeResult.maxPolyPerNode);
     stage.next("Write extensions (including fingerprints)");
     if (!writeExtensions(outputPath)) return false;
 

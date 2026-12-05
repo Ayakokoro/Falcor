@@ -26,7 +26,7 @@ public:
     virtual bool onMouseEvent(const MouseEvent& mouseEvent) override;
 
 private:
-    bool tryRead(std::ifstream& f, size_t& offset, size_t bytes, void* dst, size_t fileSize);
+    void readFileRange(std::ifstream& f, size_t& offset, size_t bytes, void* dst, size_t fileSize);
     bool useTransmissionRoulette() const { return mVisibleMaterialActive && mTransmissionRoulette && mTransmissionRouletteSurvival < 1.f; }
 
     ref<Scene> mpScene;

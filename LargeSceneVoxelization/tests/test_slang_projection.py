@@ -31,6 +31,8 @@ def compare_bakes(cpu_path, gpu_path, frequency, approximate):
         positive = set()
         for node in range(first, first + count):
             child_base, child_mask, index = struct.unpack_from('<3I', gpu, node_start + node * 12)
+            if index == 0xffffffff:
+                continue
             start = voxel_start + 420 * index
             area = struct.unpack_from('<f', cpu, start + 176)[0]
             # Area-zero nodes have no fitted ellipsoid (the in-memory path leaves

@@ -18,8 +18,7 @@ struct OctreeResult {
     // Octree connectivity, parallel to bfsOrder
     std::vector<OctreeNode> octreeNodes;
 
-    // Per-node voxel data, parallel to bfsOrder (zeroed on construction)
-    // Leaf entries are filled by AnalyzePhase; non-leaf by aggregateParents.
+    // Only baked levels have payloads. Resolve them through octreeNodes[bfs].dataIndex.
     std::vector<VoxelData> gBuffer;
 
     // Per-level node counts, indexed by level [0..maxDepth]
@@ -34,14 +33,14 @@ struct OctreeResult {
 
     uint32_t maxDepth = 0;
 
-    uint32_t totalNodes() const { return (uint32_t)gBuffer.size(); }
+    uint32_t totalNodes() const { return (uint32_t)octreeNodes.size(); }
 };
 
 // Build octree from a set of occupied leaf node keys.
 // Automatically derives ancestor keys up to root.
 inline OctreeResult buildFromLeafKeys(
     const std::unordered_set<uint64_t>& leafKeys,
-    uint32_t maxDepth)
+    uint32_t maxDepth, uint32_t firstBakedLevel = 0)
 {
     // Step 1: Collect all occupied nodes (leaves + all ancestors)
     std::unordered_set<uint64_t> occupiedNodes;
@@ -97,16 +96,14 @@ inline OctreeResult buildFromLeafKeys(
     }
 
     // Step 3: Allocate octree nodes and gBuffer
-    uint32_t totalNodes = (uint32_t)result.bfsOrder.size();
+    const size_t totalNodes = result.bfsOrder.size();
     result.octreeNodes.resize(totalNodes);
-    result.gBuffer.resize(totalNodes);
-    for (auto& vd : result.gBuffer) vd.init();
+    allocateBakedPayloads(result.octreeNodes, result.levelNodeCounts, firstBakedLevel, result.gBuffer);
 
     // Step 4: Build OctreeNode linkage (childBase, childMask, dataIndex)
     for (uint32_t bfsIdx = 0; bfsIdx < totalNodes; bfsIdx++) {
         auto& item = result.bfsOrder[bfsIdx];
         OctreeNode& oct = result.octreeNodes[bfsIdx];
-        oct.dataIndex = bfsIdx;
 
         if (item.level < maxDepth) {
             oct.childMask = 0;

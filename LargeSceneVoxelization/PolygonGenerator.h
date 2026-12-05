@@ -237,7 +237,8 @@ public:
     }
 
     // BFS: build octree node array, gBuffer, polygonArrays from clip result
-    void finalizeBFS(uint maxDepth, uint rootLevel = 0, const int3& rootCell_ = int3(0, 0, 0)) {
+    void finalizeBFS(uint maxDepth, uint rootLevel = 0, const int3& rootCell_ = int3(0, 0, 0),
+                     uint firstBakedLevel = 0) {
         mBFSOrder.clear(); mOctreeNodes.clear();
         mOctreeNodeCounts.assign(maxDepth + 1, 0);
         mOctreeMaxDepth = maxDepth;
@@ -248,7 +249,6 @@ public:
         queue.push_back({rootCell_, rootLevel});
         size_t head = 0;
 
-        std::vector<uint32_t> levelNodeCount(maxDepth + 1, 0);
         std::unordered_map<uint64_t, uint> keyToBFSIndex;
 
         while (head < queue.size()) {
@@ -261,7 +261,7 @@ public:
             uint bfsIndex = (uint)mBFSOrder.size();
             mBFSOrder.push_back({item.cellInt, item.level});
             keyToBFSIndex[nodeKey] = bfsIndex;
-            levelNodeCount[item.level]++;
+            mOctreeNodeCounts[item.level]++;
 
             if (item.level < maxDepth) {
                 for (uint ci = 0; ci < 8; ci++) {
@@ -273,7 +273,6 @@ public:
             }
         }
 
-        uint bfsIdx = 0;
         for (auto& bfsItem : mBFSOrder) {
             uint64_t nodeKey = makeNodeKey(bfsItem.level, bfsItem.cellInt);
             // Only leaf nodes have polygon data in mNodePolygonMap
@@ -289,11 +288,7 @@ public:
             range.count = (uint)polygonArrays.back().size();
             polygonRangeBuffer.push_back(range);
 
-            VoxelData vd; vd.init();
-            gBuffer.push_back(vd);
-
             OctreeNode octNode;
-            octNode.dataIndex = bfsIdx;
             if (bfsItem.level < maxDepth) {
                 octNode.childMask = 0;
                 uint firstChildBFS = 0;
@@ -310,11 +305,9 @@ public:
                 octNode.childBase = hasFirst ? firstChildBFS : 0;
             }
             mOctreeNodes.push_back(octNode);
-            bfsIdx++;
         }
 
-        for (uint l = 0; l <= maxDepth; l++)
-            mOctreeNodeCounts[l] = levelNodeCount[l];
+        allocateBakedPayloads(mOctreeNodes, mOctreeNodeCounts, firstBakedLevel, gBuffer);
         gridData.solidVoxelCount = gBuffer.size();
     }
 };

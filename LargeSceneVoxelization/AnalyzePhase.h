@@ -35,6 +35,7 @@ struct AnalyzeContext
     const std::vector<Texture2D>& normalMapTextures;
     std::vector<VisibleMaterialFile::Data>* visibleMaterials = nullptr;
     std::vector<VisibilityMask::Data>* visibilityMasks = nullptr;
+    size_t firstExtensionNode = 0;
     bool detailedTimings = false;
     BakeProjectionFactory makeProjectionBatch;
 };
@@ -76,16 +77,18 @@ inline void analyzeNode(
 
     const auto result = VoxelizationCore::analyzeNode(
         node, analysisContext, options);
+    auto& voxel = octree.gBuffer.at(octree.octreeNodes[bfsIndex].dataIndex);
     if (!result.success)
     {
         if (ctx.visibleMaterials || batch) throw std::runtime_error(result.error);
         std::cerr << "  [Analyze] ERROR: " << result.error << std::endl;
-        octree.gBuffer[bfsIndex].init();
+        voxel.init();
         return;
     }
-    storeBakedNode(result, octree.gBuffer[bfsIndex], node,
-                   ctx.visibleMaterials ? &(*ctx.visibleMaterials)[bfsIndex] : nullptr,
-                   ctx.visibilityMasks ? &(*ctx.visibilityMasks)[bfsIndex] : nullptr, timings,
+    const size_t extensionIndex = bfsIndex - ctx.firstExtensionNode;
+    storeBakedNode(result, voxel, node,
+                   ctx.visibleMaterials ? &ctx.visibleMaterials->at(extensionIndex) : nullptr,
+                   ctx.visibilityMasks ? &ctx.visibilityMasks->at(extensionIndex) : nullptr, timings,
                    options.deferProjectionMaps ? batch : nullptr);
 }
 

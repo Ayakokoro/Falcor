@@ -41,7 +41,7 @@ struct OctreeNode
 {
     uint childBase;   // Internal: first child index in next level (top-down BFS order)
     uint childMask;   // Bits 0-7: valid children. 0 = leaf node
-    uint dataIndex;   // Index into gBuffer/pBuffer for this node's own data (independent per-node)
+    uint dataIndex;   // Index in the baked payload buffers. UINT32_MAX marks a topology-only node.
 };
 
 END_NAMESPACE_FALCOR

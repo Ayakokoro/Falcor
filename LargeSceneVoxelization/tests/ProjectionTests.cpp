@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <thread>
 #include <limits>
+#include <numeric>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -199,7 +200,9 @@ std::vector<Case> readCases(const char* path) {
     require(input && depth <= 16 && grid.solidVoxelCount < 100000000, "Invalid benchmark voxel header.");
     std::vector<uint32_t> counts(depth + 1);
     input.read(reinterpret_cast<char*>(counts.data()), counts.size() * sizeof(uint32_t));
-    std::vector<OctreeNode> nodes(grid.solidVoxelCount);
+    const uint64_t totalNodes = std::accumulate(counts.begin(), counts.end(), uint64_t(0));
+    require(input && totalNodes < 100000000 && grid.solidVoxelCount <= totalNodes, "Invalid benchmark topology.");
+    std::vector<OctreeNode> nodes(static_cast<size_t>(totalNodes));
     input.read(reinterpret_cast<char*>(nodes.data()), nodes.size() * sizeof(OctreeNode));
     require(bool(input), "Truncated benchmark octree.");
     const auto voxelStart = input.tellg();
@@ -215,6 +218,7 @@ std::vector<Case> readCases(const char* path) {
     std::vector<Case> result;
     for (size_t i = leafStart; i < nodes.size(); i += std::max(size_t(1), size_t(counts.back()) / 1024)) {
         VoxelData data;
+        require(nodes[i].dataIndex < grid.solidVoxelCount, "Invalid benchmark leaf payload.");
         input.seekg(voxelStart + std::streamoff(uint64_t(nodes[i].dataIndex) * sizeof(VoxelData)));
         input.read(reinterpret_cast<char*>(&data), sizeof(data));
         require(bool(input), "Truncated benchmark voxel data.");

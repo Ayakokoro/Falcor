@@ -102,10 +102,10 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## 可选：可见材质与 visibility mask
 
-默认命令继续使用原来的 4-lobe 材质、`.bin` 布局和 version 2 `.meta`。
-`--visible-material` 额外生成 8-lobe 的 `.bin.vmat`；`--visibility-bitmask`
-同时生成配对的 `.bin.vbm`，并隐含开启 `--visible-material`。
-原 `.bin` 仍包含旧材质，旧 renderer 可以照常读取。重新以默认模式覆盖输出时，
+CPU 烘焙默认写出 version 3。`.bin` 保存完整的八叉树拓扑，仅为 `--lod-levels` 指定的层和叶层存储椭球、投影面积及 4-lobe 材质。
+新版 RayMarchingPass 可读取 version 2 和 version 3。要用旧版渲染器打开资产，需使用 version 2 文件。
+`--visible-material` 额外生成 8-lobe 的 `.bin.vmat`。`--visibility-bitmask` 同时生成配对的 `.bin.vbm` 并启用 `--visible-material`。
+重新以默认模式覆盖输出时，
 同名 `.vmat/.vbm` 会被移除，避免留下过期扩展。
 
 ```powershell
@@ -184,12 +184,13 @@ coverage blend 和 transmittance threshold，并共用材质求值函数。取�
 
 扩展布局与内存：
 
-- `.vmat` 使用 VMT1：80 字节头部，每节点 360 字节，包含 8 个有向材质 lobe、面积及烘焙标记。
-- `.vbm` 使用 VBM1：48 字节头部，每节点 68 字节；16 个完整球面方向共享总共 32 个表面样本。
-- 两者按原 `dataIndex` 对齐；校验主 `.bin` 的长度/hash，`.vmat` 还校验配对 `.vbm` 的长度/hash。
+- 主文件的逐层计数之和是拓扑节点数，`GridData.solidVoxelCount` 是主数据记录数。仅用于遍历的节点以 `UINT32_MAX` 标记 `dataIndex`。其余节点按原有广度优先顺序从 0 连续编号。
+- `.vmat` 使用 VMT1，80 字节头部，每个可见材质烘焙节点 360 字节，包含 8 个有向材质 lobe、面积及烘焙标记。
+- `.vbm` 使用 VBM1，48 字节头部，每个可见材质烘焙节点 68 字节。16 个完整球面方向共享 32 个表面样本。
+- 两个扩展按相同的广度优先顺序从 0 编号，层数取自 `.vmat` 头部的 `lodLevels`。近似多层烘焙的主文件含聚合父层，两个扩展仅含叶层。两者都校验主文件的长度和哈希，`.vmat` 额外校验配对的 `.vbm`。
 - mask 使用完整球面方向编码，和折叠正反方向的 Octahedral 面积表独立。
-- Renderer 按实际材质 stride 动态分段，逐块读取扩展并上传；只驻留当前选择的材质模式。
-- CPU 仍保存整棵树的结果数组；开启两个扩展额外占约 `428 × 节点数` 字节，另加每工作线程的临时投影数组。
+- Renderer 给完整拓扑分配遍历缓冲区，仅上传当前材质模式实际支持层的椭球、材质和可选掩码。
+- CPU 的两个扩展数组合计占约 `428 × 可见材质烘焙节点数` 字节，另加每个工作线程的临时投影数组。
 
 此功能迁移保留当前分支的文件流程；实验分支已有的 VPW3/SH 主文件不能直接作为这里的输入。
 

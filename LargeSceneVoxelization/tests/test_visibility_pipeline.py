@@ -35,53 +35,53 @@ def legacy(path):
     data = bytearray(path.read_bytes())
     # GridData has four alignment bytes before its size_t; they are not data.
     data[36:40] = bytes(4)
-    nodes = struct.unpack_from('<Q', data, 40)[0]
+    payloads = struct.unpack_from('<Q', data, 40)[0]
     depth = struct.unpack_from('<I', data, 56)[0]
     counts = struct.unpack_from(f'<{depth + 1}I', data, 60)
-    assert sum(counts) == nodes
+    nodes = sum(counts)
     node_start = 60 + 4 * len(counts)
     voxel_start = node_start + nodes * 12
-    assert len(data) == voxel_start + nodes * 420, 'Legacy 4-lobe ABI changed'
+    assert len(data) == voxel_start + payloads * 420, 'Legacy 4-lobe ABI changed'
     meta = dict(line.split('=', 1) for line in Path(str(path) + '.meta').read_text().splitlines() if '=' in line)
-    assert meta['version'] == '2' and meta['projectionEncoding'] == 'octahedral'
-    return bytes(data), nodes, depth, counts, node_start, voxel_start
+    assert meta['version'] == '3' and meta['projectionEncoding'] == 'octahedral'
+    assert int(meta['totalNodes']) == nodes
+    first_baked = sum(counts[:depth - int(meta['generatedLodLevels'])])
+    assert payloads == nodes - first_baked
+    for node in range(nodes):
+        index = struct.unpack_from('<I', data, node_start + 12 * node + 8)[0]
+        assert index == (node - first_baked if node >= first_baked else 0xffffffff)
+    return bytes(data), payloads, depth, counts, node_start, voxel_start
 
 
 def extension(path, expected_lods, with_masks=True):
-    _, nodes, depth, counts, node_start, _ = legacy(path)
+    _, _, depth, counts, _, _ = legacy(path)
+    records = sum(counts[depth - expected_lods:])
     source = path.read_bytes()
     material = Path(str(path) + '.vmat').read_bytes()
     h = struct.unpack_from('<8I4Q4I', material)
-    assert h[:8] == (0x31544d56, 1, 80, 360, nodes, 8, depth, expected_lods)
+    assert h[:8] == (0x31544d56, 1, 80, 360, records, 8, depth, expected_lods)
     assert h[8:10] == fingerprint(source) and h[12:] == (0, 0, 0, 0)
-    assert len(material) == 80 + nodes * 360
+    assert len(material) == 80 + records * 360
     masks = Path(str(path) + '.vbm').read_bytes() if with_masks else None
     if masks:
         assert h[10:12] == fingerprint(masks), 'Material/mask pairing differs'
         mh = struct.unpack_from('<8I2Q', masks)
-        assert mh[:8] == (0x314d4256, 1, 48, 68, 4, 32, nodes, 0)
+        assert mh[:8] == (0x314d4256, 1, 48, 68, 4, 32, records, 0)
         assert mh[8:] == fingerprint(source)
-        assert len(masks) == 48 + 68 * nodes
+        assert len(masks) == 48 + 68 * records
     else:
         assert h[10:12] == (0, 0)
-    first = 0
-    for level, count in enumerate(counts):
-        for node in range(first, first + count):
-            index = struct.unpack_from('<I', source, node_start + node * 12 + 8)[0]
-            record = 80 + index * 360
-            baked = struct.unpack_from('<I', material, record + 356)[0]
-            assert baked == int(level >= depth - expected_lods), 'Unsupported LOD advertised as baked'
-            source_lobes = 0
-            for k in range(8):
-                w, nx, ny, nz = struct.unpack_from('<4f', material, record + k * 44)
-                if w > 0 and nx*nx + ny*ny + nz*nz > 0:
-                    source_lobes |= 1 << k
-            if masks:
-                *words, metadata = struct.unpack_from('<17I', masks, 48 + index * 68)
-                assert metadata & 255 == source_lobes
-                if not baked:
-                    assert metadata == 0 and not any(words)
-        first += count
+    for index in range(records):
+        record = 80 + index * 360
+        assert struct.unpack_from('<I', material, record + 356)[0] == 1
+        source_lobes = 0
+        for k in range(8):
+            w, nx, ny, nz = struct.unpack_from('<4f', material, record + k * 44)
+            if w > 0 and nx*nx + ny*ny + nz*nz > 0:
+                source_lobes |= 1 << k
+        if masks:
+            metadata = struct.unpack_from('<I', masks, 48 + index * 68 + 64)[0]
+            assert metadata & 255 == source_lobes
     return material[80:], masks[48:] if masks else None
 
 

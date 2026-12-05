@@ -761,6 +761,7 @@ void VoxelizationPass::write(std::string fileName, void* pGBuffer)
 
     f.close();
     VoxelizationMetadata::Metadata metadata;
+    metadata.version = VoxelizationMetadata::kDenseVersion;
     metadata.maxDepth = polygonGenerator.mOctreeMaxDepth;
     // The GPU pass uses hierarchical clipping and analyzes every populated
     // tree level in one dispatch sequence, so all levels are available.

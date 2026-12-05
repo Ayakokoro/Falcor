@@ -92,8 +92,11 @@ class VoxelFile:
         )
 
         self.nodes_offset = counts_offset + counts_size
-        self.nodes_size = int(self.solid_count) * NODE_SIZE
+        self.node_count = sum(self.level_counts)
+        self.nodes_size = self.node_count * NODE_SIZE
         self.gbuffer_offset = self.nodes_offset + self.nodes_size
+        if self.gbuffer_offset > len(self.raw) or self.solid_count > self.node_count:
+            raise RuntimeError("invalid topology or payload count")
         if self.solid_count == 0:
             self.voxel_stride = 0
         else:
@@ -168,7 +171,7 @@ class VoxelFile:
             preceding = child_mask & ((1 << child_slot) - 1)
             child_rank = preceding.bit_count()
             node_index = child_base + child_rank
-            if node_index >= int(self.solid_count):
+            if node_index >= self.node_count:
                 raise RuntimeError("octree child index is outside the node array")
         return None
 
@@ -545,7 +548,7 @@ def cpu_triangle_positions_in_voxel(
 def print_voxel(vf: VoxelFile, cell: tuple[int, int, int], level: int | None, label: str) -> dict[str, Any] | None:
     print(f"\n[{label}] {vf.path}")
     print(f"  gridMin={fmt_vec(vf.grid_min)} voxelSize={fmt_vec(vf.voxel_size)}")
-    print(f"  voxelCount={vf.voxel_count} maxDepth={vf.max_depth} solidNodes={vf.solid_count}")
+    print(f"  voxelCount={vf.voxel_count} maxDepth={vf.max_depth} topologyNodes={vf.node_count} payloads={vf.solid_count}")
     print(f"  levelCounts={vf.level_counts} VoxelDataStride={vf.voxel_stride}")
     print(f"  targetCell={cell} worldCenter={fmt_vec(vf.world_center(cell))}")
 
@@ -556,11 +559,15 @@ def print_voxel(vf: VoxelFile, cell: tuple[int, int, int], level: int | None, la
 
     print("  octree path:")
     for entry in found["path"]:
+        index = entry["data_index"]
         print(
             f"    L{entry['level']} cell={entry['cell']} node={entry['node_index']} "
-            f"data={entry['data_index']} mask=0x{entry['child_mask']:02x}"
+            f"data={index if index != 0xffffffff else 'none'} mask=0x{entry['child_mask']:02x}"
         )
     node = found["node"]
+    if node["data_index"] == 0xffffffff:
+        print(f"  RESULT: structural node {node['node_index']} has no baked payload")
+        return None
     data = vf.voxel_data(node["data_index"])
     print(f"  RESULT: node={node['node_index']} dataIndex={node['data_index']} area={data['area']:.9g}")
     active = []

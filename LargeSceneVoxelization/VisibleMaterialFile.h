@@ -4,7 +4,7 @@
 #include <array>
 #include <cstring>
 
-// Math-library independent wire format. The legacy .bin/.meta ABI stays intact.
+// Math-library independent VMT1 records for dense and compact voxel files.
 namespace VisibleMaterialFile {
 constexpr uint32_t LobeCount = 8;
 struct Lobe {
@@ -17,7 +17,7 @@ struct Lobe {
 struct Data {
     Lobe lobes[LobeCount];
     float area = 0;
-    uint32_t baked = 0; // Structural/unbaked nodes contain an all-zero record.
+    uint32_t baked = 0; // Dense v2 files also have zero records for unbaked levels.
     uint32_t sourceLobes() const {
         uint32_t bits = 0;
         for (uint32_t i = 0; i < LobeCount; ++i) {
@@ -108,21 +108,25 @@ inline void write(const std::string& path, const std::vector<Data>& records,
 class Reader {
 public:
     Header header;
-    Reader(const std::string& path, uint32_t nodes, uint32_t depth, const Fingerprint& voxel)
+    Reader(const std::string& path, uint32_t depth, const Fingerprint& voxel)
         : stream(path, std::ios::binary) {
         VisibilityMaskFile::requireLittleEndian();
         if (!stream.read(reinterpret_cast<char*>(&header), sizeof(header)))
             throw std::runtime_error("Cannot read visible-material header: " + path);
         const Header& h = header;
         if (h.magic != 0x31544d56u || h.version != 1 || h.headerBytes != sizeof(Header) ||
-            h.recordBytes != sizeof(Data) || h.lobeCount != LobeCount || h.nodeCount != nodes ||
+            h.recordBytes != sizeof(Data) || h.lobeCount != LobeCount ||
             h.maxDepth != depth || h.lodLevels > depth ||
             h.reserved[0] || h.reserved[1] || h.reserved[2] || h.reserved[3])
             throw std::runtime_error("Unsupported visible-material layout.");
         if (h.voxelBytes != voxel.bytes || h.voxelHash != voxel.hash)
             throw std::runtime_error("Visible material does not match the voxel file.");
-        if (std::filesystem::file_size(path) != sizeof(Header) + uint64_t(nodes)*sizeof(Data))
+        if (std::filesystem::file_size(path) != sizeof(Header) + uint64_t(h.nodeCount)*sizeof(Data))
             throw std::runtime_error("Truncated or oversized visible-material file.");
+    }
+    Reader(const std::string& path, uint32_t nodes, uint32_t depth, const Fingerprint& voxel)
+        : Reader(path, depth, voxel) {
+        if (header.nodeCount != nodes) throw std::runtime_error("Mismatched visible-material record count.");
     }
     std::vector<Data> read(uint32_t first, uint32_t count) {
         if (uint64_t(first) + count > header.nodeCount) throw std::runtime_error("Visible-material read out of range.");

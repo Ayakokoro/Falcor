@@ -25,6 +25,57 @@ constexpr size_t kRayMarchingBufferByteLimit = size_t(1) << 30; // 1 GiB per res
 constexpr std::array<uint32_t, 7> kResolutionPresets{0, 32, 64, 128, 256, 512, 1024};
 constexpr uint32_t kMaterialRayCone = 1;
 
+struct PayloadRange
+{
+    uint32_t first, count;
+};
+
+// Return the disk runs in upload order. Octree child links always stay in the
+// original BFS index space. Only dataIndex is rebased to the resident buffers.
+std::vector<PayloadRange> remapPayloads(std::vector<OctreeNode>& nodes, bool compact, uint32_t fileRecords,
+                                        uint32_t firstStoredNode, uint32_t firstActiveNode)
+{
+    constexpr uint32_t absent = UINT32_MAX;
+    bool contiguous = fileRecords == nodes.size() - firstStoredNode;
+    for (uint32_t n = 0; n < nodes.size(); ++n)
+    {
+        const uint32_t disk = nodes[n].dataIndex;
+        if (compact)
+            FALCOR_CHECK(disk == (n < firstStoredNode ? absent : n - firstStoredNode), "Invalid compact voxel payload index.");
+        else
+            FALCOR_CHECK(disk < fileRecords, "Invalid dense voxel payload index.");
+        if (n < firstActiveNode)
+            nodes[n].dataIndex = absent;
+        else if (disk != n - firstStoredNode)
+            contiguous = false;
+    }
+
+    if (contiguous)
+    {
+        for (uint32_t n = firstActiveNode; n < nodes.size(); ++n)
+            nodes[n].dataIndex = n - firstActiveNode;
+        return {{firstActiveNode - firstStoredNode, uint32_t(nodes.size()) - firstActiveNode}};
+    }
+
+    // Older dense files may reference payloads out of BFS order or share a
+    // payload. Read each referenced record once and preserve those references.
+    std::vector<uint32_t> residentIndex(fileRecords, absent);
+    for (uint32_t n = firstActiveNode; n < nodes.size(); ++n)
+        residentIndex[nodes[n].dataIndex] = 0;
+    std::vector<PayloadRange> runs;
+    uint32_t residentCount = 0;
+    for (uint32_t disk = 0; disk < fileRecords; ++disk)
+    {
+        if (residentIndex[disk] == absent) continue;
+        if (runs.empty() || runs.back().first + runs.back().count != disk) runs.push_back({disk, 0});
+        ++runs.back().count;
+        residentIndex[disk] = residentCount++;
+    }
+    for (uint32_t n = firstActiveNode; n < nodes.size(); ++n)
+        nodes[n].dataIndex = residentIndex[nodes[n].dataIndex];
+    return runs;
+}
+
 uint2 outputSizeForPreset(uint32_t preset)
 {
     return preset == 0 ? uint2(1920, 1080) : uint2(preset);
@@ -230,7 +281,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         if (mpInspector) mpInspector->reset();
         try
         {
-        GridData& gd = VoxelizationBase::GlobalGridData;
+        GridData gd{};
 
         std::ifstream f;
         f.open(filePaths[selectedFile], std::ios::binary | std::ios::ate);
@@ -246,14 +297,15 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         size_t offset = 0;
 
         // Read GridData header
-        tryRead(f, offset, sizeof(GridData), &gd, fileSize);
+        readFileRange(f, offset, sizeof(GridData), &gd, fileSize);
 
         // Read octree header
         uint32_t maxDepth = 0;
-        tryRead(f, offset, sizeof(uint32_t), &maxDepth, fileSize);
+        readFileRange(f, offset, sizeof(uint32_t), &maxDepth, fileSize);
+        FALCOR_CHECK(maxDepth <= 23, "Octree exceeds the ray traversal's maximum depth.");
 
         std::vector<uint32_t> nodeCounts(maxDepth + 1);
-        tryRead(f, offset, (maxDepth + 1) * sizeof(uint32_t), nodeCounts.data(), fileSize);
+        readFileRange(f, offset, nodeCounts.size() * sizeof(uint32_t), nodeCounts.data(), fileSize);
 
         std::vector<uint32_t> levelStart(nodeCounts.size() + 1, 0);
         for (size_t i = 0; i < nodeCounts.size(); ++i)
@@ -267,149 +319,66 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         // back to the old SH/legacy layout because VoxelData has changed.
         VoxelizationMetadata::Metadata metadata;
         const auto& binaryPath = filePaths[selectedFile];
-        if (VoxelizationMetadata::read(binaryPath, metadata) &&
-            metadata.version == VoxelizationMetadata::kCurrentVersion &&
+        FALCOR_CHECK(VoxelizationMetadata::read(binaryPath, metadata) &&
             metadata.projectionEncoding == "octahedral" &&
             metadata.projectionResolution == OCTA_RES &&
             metadata.maxDepth == maxDepth &&
-            (metadata.totalNodes == 0 || metadata.totalNodes == totalNodes))
-        {
-            mHasVoxelMetadata = true;
-            mVoxelFormatVersion = metadata.version;
-            mVoxelLodMode = metadata.lodMode;
-            mVoxelProducer = metadata.producer;
-            mAvailableLODLevels = std::min(metadata.generatedLodLevels, maxDepth);
-            std::cout << "Voxel metadata: version=" << mVoxelFormatVersion
-                      << ", producer=" << mVoxelProducer
-                      << ", lodMode=" << mVoxelLodMode
-                      << ", availableLODLevels=" << mAvailableLODLevels << std::endl;
-        }
-        else
-        {
-            mHasVoxelMetadata = false;
-            mVoxelFormatVersion = 0;
-            mVoxelLodMode.clear();
-            mVoxelProducer.clear();
-            mAvailableLODLevels = 0;
-            mExtensionStatus = "Voxel metadata is missing, not Octahedral, or does not match the binary: " +
-                VoxelizationMetadata::sidecarPath(binaryPath).string() + ". Refusing to load the voxel file.";
-            std::cerr << mExtensionStatus << std::endl;
-            f.close();
-            return;
-        }
+            metadata.generatedLodLevels <= maxDepth &&
+            (metadata.totalNodes == 0 || metadata.totalNodes == totalNodes),
+            "Missing, incompatible or mismatched voxel metadata: {}", VoxelizationMetadata::sidecarPath(binaryPath).string());
 
-        std::cout << "Octree: maxDepth=" << maxDepth << ", totalNodes=" << totalNodes;
-
-        // Read all octree nodes
+        const bool compact = metadata.version != VoxelizationMetadata::kDenseVersion;
+        const uint32_t availableLODs = metadata.generatedLodLevels;
+        const uint32_t firstStoredNode = compact ? levelStart[maxDepth - availableLODs] : 0;
+        FALCOR_CHECK(gd.solidVoxelCount <= UINT32_MAX &&
+                     (!compact || gd.solidVoxelCount == totalNodes - firstStoredNode), "Invalid voxel payload count.");
+        const auto fileRecords = static_cast<uint32_t>(gd.solidVoxelCount);
+        FALCOR_CHECK((totalNodes == 0 || nodeCounts.front() == 1) &&
+                     fileSize - offset == size_t(totalNodes) * sizeof(OctreeNode) + size_t(fileRecords) * sizeof(VoxelData),
+                     "Octree and payload sizes do not match the voxel file.");
         std::vector<OctreeNode> octreeNodes(totalNodes);
-        tryRead(f, offset, totalNodes * sizeof(OctreeNode), octreeNodes.data(), fileSize);
+        readFileRange(f, offset, octreeNodes.size() * sizeof(OctreeNode), octreeNodes.data(), fileSize);
+        const size_t payloadOffset = offset;
 
-        // Debug: verify octree dataIndex bounds
-        {
-            uint32_t badIdx = 0, maxDI = 0, minDI = 0xFFFFFFFF;
-            uint32_t leafCount = 0, internalCount = 0;
-            for (uint32_t lvl = 0; lvl <= maxDepth; lvl++)
-            {
-                uint32_t lvlBad = 0;
-                for (uint32_t n = levelStart[lvl]; n < levelStart[lvl + 1]; n++)
-                {
-                    auto& node = octreeNodes[n];
-                    bool isLeaf = (lvl == maxDepth) || (node.childMask == 0);
-                    if (isLeaf)
-                    {
-                        leafCount++;
-                        if (node.dataIndex > maxDI) maxDI = node.dataIndex;
-                        if (node.dataIndex < minDI) minDI = node.dataIndex;
-                        if (node.dataIndex >= gd.solidVoxelCount)
-                        {
-                            lvlBad++;
-                            if (badIdx < 5)
-                                std::cout << "  OOB leaf at lvl=" << lvl << " node=" << n
-                                          << " dataIndex=" << node.dataIndex
-                                          << " (max=" << gd.solidVoxelCount - 1 << ")" << std::endl;
-                        }
-                    }
-                    else
-                    {
-                        internalCount++;
-                    }
-                }
-                badIdx += lvlBad;
-                if (lvlBad > 0)
-                    std::cout << "  Level " << lvl << ": " << lvlBad << " OOB leaves" << std::endl;
-            }
-            std::cout << "Octree: leaves=" << leafCount << " internal=" << internalCount
-                      << " dataIndex range=[" << minDI << ", " << maxDI << "]"
-                      << " validRange=[0, " << gd.solidVoxelCount - 1 << "]"
-                      << " totalOOB=" << badIdx << std::endl;
-        }
-
-        // Read VoxelData
-        std::vector<VoxelData> voxelData(gd.solidVoxelCount);
-        tryRead(f, offset, gd.solidVoxelCount * sizeof(VoxelData), voxelData.data(), fileSize);
-
-        float maxArea = 0, minArea = FLT_MAX;
-        uint zeroAreaCount = 0;
-        for (auto& vd : voxelData)
-        {
-            float a = vd.ABSDF.area;
-            maxArea = max(maxArea, a);
-            minArea = min(minArea, a);
-            if (a <= 0) zeroAreaCount++;
-        }
-        std::cout << "VoxelData area: min=" << minArea << " max=" << maxArea
-                  << " zeroCount=" << zeroAreaCount << "/" << voxelData.size() << std::endl;
-
-        f.close();
-
-        std::cout << ", solidVoxels=" << gd.solidVoxelCount << std::endl;
-        for (uint32_t i = 0; i <= maxDepth; i++)
-            std::cout << "  Level " << i << ": " << nodeCounts[i] << " nodes" << std::endl;
-
-        mVisibleMaterialActive = false;
-        mVisibilityMasksAvailable = false;
-        mVisibleLODLevels = 0;
-        mExtensionStatus.clear();
+        uint32_t visibleLODs = 0;
         std::unique_ptr<VisibleMaterialFile::Reader> visibleReader;
         std::unique_ptr<VisibilityMaskFile::Reader> maskReader;
-        std::vector<uint8_t> requiredVisibleNodes;
+        uint32_t firstActiveNode = levelStart[maxDepth - availableLODs];
         if (mUseVisibleMaterial)
         {
             const auto fingerprint = VisibleMaterialFile::fingerprint(binaryPath.string());
             visibleReader = std::make_unique<VisibleMaterialFile::Reader>(
-                binaryPath.string() + ".vmat", gd.solidVoxelCount, maxDepth, fingerprint);
-            mVisibleLODLevels = std::min(mAvailableLODLevels, visibleReader->header.lodLevels);
+                binaryPath.string() + ".vmat", maxDepth, fingerprint);
+            FALCOR_CHECK(!compact || visibleReader->header.lodLevels <= availableLODs, "Visible LODs exceed stored geometry.");
+            visibleLODs = std::min(availableLODs, visibleReader->header.lodLevels);
+            firstActiveNode = levelStart[maxDepth - visibleLODs];
+            const uint32_t visibleRecords = compact ? totalNodes - firstActiveNode : fileRecords;
+            FALCOR_CHECK(visibleReader->header.nodeCount == visibleRecords, "Mismatched visible-material record count.");
             if (visibleReader->header.maskBytes)
             {
                 visibleReader->validateMasks(binaryPath.string() + ".vbm");
-                maskReader = std::make_unique<VisibilityMaskFile::Reader>(binaryPath.string() + ".vbm", gd.solidVoxelCount, fingerprint);
-                mVisibilityMasksAvailable = true;
+                maskReader = std::make_unique<VisibilityMaskFile::Reader>(binaryPath.string() + ".vbm", visibleRecords, fingerprint);
             }
-            requiredVisibleNodes.resize(gd.solidVoxelCount, 0);
-            uint32_t first = 0;
-            for (uint32_t level = 0; level <= maxDepth; ++level)
-            {
-                for (uint32_t n = first; n < first + nodeCounts[level]; ++n)
-                {
-                    FALCOR_CHECK(octreeNodes[n].dataIndex < gd.solidVoxelCount, "Invalid extension node index.");
-                    if (level >= maxDepth - mVisibleLODLevels)
-                        requiredVisibleNodes[octreeNodes[n].dataIndex] = 1;
-                }
-                first += nodeCounts[level];
-            }
-            mExtensionStatus = mVisibilityMasksAvailable ? "Visible material + paired masks" : "Visible material; no masks (Q=1)";
         }
 
+        const auto payloadRuns = remapPayloads(octreeNodes, compact, fileRecords, firstStoredNode, firstActiveNode);
+        uint32_t totalVoxels = 0;
+        for (const auto& run : payloadRuns) totalVoxels += run.count;
+        std::cout << "Octree: maxDepth=" << maxDepth << ", totalNodes=" << totalNodes
+                  << ", filePayloads=" << fileRecords << ", residentPayloads=" << totalVoxels << std::endl;
+
         // Create GPU buffer for octree nodes
+        // Fully clipped scenes still traverse an empty root and return the background.
+        const OctreeNode emptyRoot{};
         auto pOctreeBuffer = mpDevice->createStructuredBuffer(
-            sizeof(OctreeNode), totalNodes, ResourceBindFlags::ShaderResource
+            sizeof(OctreeNode), std::max(1u, totalNodes), ResourceBindFlags::ShaderResource,
+            MemoryType::DeviceLocal, totalNodes ? octreeNodes.data() : &emptyRoot
         );
-        pOctreeBuffer->setBlob(octreeNodes.data(), 0, totalNodes * sizeof(OctreeNode));
 
         ref<Buffer> leafBrickBuffer;
         if (mUseTransmissionBricks)
         {
-            const auto bricks = buildLeafBricks(octreeNodes, levelStart, gd.solidVoxelCount);
+            const auto bricks = buildLeafBricks(octreeNodes, levelStart, totalVoxels);
             if (!bricks.empty())
             {
                 leafBrickBuffer = mpDevice->createStructuredBuffer(sizeof(uint3), static_cast<uint32_t>(bricks.size()),
@@ -423,7 +392,6 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         // Split data across buffers to avoid D3D12 i32 offset overflow:
         // structured buffer byte offset = elementIndex * stride.
         // The maximum element count is derived from the current TEBSDF size.
-        const uint32_t totalVoxels = gd.solidVoxelCount;
         const size_t materialStride = visibleReader ? sizeof(VisibleTEBSDF) : sizeof(TEBSDF);
         const size_t maxElemsPerBuffer = kRayMarchingBufferByteLimit / materialStride;
         FALCOR_CHECK(maxElemsPerBuffer > 0, "TEBSDF is larger than the ray-marching buffer limit.");
@@ -435,12 +403,10 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         const uint32_t splitCount = static_cast<uint32_t>(splitCount64);
 
         std::vector<uint32_t> counts(splitCount, 0);
-        std::vector<uint32_t> bases(splitCount, 0);
         std::vector<uint32_t> splits(splitCount, 0);
         size_t globalBase = 0;
         for (uint32_t b = 0; b < splitCount; ++b)
         {
-            bases[b] = static_cast<uint32_t>(globalBase);
             const size_t count = std::min(maxElemsPerBuffer, size_t(totalVoxels) - globalBase);
             counts[b] = static_cast<uint32_t>(count);
             globalBase += count;
@@ -470,63 +436,70 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         std::vector<ref<Buffer>> pBuffers(splitCount);
         std::vector<ref<Buffer>> maskBuffers(visibleReader ? splitCount : 0);
 
+        size_t runIndex = 0;
+        uint32_t usedInRun = 0;
         for (uint32_t b = 0; b < splitCount; ++b)
         {
-            if (counts[b] == 0)
-                continue;
+            // D3D12 needs a bindable resource even when clipping left this mode with zero payloads.
+            const uint32_t allocated = std::max(1u, counts[b]);
+            std::vector<TEBSDF> gbChunk(visibleReader ? 0 : allocated);
+            std::vector<VisibleTEBSDF> visibleChunk(visibleReader ? allocated : 0);
+            std::vector<Ellipsoid> pChunk(allocated);
+            std::vector<VisibilityMask::Data> maskChunk(maskReader ? allocated : 0);
+            // Sidecars in a compact bake start at the first visible LOD, which
+            // may be finer than the first geometry LOD for approximate bakes.
+            const uint32_t visibleBase = compact ? firstActiveNode - firstStoredNode : 0;
+            for (uint32_t dst = 0; dst < counts[b];)
+            {
+                const auto& run = payloadRuns[runIndex];
+                const uint32_t disk = run.first + usedInRun;
+                const uint32_t count = std::min(counts[b] - dst, run.count - usedInRun);
+                std::vector<VoxelData> voxelData(count);
+                size_t readOffset = payloadOffset + size_t(disk) * sizeof(VoxelData);
+                readFileRange(f, readOffset, size_t(count) * sizeof(VoxelData), voxelData.data(), fileSize);
+                if (visibleReader)
+                {
+                    const auto records = visibleReader->read(disk - visibleBase, count);
+                    if (maskReader)
+                    {
+                        auto masks = maskReader->read(disk - visibleBase, count);
+                        std::copy(masks.begin(), masks.end(), maskChunk.begin() + dst);
+                    }
+                    for (uint32_t j = 0; j < count; ++j)
+                    {
+                        FALCOR_CHECK(records[j].baked, "Visible material missing for a rendered LOD.");
+                        if (maskReader)
+                            FALCOR_CHECK(maskChunk[dst + j].sourceLobes() == records[j].sourceLobes(), "Mask/material lobe order mismatch.");
+                        visibleChunk[dst + j] = convertVisibleMaterial(voxelData[j], records[j]);
+                    }
+                }
+                else
+                    std::transform(std::execution::par_unseq, voxelData.begin(), voxelData.end(), gbChunk.begin() + dst, convertVoxelData);
+                std::transform(std::execution::par_unseq, voxelData.begin(), voxelData.end(), pChunk.begin() + dst,
+                    [](const VoxelData& data) { return data.ellipsoid; });
 
-            std::vector<TEBSDF> gbChunk(visibleReader ? 0 : counts[b]);
-            std::vector<VisibleTEBSDF> visibleChunk;
-            std::vector<Ellipsoid> pChunk(counts[b]);
-
-            // Conversion is pure/read-only with respect to voxelData, so let
-            // the standard parallel algorithm use the CPU worker threads.
-            // GPU resource creation and setBlob() stay on this render thread.
-            const auto sourceBegin = voxelData.begin() + bases[b];
-            const auto sourceEnd = sourceBegin + counts[b];
+                dst += count;
+                usedInRun += count;
+                if (usedInRun == run.count) { ++runIndex; usedInRun = 0; }
+            }
             if (visibleReader)
             {
-                const auto records = visibleReader->read(bases[b], counts[b]);
-                const auto maskChunk = maskReader ? maskReader->read(bases[b], counts[b]) : std::vector<VisibilityMask::Data>{};
-                visibleChunk.resize(counts[b]);
-                for (uint32_t j = 0; j < counts[b]; ++j)
-                {
-                    const uint32_t index = bases[b] + j;
-                    FALCOR_CHECK(!requiredVisibleNodes[index] || records[j].baked, "Visible material missing for a rendered LOD.");
-                    if (mVisibilityMasksAvailable)
-                        FALCOR_CHECK(maskChunk[j].sourceLobes() == records[j].sourceLobes(), "Mask/material lobe order mismatch.");
-                    visibleChunk[j] = convertVisibleMaterial(voxelData[index], records[j]);
-                }
                 // Keep an explicit zero record bound when no mask was baked.
                 maskBuffers[b] = mpDevice->createStructuredBuffer(sizeof(uint32_t),
-                    mVisibilityMasksAvailable ? counts[b] * VisibilityMask::WordsPerRecord : VisibilityMask::WordsPerRecord,
+                    (maskReader ? allocated : 1u) * VisibilityMask::WordsPerRecord,
                     ResourceBindFlags::ShaderResource);
                 const VisibilityMask::Data empty{};
-                maskBuffers[b]->setBlob(mVisibilityMasksAvailable ? maskChunk.data() : &empty, 0,
-                    (mVisibilityMasksAvailable ? size_t(counts[b]) : 1) * sizeof(empty));
+                maskBuffers[b]->setBlob(maskReader ? maskChunk.data() : &empty, 0,
+                    (maskReader ? size_t(allocated) : 1) * sizeof(empty));
             }
-            else std::transform(
-                std::execution::par_unseq,
-                sourceBegin,
-                sourceEnd,
-                gbChunk.begin(),
-                [](const VoxelData& data) { return convertVoxelData(data); }
-            );
-            std::transform(
-                std::execution::par_unseq,
-                sourceBegin,
-                sourceEnd,
-                pChunk.begin(),
-                [](const VoxelData& data) { return data.ellipsoid; }
-            );
 
             gBuffers[b] = mpDevice->createStructuredBuffer(
-                materialStride, counts[b],
+                materialStride, allocated,
                 ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
                 MemoryType::DeviceLocal
             );
             pBuffers[b] = mpDevice->createStructuredBuffer(
-                sizeof(Ellipsoid), counts[b],
+                sizeof(Ellipsoid), allocated,
                 ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
                 MemoryType::DeviceLocal
             );
@@ -538,14 +511,23 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
                       << std::endl;
             if (gBuffers[b])
                 gBuffers[b]->setBlob(visibleReader ? static_cast<const void*>(visibleChunk.data()) : gbChunk.data(),
-                    0, size_t(counts[b]) * materialStride);
+                    0, size_t(allocated) * materialStride);
             if (pBuffers[b])
-                pBuffers[b]->setBlob(pChunk.data(), 0, size_t(counts[b]) * sizeof(Ellipsoid));
+                pBuffers[b]->setBlob(pChunk.data(), 0, size_t(allocated) * sizeof(Ellipsoid));
         }
 
         // Flush the uploads before Step 2 reads the buffers.
         pRenderContext->submit(true);
 
+        gridData = gd;
+        mHasVoxelMetadata = true;
+        mVoxelFormatVersion = metadata.version;
+        mVoxelLodMode = std::move(metadata.lodMode);
+        mVoxelProducer = std::move(metadata.producer);
+        mAvailableLODLevels = availableLODs;
+        mVisibleLODLevels = visibleLODs;
+        mVisibilityMasksAvailable = maskReader != nullptr;
+        mExtensionStatus = visibleReader ? (maskReader ? "Visible material + paired masks" : "Visible material; no masks (Q=1)") : "";
         mGBuffers = std::move(gBuffers);
         mPBuffers = std::move(pBuffers);
         mVisibilityMaskBuffers = std::move(maskBuffers);
@@ -859,8 +841,12 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
     widget.text("Voxel Size: " + ToString(gridData.voxelSize));
     widget.text("Voxel Count: " + ToString((int3)gridData.voxelCount));
     widget.text("Grid Min: " + ToString(gridData.gridMin));
-    widget.text("Solid Voxel Count: " + std::to_string(gridData.solidVoxelCount));
-    widget.text("Solid Rate: " + std::to_string(gridData.solidVoxelCount / (float)gridData.totalVoxelCount()));
+    if (!mOctreeNodeCounts.empty())
+    {
+        widget.text("Occupied Leaf Count: " + std::to_string(mOctreeNodeCounts.back()));
+        widget.text("Leaf Occupancy: " + std::to_string(mOctreeNodeCounts.back() / (float)gridData.totalVoxelCount()));
+        widget.text("Resident Payload Count: " + std::to_string(mGBufferSplits.back()));
+    }
     widget.text("Ray-Marching Buffer Count: " + std::to_string(mBufferCount));
     if (!mExtensionStatus.empty()) widget.text(mExtensionStatus);
     if (mVisibleMaterialActive)
@@ -1056,15 +1042,10 @@ bool RayMarchingPass::onMouseEvent(const MouseEvent& mouseEvent)
     return false;
 }
 
-bool RayMarchingPass::tryRead(std::ifstream& f, size_t& offset, size_t bytes, void* dst, size_t fileSize)
+void RayMarchingPass::readFileRange(std::ifstream& f, size_t& offset, size_t bytes, void* dst, size_t fileSize)
 {
-    if (offset + bytes > fileSize)
-        return false;
-    if (dst)
-    {
-        f.seekg(offset, std::ios::beg);
-        f.read(reinterpret_cast<char*>(dst), bytes);
-    }
+    FALCOR_CHECK(offset <= fileSize && bytes <= fileSize - offset, "Truncated voxel file.");
+    f.seekg(offset, std::ios::beg);
+    FALCOR_CHECK(f.read(reinterpret_cast<char*>(dst), bytes), "Cannot read voxel file.");
     offset += bytes;
-    return true;
 }
