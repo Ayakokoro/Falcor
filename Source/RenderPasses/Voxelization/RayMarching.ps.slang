@@ -739,21 +739,17 @@ float3 debugShading(HitResult hit, float3 v)
     return valueToColor(result);
 }
 
-float3 shading(uint offset, float3 l, float3 v, float3 h, float3 lightColor)
+bool sampleNullEvent(float coverage, inout UniformSampleGenerator sg, out float u)
 {
-    RayMarchingBSDF BSDF = loadGBuffer(offset);
-    BSDF.updateCoverage(v, transmittanceThreshold, coverageBlend);
-#if USE_VISIBLE_MATERIAL
-    return lightColor * BSDF.coverage * evalVisibleSurface(BSDF, offset, l, v, h);
-#else
-    return lightColor * BSDF.eval(l, v, h);
-#endif
+    u = 0.0f;
+    if (coverage >= 1.0f) return false;
+    u = Next(sg);
+    return u >= coverage;
 }
 
-float3 shadingDirect(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
+// Called only for a sampled surface. Its selection probability already accounts for C(v).
+float3 shadingDirect(HitResult hit, RayMarchingBSDF BSDF, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
 {
-    uint offset = hit.gbIndex;
-    RayMarchingBSDF BSDF = loadGBuffer(offset);
     float3 posW = gridMin + hit.cell * voxelSize;
     LightSample ls = {};
     bool valid = sampleLight(posW, v, BSDF, sg, ls);
@@ -769,9 +765,13 @@ float3 shadingDirect(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
 #endif
     float visibility = calcLightVisibility(hit, ls.l, mainNormal, ls.distance / voxelSize.x, cone, shadowSg);
 
-    if (visibility > 0)
-        return visibility * shading(offset, ls.l, v, ls.h, ls.lightColor) / ls.pdf;
-    return 0;
+    if (visibility <= 0) return 0;
+#if USE_VISIBLE_MATERIAL
+    float3 surface = evalVisibleSurface(BSDF, hit.gbIndex, ls.l, v, ls.h);
+#else
+    float3 surface = BSDF.surface.eval(ls.l, v, ls.h) * BSDF.calcInternalVisibility(ls.l);
+#endif
+    return visibility * (ls.lightColor * surface) / ls.pdf;
 }
 
 #if USE_VISIBLE_MATERIAL
@@ -792,18 +792,8 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         RayMarchingBSDF BSDF = loadGBuffer(offset);
         BSDF.updateCoverage(v, transmittanceThreshold, coverageBlend);
 
-        // Expected direct surface contribution: shadingDirect already includes C(v).
-        radiance += throughput * shadingDirect(hit, v, sg, cone, shadowSg);
-
-        // Classify the coverage event explicitly. h == 0 can also mean an invalid
-        // surface sample, so it must not be used to identify null transmission.
-        bool passThrough = false;
-        float coverageSample = 0.0f;
-        if (BSDF.coverage < 1.0f)
-        {
-            coverageSample = Next(sg);
-            passThrough = coverageSample >= BSDF.coverage;
-        }
+        float coverageSample;
+        bool passThrough = sampleNullEvent(BSDF.coverage, sg, coverageSample);
 
         float3 l, h;
         RayCone nextCone = cone;
@@ -818,7 +808,6 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
                 // surviving paths keep the same light and BSDF samples.
                 if (coverageSample - BSDF.coverage >= transmissionRouletteSurvival * (1.0f - BSDF.coverage))
                     break;
-                // The current hit's direct light is already in radiance.
                 throughput /= transmissionRouletteSurvival;
             }
 #endif
@@ -829,8 +818,13 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         }
         else
         {
-            // Test the reflection budget only after selecting the event: even
-            // MAX_BOUNCE == 0 must allow null rays to reach the next surface.
+#if USE_EMISSIVE_LIGHTS
+            float3 emission;
+            if (reflectionCount == 0 && checkHitEmissive(gridMin + hit.cell * voxelSize, voxelSize.x, emission))
+                return radiance + throughput * emission;
+#endif
+            radiance += throughput * shadingDirect(hit, BSDF, v, sg, cone, shadowSg);
+            // The last allowed surface still receives direct light.
             if (reflectionCount >= MAX_BOUNCE)
                 break;
 
@@ -881,25 +875,55 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
 }
 
 #else
+float3 shading(uint offset, float3 l, float3 v, float3 h, float3 lightColor)
+{
+    RayMarchingBSDF BSDF = loadGBuffer(offset);
+    BSDF.updateCoverage(v, transmittanceThreshold, coverageBlend);
+    return lightColor * BSDF.eval(l, v, h);
+}
+
 float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
 {
     HitResult[MAX_BOUNCE + 1] hits;
     float3[MAX_BOUNCE + 1] ls;
     float3[MAX_BOUNCE + 1] hs;
     float[MAX_BOUNCE + 1] pdfs;
+    bool[MAX_BOUNCE + 1] surfaceEvents;
     uint bounce = MAX_BOUNCE;
     uint shadingPointCount = bounce + 1;
     uint reflectionCount = 0;
     hits[0] = hit;
     bool leaveGrid = false;
+#if USE_EMISSIVE_LIGHTS
+    float3 cameraEmission = 0;
+    bool hitCameraEmitter = false;
+#endif
 
-    for (int i = 0; i < bounce; i++)
+    for (int i = 0; i <= bounce; i++)
     {
         uint offset = hits[i].gbIndex;
         RayMarchingBSDF BSDF = loadGBuffer(offset);
         float3 currentV = i == 0 ? v : -ls[i - 1];
         BSDF.updateCoverage(currentV, transmittanceThreshold, coverageBlend);
-        VoxelScatterSample scatter = BSDF.sample(currentV, ls[i], hs[i], sg);
+        float eventSample;
+        bool straightThrough = sampleNullEvent(BSDF.coverage, sg, eventSample);
+        surfaceEvents[i] = !straightThrough;
+#if USE_EMISSIVE_LIGHTS
+        if (!straightThrough && reflectionCount == 0 &&
+            checkHitEmissive(gridMin + hits[i].cell * voxelSize, voxelSize.x, cameraEmission))
+        {
+            hitCameraEmitter = true;
+            shadingPointCount = i + 1;
+            break;
+        }
+#endif
+        if (i == bounce) break;
+
+        VoxelScatterSample scatter;
+        if (straightThrough)
+            scatter = BSDF.delta.sample(currentV, ls[i], hs[i], sg);
+        else
+            scatter = BSDF.surface.sample(currentV, ls[i], hs[i], sg);
 
         pdfs[i] = BSDF.evalPdf(ls[i], currentV, hs[i]);
         if (pdfs[i] <= 0)
@@ -909,10 +933,10 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         }
         pdfs[i] = max(pdfs[i], minPdf);
 
-        bool straightThrough = scatter.kind == VoxelScatterKind::Null;
-        if (reflectionLodMode == 1u && !straightThrough && scatter.kind != VoxelScatterKind::Invalid)
+        if (!straightThrough && scatter.kind != VoxelScatterKind::Invalid)
         {
-            cone.tanHalfAngle = reflectedConeSlope(cone.tanHalfAngle, scatter, reflectionCount);
+            if (reflectionLodMode == 1u)
+                cone.tanHalfAngle = reflectedConeSlope(cone.tanHalfAngle, scatter, reflectionCount);
             reflectionCount++;
         }
         hits[i + 1] = traceNextSurface(hits[i], ls[i], cone, straightThrough);
@@ -929,12 +953,20 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
     float3 reflectLights[MAX_BOUNCE + 1];
     for (int i = shadingPointCount - 1; i >= 0; i--)
     {
+#if USE_EMISSIVE_LIGHTS
+        if (hitCameraEmitter && i == shadingPointCount - 1)
+        {
+            reflectLights[i] = cameraEmission;
+            continue;
+        }
+#endif
         reflectLights[i] = 0;
         HitResult currentHit = hits[i];
         uint currentOffset = currentHit.gbIndex;
         float3 currentV = i == 0 ? v : -ls[i - 1];
 
-        reflectLights[i] += shadingDirect(currentHit, currentV, sg, cone, shadowSg);
+        if (surfaceEvents[i])
+            reflectLights[i] += shadingDirect(currentHit, loadGBuffer(currentOffset), currentV, sg, cone, shadowSg);
         if (i == shadingPointCount - 1)
         {
 #if USE_ENV_MAP
@@ -1088,16 +1120,6 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
         switch (drawMode)
         {
         case ABSDFDrawMode::Default:
-#if USE_EMISSIVE_LIGHTS
-        {
-            float3 posW = gridMin + hit.cell * voxelSize;
-            if (checkHitEmissive(posW, voxelSize.x, color))
-            {
-                psOut.color = float4(color, 1);
-                return psOut;
-            }
-        }
-#endif
             // The primary LOD query starts at grid entry. Reflections need the
             // complete incoming radius at the actual first hit inside the grid.
             if (reflectionLodMode == 1u)

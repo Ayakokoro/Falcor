@@ -144,7 +144,9 @@ createPass("RayMarchingPass", {
 保持 **Check Ellipsoid** 开启并关闭 **Check Coverage**，即可查看完全不透明的椭球轮廓。导出像素覆盖率时固定相机，将 `RayMarchingPass.color` 直接接到 `AccumulatePass.input`，累积子像素采样后将 `AccumulatePass.output` 保存为线性 EXR。
 `RayMarchingPass` 默认输出 1920 × 1080，创建时传入 `{"outputResolution": 512}` 即可按 512 × 512 原生渲染。
 
-**Check Coverage** 默认开启，直接光照（含环境光）使用随机透过阴影，即使 **Max Bounce** 为 0 也会查询。每条阴影射线抽取一个独立随机数，沿途累计遮挡率，首次超过它时判定遮挡。多个样本的平均可见性收敛到 `∏(1 − cᵢ)`，其中 `cᵢ` 沿用前向着色的方向覆盖率、**Coverage Blend** 和透过阈值。关闭 **Check Coverage** 后，第一个命中的代理即完全遮光。两种材质模式均可直接使用已有烘焙。
+**Check Coverage** 默认开启。材质着色先按观察方向的覆盖率 `C` 抽取事件。以概率 `C` 命中表面时，采样直接光照并查询阴影，表面贡献由这次抽签计入覆盖率。以概率 `1 − C` 直穿时，跳过光照采样与阴影查询。可见材质在 **Max Bounce** 为 0 时也能沿空隙直穿，最终命中的表面仍接收直接光照。
+
+直接光照（含环境光）使用随机透过阴影。每条阴影射线抽取一个独立随机数，沿途累计遮挡率，首次超过它时判定遮挡。多个样本的平均可见性收敛到 `∏(1 − cᵢ)`，其中 `cᵢ` 沿用前向着色的方向覆盖率、**Coverage Blend** 和透过阈值。关闭 **Check Coverage** 后，第一个命中的代理即完全遮光。两种材质模式均可直接使用已有烘焙。
 
 **Reflection LOD** 默认选 **Inherit hit LOD**，后续射线继承命中节点的层级。选 **Material ray cone** 可按真实反射射线沿途的足迹选择已烘焙的层级。单击 **Material spread scale** 输入非负倍率，按 Enter 应用。脚本可传入 `{"reflectionLodMode": 1, "materialSpreadScale": 1.0, "maxBounce": 3}`。相机仍按像素足迹选层，随机直穿和阴影查询继承出发节点的层级。
 
@@ -157,7 +159,7 @@ createPass("RayMarchingPass", {
 此选项默认关闭。Greasewood 的 512³ 烘焙在 RTX 5090、1080p 下，固定帧 313,704 次直穿的 GPU 增量耗时从 1.08 ms 增至 1.28 ms。
 
 可见材质的直穿路径支持俄罗斯轮盘赌。在 `RayMarchingPass` 中设置 `"transmissionRoulette": True`，或勾选 **Russian roulette for straight-through rays** 即可启用。默认关闭，界面调整会在渲染时生效。
-默认在同一方向的第 5 次连续直穿之前只抽一次，存活率为 0.75。路径存活后，后续光照贡献乘以 `1 / 0.75`，当前命中点已经累积的直接光保持原权重。发生反射后重新计算连续直穿次数。
+默认在抽到同一方向的第 5 次连续直穿时做一次轮盘赌，存活率为 0.75。存活路径以 `1 / 0.75` 的权重继续追踪后续表面或背景。发生反射后重新计算连续直穿次数。
 可用 `transmissionRouletteStart` 调整触发次数（1 到 1024），用 `transmissionRouletteSurvival` 调整存活概率（0.01 到 1）。存活率为 1 时与关闭轮盘赌等效。零次反射模式也支持直穿轮盘赌。
 **Max null transmissions** 仍限制整条路径的直穿总数。触发次数超过该上限时，路径会先到达上限。
 
