@@ -35,19 +35,20 @@ struct VisibleLobeBRDF
         return frostBite.eval(l, v, h) + cookTorrence.eval(l, v, h);
     }
 
-    void sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
+    VoxelScatterSample sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
     {
         // 前置条件：dot(v,n)>=0（VisibleSurfaceBRDF::sample 只选择前向 lobe）
         v = worldToLocal(v, t, b, n);
 
-        float uEnergy = Next(sg);
-        if (uEnergy <= specularWeight)
+        bool sampleGGX = Next(sg) <= specularWeight;
+        if (sampleGGX)
             cookTorrence.sample(v, l, h, sg);
         else
             frostBite.sample(v, l, h, sg);
 
         l = localToWorld(l, t, b, n);
         h = localToWorld(h, t, b, n);
+        return {sampleGGX ? VoxelScatterKind::GGX : VoxelScatterKind::Diffuse, frostBite.rough};
     }
 
     float evalPdf(float3 l, float3 v, float3 h)
@@ -166,7 +167,7 @@ struct VisibleSurfaceBRDF
         return sum;
     }
 
-    void sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
+    VoxelScatterSample sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
     {
         float frontSum = frontWeightSum(v);
         if (frontSum <= 0)
@@ -174,11 +175,11 @@ struct VisibleSurfaceBRDF
             // 无前向 lobe（背面视线）：返回无效样本，evalPdf=0
             l = -v;
             h = 0;
-            return;
+            return {VoxelScatterKind::Invalid, 0.0f};
         }
         float uLobe = Next(sg);
         uint index = getRandomFrontLobe(uLobe, v, frontSum);
-        lobes[index].sample(v, l, h, sg);
+        return lobes[index].sample(v, l, h, sg);
     }
 
     // 采样密度：与 sample 一致，前向 lobe 权重按 frontSum 重归一
@@ -299,12 +300,11 @@ struct VisibleTEBSDF
         return saturate(polygonsProjArea / totalProjArea);
     }
 
-    void sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
+    VoxelScatterSample sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
     {
         if (coverage == 1 || Next(sg) <= coverage)
-            surface.sample(v, l, h, sg);
-        else
-            delta.sample(v, l, h, sg);
+            return surface.sample(v, l, h, sg);
+        return delta.sample(v, l, h, sg);
     }
 
     float3 eval(float3 l, float3 v, float3 h)

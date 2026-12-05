@@ -61,6 +61,8 @@ cbuffer CB
     int forcedLOD;      // -1=disabled, 0=finest leaf, N=stop N levels above leaf
     int maxLODLevel;    // cap dynamic LOD stop: -1=no cap, N=never stop coarser than N levels above leaf
     uint availableLODLevels; // generated parent levels; 0 means leaf data only
+    uint reflectionLodMode; // 0: inherit hit LOD, 1: material ray cone
+    float materialSpreadScale;
     uint gbSplits[RAY_MARCHING_BUFFER_COUNT]; // exclusive global end index per buffer
     float coverageBlend; // 0=raw coverage, 1=fill all empty cavity
 #if USE_VISIBLE_MATERIAL
@@ -155,14 +157,23 @@ float3 evalVisibleSurface(RayMarchingBSDF bsdf, uint index, float3 l, float3 v, 
 }
 #endif
 
-// Extract max roughness across all lobes of a RayMarchingBSDF at gbIndex
-float maxRoughness(uint gbIndex)
+float reflectedConeSlope(float incomingSlope, VoxelScatterSample scatter, uint previousReflections)
 {
-    RayMarchingBSDF bsdf = loadGBuffer(gbIndex);
-    float r = 0;
-    for (uint i = 0; i < bsdf.surface.lobeCount; i++)
-        r = max(r, bsdf.surface.lobes[i].frostBite.rough);
-    return r;
+    const float maxHalfAngle = Pi * 0.25f;
+    if (materialSpreadScale == 0.0f) return incomingSlope;
+    float baseHalfAngle = maxHalfAngle; // Diffuse reflection
+    if (scatter.kind == VoxelScatterKind::GGX)
+    {
+        // GGX tangent-plane variance (Akenine-Moller et al., JCGT 2021, section 4).
+        // sigma is the later-bounce full-angle increment. Bound the half-angle
+        // before applying the multiplier so rough materials remain adjustable.
+        float alpha = scatter.roughness * scatter.roughness;
+        float alpha2 = alpha * alpha;
+        float variance = 0.5f * alpha2 / max(1.0f - alpha2, 1e-4f);
+        baseHalfAngle = min(0.5f * sqrt(variance), maxHalfAngle);
+    }
+    float depthScale = previousReflections == 0 ? 0.25f : 1.0f;
+    return tan(min(maxHalfAngle, atan(incomingSlope) + materialSpreadScale * depthScale * baseHalfAngle));
 }
 
 HitResult rayHitTE(Ellipsoid ellipsoid, float3 cell, float3 direction, int3 cellInt, uint gbIndex, uint nodeSize)
@@ -242,6 +253,7 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
 {
     coverage = 0.0f;
     HitResult firstHit = {};
+    const bool adaptiveReflection = fixedLod < 0 && ignoreNodeSize > 0;
     direction = normalizeSafe(direction);
     if (all(direction == float3(0)))
         return { false, int3(from), from, 0, 0, 0.0f, int3(0), 0 };
@@ -257,7 +269,7 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
         // Parallel axes are excluded from the exit test; keep their intermediate values finite.
         float3 reciprocal = 1.0f / select(direction != 0.0f, direction, 1.0f);
 
-        if (ignoreNodeSize == 1)
+        if (ignoreNodeSize == 1 && !adaptiveReflection)
         {
             leave(cell, cellInt, dirs, direction, reciprocal);
         }
@@ -268,6 +280,8 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
             blockMin.x = int(floor(cellFloat.x / float(ignoreNodeSize))) * int(ignoreNodeSize);
             blockMin.y = int(floor(cellFloat.y / float(ignoreNodeSize))) * int(ignoreNodeSize);
             blockMin.z = int(floor(cellFloat.z / float(ignoreNodeSize))) * int(ignoreNodeSize);
+            // The hit position may round onto a neighboring cell at a face.
+            if (adaptiveReflection) blockMin = previousNodeMin;
 
             int3 exitFace;
             exitFace.x = dirs.x > 0 ? blockMin.x + int(ignoreNodeSize) : blockMin.x;
@@ -286,6 +300,7 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
         }
 
         rayOrigin = cell + direction * RAY_BIAS;
+        if (adaptiveReflection && outsideGrid(int3(floor(rayOrigin)))) return firstHit;
     }
 
     // ===== Phase 2: normalize + mirror for negative-direction traversal =====
@@ -310,6 +325,9 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
     if (d.y > 0.0f) { octant_mask ^= 2; bias.y = 3.0f * coef.y - bias.y; }
     if (d.z > 0.0f) { octant_mask ^= 4; bias.z = 3.0f * coef.z - bias.z; }
 
+    int3 mirroredSourceCell = select(d > 0, int(rootSize) - 1 - previousNodeMin, previousNodeMin);
+    float skippedDistance = dot(rayOrigin - from, direction);
+
     // ===== Phase 3: root entry / exit in parametric space =====
     precise float t_min = max(max(2.0f * coef.x - bias.x, 2.0f * coef.y - bias.y), 2.0f * coef.z - bias.z);
     precise float t_max = min(min(1.0f * coef.x - bias.x, 1.0f * coef.y - bias.y), 1.0f * coef.z - bias.z);
@@ -319,7 +337,7 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
 
     // A finite light's distance starts at 'from', before skipping the source node.
     if (maxDistance > 0)
-        t_max = min(t_max, (maxDistance - dot(rayOrigin - from, direction)) / float(rootSize));
+        t_max = min(t_max, (maxDistance - skippedDistance) / float(rootSize));
 
     if (t_min > t_max)
         return { false, int3(0), float3(0), 0, 0, 0.0f, int3(0), 0 };
@@ -447,25 +465,31 @@ HitResult traceOctree(float3 from, float3 direction, float maxDistance, uint ign
 
             bool atFixedLevel = (forcedLOD > 0 && (int)nodeLOD == forcedLOD) || (int)nodeLOD == fixedLod;
 
-            // Dynamic LOD: compare ray-footprint radius with node size.
-            // Only active for primary rays (fixedLod < 0); secondary bounces,
-            // visibility checks, and coverage tests use a fixed LOD level
-            // inherited from the hit point to avoid LOD switching.
-            // Convert parametric t to cell-space distance for the footprint calculation.
-            // Use t_entry (root entry t) instead of t_min so the distance accumulates
-            // across cells — footprint grows monotonically along the ray.
             float worldDist = (tc_max - t_entry) * float(rootSize);
+            bool containsSource = false;
+            if (adaptiveReflection)
+            {
+                // Evaluate reflected footprints at node entry, measured from the
+                // actual scattering point, including the skip out of its node.
+                worldDist = skippedDistance + t_min * float(rootSize);
+                int3 mirroredNodeMin = int3((pos - 1.0f) * float(rootSize));
+                containsSource = nodeSize >= ignoreNodeSize &&
+                    all((mirroredSourceCell & -int(nodeSize)) == mirroredNodeMin);
+                // Descend through source ancestors even when a coarse LOD is
+                // forced; siblings can use the first eligible level below it.
+                atFixedLevel = forcedLOD >= 0 && (int)nodeLOD <= forcedLOD;
+            }
             float footprint = cone.bias + max(worldDist, 0.0f) * cone.tanHalfAngle;
             bool lodLevelOK  = (maxLODLevel < 0) || ((int)nodeLOD <= maxLODLevel);
-            bool dynamicStop = (fixedLod < 0) && lodLevelOK &&
+            bool dynamicStop = (fixedLod < 0) && (!adaptiveReflection || forcedLOD < 0) && lodLevelOK &&
                                (footprint > (float)nodeSize);
 
             // Straight-through rays use a fixed LOD. Intermediate structural
             // nodes can be traversed without fetching their material record.
             bool shouldStop = false;
-            if ((isLeaf || atFixedLevel || dynamicStop) && nodeLOD <= availableLODLevels)
+            if (!containsSource && (isLeaf || atFixedLevel || dynamicStop) && nodeLOD <= availableLODLevels)
                 shouldStop = loadGBuffer(childNode.dataIndex).area > 0.0f;
-            bool forcedStop = atFixedLevel && shouldStop;
+            bool forcedStop = (atFixedLevel && shouldStop) || (containsSource && nodeSize == ignoreNodeSize);
 
             // --- Hit test when a stopping condition is met ---
             if (shouldStop && t_min <= tv_max)
@@ -627,7 +651,8 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
 
 HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool straightThrough)
 {
-    return rayMarching(hit.cell, direction, -1, hit.nodeSize, cone, 0, (int)firstbithigh(hit.nodeSize),
+    int lod = !straightThrough && reflectionLodMode == 1u ? -1 : (int)firstbithigh(hit.nodeSize);
+    return rayMarching(hit.cell, direction, -1, hit.nodeSize, cone, 0, lod,
                        straightThrough ? hit.transmissionParent : 0, hit.nodeMinCell, straightThrough);
 }
 
@@ -809,7 +834,8 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             if (reflectionCount >= MAX_BOUNCE)
                 break;
 
-            BSDF.surface.sample(v, l, h, sg);
+            VoxelScatterSample scatter = BSDF.surface.sample(v, l, h, sg);
+            if (scatter.kind == VoxelScatterKind::Invalid) break;
             float surfacePdf = BSDF.surface.evalPdf(l, v, h);
             if (surfacePdf <= 0.0f)
                 break;
@@ -820,14 +846,12 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             throughput *= evalVisibleSurface(BSDF, offset, l, v, h) / surfacePdf;
             if (all(throughput <= 0.0f))
                 break;
+            if (reflectionLodMode == 1u)
+                nextCone.tanHalfAngle = reflectedConeSlope(cone.tanHalfAngle, scatter, reflectionCount);
             reflectionCount++;
 #if USE_TRANSMISSION_ROULETTE
             consecutiveTransmissions = 0;
 #endif
-
-            float rough = maxRoughness(offset);
-            float spreadTan = tan(min(rough, 0.995f) * 1.57f);
-            nextCone.tanHalfAngle = max(cone.tanHalfAngle, spreadTan);
         }
 
         HitResult nextHit = traceNextSurface(hit, l, nextCone, passThrough);
@@ -845,8 +869,11 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
 
         // No scattering spread for a null event, but its footprint still grows
         // with propagation distance. cone.bias is the radius at the current hit.
-        nextCone.bias += length(nextHit.cell - hit.cell) * nextCone.tanHalfAngle;
-        cone = nextCone;
+        if (reflectionLodMode == 1u)
+        {
+            nextCone.bias += max(dot(nextHit.cell - hit.cell, l), 0.0f) * nextCone.tanHalfAngle;
+            cone = nextCone;
+        }
         hit = nextHit;
         v = -l;
     }
@@ -862,6 +889,7 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
     float[MAX_BOUNCE + 1] pdfs;
     uint bounce = MAX_BOUNCE;
     uint shadingPointCount = bounce + 1;
+    uint reflectionCount = 0;
     hits[0] = hit;
     bool leaveGrid = false;
 
@@ -871,7 +899,7 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         RayMarchingBSDF BSDF = loadGBuffer(offset);
         float3 currentV = i == 0 ? v : -ls[i - 1];
         BSDF.updateCoverage(currentV, transmittanceThreshold, coverageBlend);
-        BSDF.sample(currentV, ls[i], hs[i], sg);
+        VoxelScatterSample scatter = BSDF.sample(currentV, ls[i], hs[i], sg);
 
         pdfs[i] = BSDF.evalPdf(ls[i], currentV, hs[i]);
         if (pdfs[i] <= 0)
@@ -881,19 +909,21 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         }
         pdfs[i] = max(pdfs[i], minPdf);
 
-        // Widen cone based on BSDF roughness before next bounce
-        float rough = maxRoughness(offset);
-        float spreadTan = tan(min(rough, 0.995f) * 1.57f); // rough→[0, ~86°], tan≈14 max
-        RayCone nextCone = { max(cone.tanHalfAngle, spreadTan), cone.bias };
-
-        bool straightThrough = all(hs[i] == 0) && all(ls[i] == -currentV);
-        hits[i + 1] = traceNextSurface(hits[i], ls[i], nextCone, straightThrough);
+        bool straightThrough = scatter.kind == VoxelScatterKind::Null;
+        if (reflectionLodMode == 1u && !straightThrough && scatter.kind != VoxelScatterKind::Invalid)
+        {
+            cone.tanHalfAngle = reflectedConeSlope(cone.tanHalfAngle, scatter, reflectionCount);
+            reflectionCount++;
+        }
+        hits[i + 1] = traceNextSurface(hits[i], ls[i], cone, straightThrough);
         if (!hits[i + 1].hit)
         {
             leaveGrid = true;
             shadingPointCount = i + 1;
             break;
         }
+        if (reflectionLodMode == 1u)
+            cone.bias += max(dot(hits[i + 1].cell - hits[i].cell, ls[i]), 0.0f) * cone.tanHalfAngle;
     }
 
     float3 reflectLights[MAX_BOUNCE + 1];
@@ -1068,6 +1098,10 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
             }
         }
 #endif
+            // The primary LOD query starts at grid entry. Reflections need the
+            // complete incoming radius at the actual first hit inside the grid.
+            if (reflectionLodMode == 1u)
+                primaryCone.bias += max(dot(hit.cell - from, direction), 0.0f) * coneTan;
             color = shadingGlobal(hit, -direction, sg, primaryCone, shadowSg);
             break;
         case ABSDFDrawMode::Coverage:

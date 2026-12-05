@@ -146,6 +146,10 @@ createPass("RayMarchingPass", {
 
 **Check Coverage** 默认开启，直接光照（含环境光）使用随机透过阴影，即使 **Max Bounce** 为 0 也会查询。每条阴影射线抽取一个独立随机数，沿途累计遮挡率，首次超过它时判定遮挡。多个样本的平均可见性收敛到 `∏(1 − cᵢ)`，其中 `cᵢ` 沿用前向着色的方向覆盖率、**Coverage Blend** 和透过阈值。关闭 **Check Coverage** 后，第一个命中的代理即完全遮光。两种材质模式均可直接使用已有烘焙。
 
+**Reflection LOD** 默认选 **Inherit hit LOD**，后续射线继承命中节点的层级。选 **Material ray cone** 可按真实反射射线沿途的足迹选择已烘焙的层级。单击 **Material spread scale** 输入非负倍率，按 Enter 应用。脚本可传入 `{"reflectionLodMode": 1, "materialSpreadScale": 1.0, "maxBounce": 3}`。相机仍按像素足迹选层，随机直穿和阴影查询继承出发节点的层级。
+
+倍率默认 1，只缩放本次反射新增的半角。GGX 使用采到的材质瓣的粗糙度，漫反射使用 45° 参考半角。首次真实反射的增量乘 0.25，后续乘 1，出射半角最高为 45°。倍率 0 保留入射锥角，足迹仍随距离增长。对照原有渲染结果时选择 **Inherit hit LOD**。
+
 要对最细 LOD 的直穿查询启用几何占用位图，可在创建 `RayMarchingPass` 时设置
 `"transmissionBricks": True`，或勾选 **Transmission leaf bricks (apply with Read)** 后点 **Read**。
 加载器从已有烘焙的八叉树底部两层生成 `4×4×4` 块，每块用 8 字节保存 64 个叶格的几何占用位，另用 4 字节保存首个叶格的数据索引。

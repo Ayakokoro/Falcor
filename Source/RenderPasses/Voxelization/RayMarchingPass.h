@@ -65,6 +65,8 @@ private:
     bool mLoadRequested = false; // One attempt per Read click (or explicit script autoLoad).
     int mForcedLOD = -1;  // -1=disabled, 0=finest leaf, 1..N=coarser levels
     int mMaxLODLevel = -1; // -1=no cap, N=never LOD-stop above this level (leaf=0)
+    uint32_t mReflectionLodMode = 0;
+    float mMaterialSpreadScale = 1.f;
     float mCoverageBlend = 0.0f; // 0=raw coverage, 1=fill all empty cavity
     float3 mClearColor;
 

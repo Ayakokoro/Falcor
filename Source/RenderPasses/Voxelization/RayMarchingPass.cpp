@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <execution>
 #include <fstream>
 #include <filesystem>
@@ -22,6 +23,7 @@ const std::string kOutputColor = "color";
 const std::string kBufferCountDefine = "RAY_MARCHING_BUFFER_COUNT";
 constexpr size_t kRayMarchingBufferByteLimit = size_t(1) << 30; // 1 GiB per resource.
 constexpr std::array<uint32_t, 7> kResolutionPresets{0, 32, 64, 128, 256, 512, 1024};
+constexpr uint32_t kMaterialRayCone = 1;
 
 uint2 outputSizeForPreset(uint32_t preset)
 {
@@ -167,6 +169,8 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
         else if (key == "visibleMaterial") mUseVisibleMaterial = value;
         else if (key == "internalVisibilityMode") mInternalVisibilityMode = value;
         else if (key == "maxBounce") mMaxBounce = value;
+        else if (key == "reflectionLodMode") mReflectionLodMode = value;
+        else if (key == "materialSpreadScale") mMaterialSpreadScale = value;
         else if (key == "drawMode") mDrawMode = value;
         else if (key == "outputResolution") mSelectedResolution = value;
         else if (key == "debug") mDebug = value;
@@ -174,6 +178,8 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
     FALCOR_CHECK(std::find(kResolutionPresets.begin(), kResolutionPresets.end(), mSelectedResolution) != kResolutionPresets.end(),
         "outputResolution must be 0 (1920x1080) or a supported square preset: 32, 64, 128, 256, 512, 1024.");
     mOutputResolution = outputSizeForPreset(mSelectedResolution);
+    FALCOR_CHECK(mReflectionLodMode <= kMaterialRayCone, "reflectionLodMode must be 0 (inherit hit LOD) or 1 (material ray cone).");
+    FALCOR_CHECK(std::isfinite(mMaterialSpreadScale) && mMaterialSpreadScale >= 0.f, "materialSpreadScale must be finite and nonnegative.");
     FALCOR_CHECK(mInternalVisibilityMode <= 2, "internalVisibilityMode must be 0, 1 or 2.");
     FALCOR_CHECK(mTransmissionRouletteStart >= 1 && mTransmissionRouletteStart <= 1024, "transmissionRouletteStart must be in [1, 1024].");
     FALCOR_CHECK(mTransmissionRouletteSurvival >= 0.01f && mTransmissionRouletteSurvival <= 1.f, "transmissionRouletteSurvival must be in [0.01, 1].");
@@ -683,7 +689,10 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         cb["tanHalfFovY"] = std::tan(Falcor::focalLengthToFovY(pCamera->getFocalLength(), pCamera->getFrameHeight()) * 0.5f);
         cb["forcedLOD"] = mForcedLOD;
         cb["maxLODLevel"] = mMaxLODLevel;
-        cb["availableLODLevels"] = mVisibleMaterialActive ? mVisibleLODLevels : mAvailableLODLevels;
+        const uint32_t availableLods = mVisibleMaterialActive ? mVisibleLODLevels : mAvailableLODLevels;
+        cb["availableLODLevels"] = availableLods;
+        cb["reflectionLodMode"] = availableLods > 0 ? mReflectionLodMode : 0u;
+        cb["materialSpreadScale"] = mMaterialSpreadScale;
         for (size_t i = 0; i < mGBufferSplits.size(); ++i)
             cb["gbSplits"][i] = mGBufferSplits[i];
         cb["coverageBlend"] = mCoverageBlend;
@@ -939,14 +948,14 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
             mOptionsChanged = true;
         if (mForcedLOD >= 0)
             widget.text("LOD " + std::to_string(mForcedLOD) + ": node size = " +
-                        std::to_string(1 << (maxLOD - mForcedLOD)) + " leaf voxels");
+                        std::to_string(1u << mForcedLOD) + " leaf cells per side");
 
         // Max LOD level cap for dynamic LOD
         if (widget.slider("Max LOD Level", mMaxLODLevel, -1, maxLOD))
             mOptionsChanged = true;
         if (mMaxLODLevel >= 0)
             widget.text("LOD cap at level " + std::to_string(mMaxLODLevel)
-                        + ": node size = " + std::to_string(1 << (maxLOD - mMaxLODLevel)) + " leaf cells");
+                        + ": node size = " + std::to_string(1u << mMaxLODLevel) + " leaf cells per side");
     }
     if (widget.checkbox("Use Emissive Light", mUseEmissiveLight))
         mOptionsChanged = true;
@@ -971,6 +980,24 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         mOptionsChanged = true;
     if (widget.slider("Max Bounce", mMaxBounce, 0u, 10u))
         mOptionsChanged = true;
+    static const Gui::DropdownList reflectionLodModes = {{0, "Inherit hit LOD"}, {kMaterialRayCone, "Material ray cone"}};
+    mOptionsChanged |= widget.dropdown("Reflection LOD", reflectionLodModes, mReflectionLodMode);
+    if (mReflectionLodMode == kMaterialRayCone)
+    {
+        std::string spreadText = fmt::format("{}", mMaterialSpreadScale);
+        if (widget.textbox("Material spread scale", spreadText))
+        {
+            float value;
+            const char* end = spreadText.data() + spreadText.size();
+            const auto [ptr, error] = std::from_chars(spreadText.data(), end, value);
+            if (error == std::errc{} && ptr == end && std::isfinite(value) && value >= 0.f && value != mMaterialSpreadScale)
+            {
+                mMaterialSpreadScale = value;
+                mOptionsChanged = true;
+            }
+        }
+        widget.tooltip("Scales the angle added by each surface reflection. 0 keeps the incoming angle. Press Enter to apply.");
+    }
     if (mDebug && widget.checkbox("Display NDF", mDisplayNDF))
         mOptionsChanged = true;
     if (widget.rgbColor("Clear Color", mClearColor))

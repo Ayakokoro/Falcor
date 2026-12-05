@@ -9,6 +9,14 @@ const static float Pi = 3.14159265359;
 const static float InvPi = 0.318309886183790671538;
 const static float MinRough = 0.01;
 
+enum class VoxelScatterKind { Invalid, Null, Diffuse, GGX };
+
+struct VoxelScatterSample
+{
+    VoxelScatterKind kind;
+    float roughness; // Perceptual roughness of the sampled lobe.
+};
+
 inline float pow5(float x)
 {
     x = saturate(x);
@@ -208,15 +216,15 @@ struct LobeBRDF
         return frostBite.eval(l, v, h) + cookTorrence.eval(l, v, h);
     }
 
-    void sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
+    VoxelScatterSample sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
     {
         bool negative = dot(v, n) < 0;
         v = worldToLocal(v, t, b, n);
         if (negative)
             v = -v;
 
-        float uEnergy = Next(sg);
-        if (uEnergy <= specularWeight)
+        bool sampleGGX = Next(sg) <= specularWeight;
+        if (sampleGGX)
             cookTorrence.sample(v, l, h, sg);
         else
             frostBite.sample(v, l, h, sg);
@@ -228,6 +236,7 @@ struct LobeBRDF
             l = -l;
             h = -h;
         }
+        return {sampleGGX ? VoxelScatterKind::GGX : VoxelScatterKind::Diffuse, frostBite.rough};
     }
     // 只有l,v在平面两侧时，才会返回0
     float evalPdf(float3 l, float3 v, float3 h)
@@ -330,7 +339,7 @@ struct SurfaceBRDF
         return sum;
     }
 
-    void sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
+    VoxelScatterSample sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
     {
         float uLobe = Next(sg);
         uint index = getRandomLobe(uLobe);
@@ -373,10 +382,11 @@ struct DeltaBTDF
 {
     float3 eval(float3 l, float3 v, float3 h) { return 1; }
 
-    void sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
+    VoxelScatterSample sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
     {
         l = -v;
         h = 0;
+        return {VoxelScatterKind::Null, 0.0f};
     }
 
     float evalPdf(float3 l, float3 v, float3 h)
@@ -453,12 +463,11 @@ struct TEBSDF
         return saturate(polygonsProjArea / totalProjArea);
     }
 
-    void sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
+    VoxelScatterSample sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
     {
         if (coverage == 1 || Next(sg) <= coverage)
-            surface.sample(v, l, h, sg);
-        else
-            delta.sample(v, l, h, sg);
+            return surface.sample(v, l, h, sg);
+        return delta.sample(v, l, h, sg);
     }
 
     float3 eval(float3 l, float3 v, float3 h)
