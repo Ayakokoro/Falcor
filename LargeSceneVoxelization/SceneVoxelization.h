@@ -17,16 +17,24 @@
 #include <limits>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <fstream>
 #include <iostream>
 #include <filesystem>
 #include <string>
+
+struct ExplicitGridLayout {
+    float3 origin{};
+    float pitch = 0;
+    uint3 counts{};
+};
 
 struct VoxelizationConfig {
     bool visibilityBitmask = true;
     bool detailedTimings = false;
     uint baseResolution = 512;     // N = 2^D
     uint minResolution = 0;        // When set, each axis uses R or 2R cells.
+    std::optional<ExplicitGridLayout> gridLayout;
     uint sampleFrequency = 1024;   // rays per octahedral direction
 
     // Match Falcor's SceneBuilder::Flags::UseSpecGlossMaterials behavior.
@@ -84,6 +92,7 @@ public:
         gen.reset();
 
         float3 invVoxelSize(1.0f / mGrid.voxelSize.x, 1.0f / mGrid.voxelSize.y, 1.0f / mGrid.voxelSize.z);
+        const float3 clipMax = ClipPhase::lastCellInterior(mGrid);
 
         if (mClipper) {
             // BFS also retains occupied interior nodes whose children all failed
@@ -104,7 +113,7 @@ public:
                 const auto& inst = scene.instances[instIdx];
                 const auto& mesh = scene.meshes[inst.meshID];
                 for (uint localTid = 0; localTid < mesh.triangles.size(); ++localTid) {
-                    Triangle tri = ClipPhase::makeTriangle(mesh, inst.transform, localTid, mGrid.gridMin, invVoxelSize);
+                    Triangle tri = ClipPhase::makeTriangle(mesh, inst.transform, localTid, mGrid.gridMin, invVoxelSize, clipMax);
                     clipHierarchical(inst.meshID, mesh.materialID, localTid, instIdx,
                                      tri, tri.calcAABBInt(), int3(0), 0, mMaxDepth, gen,
                                      mConfig.maxPolygonsPerNode);
@@ -256,6 +265,37 @@ private:
     }
 
     bool setupGrid(const InstancedScene& scene) {
+        if (mConfig.gridLayout) {
+            const auto& layout = *mConfig.gridLayout;
+            const float3 end = layout.origin + float3(layout.counts) * layout.pitch;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (!std::isfinite(layout.pitch) || !(layout.pitch > 0.f) ||
+                    !std::has_single_bit(layout.counts[axis]) ||
+                    layout.counts[axis] > (1u << PolygonGenerator::NODE_KEY_MAX_DEPTH) ||
+                    !std::isfinite(layout.origin[axis]) || !std::isfinite(end[axis]) || !(end[axis] > layout.origin[axis])) {
+                    std::cerr << "Invalid explicit voxel grid layout.\n";
+                    return false;
+                }
+            }
+            // Inputs often publish float32 grid endpoints and a separately rounded pitch.
+            const float3 tolerance = 8.f * std::numeric_limits<float>::epsilon() *
+                glm::max(glm::max(glm::abs(layout.origin), glm::abs(end)), float3(layout.pitch));
+            for (const auto& inst : scene.instances) {
+                for (const auto& p : scene.meshes[inst.meshID].positions) {
+                    const float3 world(inst.transform * float4(p, 1));
+                    if (!glm::all(glm::greaterThanEqual(world, layout.origin - tolerance)) ||
+                        !glm::all(glm::lessThanEqual(world, end + tolerance))) {
+                        std::cerr << "Explicit grid does not enclose all input geometry.\n";
+                        return false;
+                    }
+                }
+            }
+            mGrid.gridMin = layout.origin;
+            mGrid.voxelSize = float3(layout.pitch);
+            mGrid.voxelCount = layout.counts;
+            mMaxDepth = std::bit_width(std::max({2u, layout.counts.x, layout.counts.y, layout.counts.z})) - 1;
+            return true;
+        }
         float3 sceneMin(1e30f), sceneMax(-1e30f);
 
         for (const auto& inst : scene.instances) {

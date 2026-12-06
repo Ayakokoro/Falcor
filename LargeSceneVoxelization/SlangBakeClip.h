@@ -11,6 +11,7 @@ public:
                         uint32_t targetLevel, uint32_t partitions, const ClipPhase::PolygonSink& sink) {
             SlangBakeClip batch(*device, maxDepth, targetLevel, sink);
             const float3 invVoxelSize = float3(1) / grid.voxelSize;
+            const float3 clipMax = ClipPhase::lastCellInterior(grid);
             // Match the order in which MergePhase scans the CPU workers' shards.
             // A per-node cap must retain the same source polygons on both backends.
             for (uint32_t worker = 0; worker < partitions; ++worker) {
@@ -18,7 +19,7 @@ public:
                     const auto& instance = scene.instances[i];
                     const auto& mesh = scene.meshes[instance.meshID];
                     for (uint32_t t = 0; t < mesh.triangles.size(); ++t) {
-                        Triangle tri = ClipPhase::makeTriangle(mesh, instance.transform, t, grid.gridMin, invVoxelSize);
+                        Triangle tri = ClipPhase::makeTriangle(mesh, instance.transform, t, grid.gridMin, invVoxelSize, clipMax);
                         batch.add(tri, {instance.meshID, t, mesh.materialID, static_cast<uint32_t>(i)});
                     }
                 }

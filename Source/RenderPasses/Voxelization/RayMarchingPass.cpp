@@ -150,12 +150,18 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
     // A script may preselect a file without reading it. Unattended rendering
     // must explicitly opt in to a single load attempt with autoLoad=true.
     bool autoLoad = false;
+    std::filesystem::path voxelScene;
     for (const auto& [key, value] : props)
     {
         if (key == "voxelFile")
         {
             const std::string path = value;
             filePaths = {std::filesystem::path(path)};
+        }
+        else if (key == "voxelScene")
+        {
+            const std::string path = value;
+            voxelScene = std::filesystem::u8path(path);
         }
         else if (key == "autoLoad") autoLoad = value;
         else if (key == "transmissionBricks") mUseTransmissionBricks = value;
@@ -186,7 +192,13 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
         "Unsupported drawMode. Total projected area (5) has been retired.");
     FALCOR_CHECK(mTransmissionRouletteStart >= 1 && mTransmissionRouletteStart <= 1024, "transmissionRouletteStart must be in [1, 1024].");
     FALCOR_CHECK(mTransmissionRouletteSurvival >= 0.01f && mTransmissionRouletteSurvival <= 1.f, "transmissionRouletteSurvival must be in [0.01, 1].");
-    mLoadRequested = autoLoad && !filePaths.empty();
+    if (!voxelScene.empty())
+    {
+        FALCOR_CHECK(filePaths.empty() && voxelScene.extension() == ".json", "voxelScene expects a JSON manifest and is exclusive with voxelFile.");
+        filePaths = {voxelScene};
+        mLoadRequested = true;
+    }
+    else mLoadRequested = autoLoad && !filePaths.empty();
 
     Sampler::Desc samplerDesc;
     samplerDesc.setFilterMode(TextureFilteringMode::Point, TextureFilteringMode::Point, TextureFilteringMode::Point)
@@ -205,6 +217,324 @@ RenderPassReflection RayMarchingPass::reflect(const CompileData& compileData)
         .format(ResourceFormat::RGBA32Float)
         .texture2D(mOutputResolution.x, mOutputResolution.y, 1, 1);
     return reflector;
+}
+
+VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath)
+{
+    GridData gd{};
+
+    std::ifstream f;
+    f.open(binaryPath, std::ios::binary | std::ios::ate);
+    FALCOR_CHECK(f.is_open(), "Cannot open voxel file: {}", binaryPath.string());
+    std::cout << "Reading voxel data from: " << binaryPath << std::endl;
+    size_t fileSize = std::filesystem::file_size(binaryPath);
+    size_t offset = 0;
+
+    // Read GridData header
+    readFileRange(f, offset, sizeof(GridData), &gd, fileSize);
+
+    // Read octree header
+    uint32_t maxDepth = 0;
+    readFileRange(f, offset, sizeof(uint32_t), &maxDepth, fileSize);
+    FALCOR_CHECK(maxDepth <= 23, "Octree exceeds the ray traversal's maximum depth.");
+
+    std::vector<uint32_t> nodeCounts(maxDepth + 1);
+    readFileRange(f, offset, nodeCounts.size() * sizeof(uint32_t), nodeCounts.data(), fileSize);
+
+    std::vector<uint32_t> levelStart(nodeCounts.size() + 1, 0);
+    for (size_t i = 0; i < nodeCounts.size(); ++i)
+    {
+        FALCOR_CHECK(nodeCounts[i] <= std::numeric_limits<uint32_t>::max() - levelStart[i], "Octree node count overflow.");
+        levelStart[i + 1] = levelStart[i] + nodeCounts[i];
+    }
+    const uint32_t totalNodes = levelStart.back();
+
+    // CPU files use the Octahedral projection-area layout. Do not fall
+    // back to the old SH/legacy layout because VoxelData has changed.
+    VoxelizationMetadata::Metadata metadata;
+    FALCOR_CHECK(VoxelizationMetadata::read(binaryPath, metadata) &&
+        metadata.projectionEncoding == "octahedral" &&
+        metadata.projectionResolution == OCTA_RES &&
+        metadata.maxDepth == maxDepth &&
+        metadata.generatedLodLevels <= maxDepth &&
+        (metadata.totalNodes == 0 || metadata.totalNodes == totalNodes),
+        "Missing, incompatible or mismatched voxel metadata: {}", VoxelizationMetadata::sidecarPath(binaryPath).string());
+
+    const bool geometryOnly = metadata.version == VoxelizationMetadata::kCurrentVersion;
+    const size_t geometryOffset = geometryOnly ? 0 : kLegacyGeometryOffset;
+    const size_t fileStride = geometryOnly ? sizeof(VoxelGeometry) : kLegacyVoxelStride;
+    const bool compact = metadata.version != VoxelizationMetadata::kDenseVersion;
+    const uint32_t availableLODs = metadata.generatedLodLevels;
+    const uint32_t firstStoredNode = compact ? levelStart[maxDepth - availableLODs] : 0;
+    FALCOR_CHECK(gd.solidVoxelCount <= UINT32_MAX &&
+                 (!compact || gd.solidVoxelCount == totalNodes - firstStoredNode), "Invalid voxel payload count.");
+    const auto fileRecords = static_cast<uint32_t>(gd.solidVoxelCount);
+    FALCOR_CHECK((totalNodes == 0 || nodeCounts.front() == 1) &&
+                 fileSize - offset == size_t(totalNodes) * sizeof(OctreeNode) + size_t(fileRecords) * fileStride,
+                 "Octree and payload sizes do not match the voxel file.");
+    std::vector<OctreeNode> octreeNodes(totalNodes);
+    readFileRange(f, offset, octreeNodes.size() * sizeof(OctreeNode), octreeNodes.data(), fileSize);
+    const size_t payloadOffset = offset;
+
+    const auto materialPath = binaryPath.string() + ".vmat";
+    FALCOR_CHECK(std::filesystem::is_regular_file(materialPath),
+        "Missing visible material: {}. Rebake from the source scene with LargeSceneVoxelization.", materialPath);
+    const auto fingerprint = VisibleMaterialFile::fingerprint(binaryPath.string());
+    VisibleMaterialFile::Reader materialReader(materialPath, maxDepth, fingerprint);
+    FALCOR_CHECK(!compact || materialReader.header.lodLevels <= availableLODs, "Visible LODs exceed stored geometry.");
+    FALCOR_CHECK(!geometryOnly || materialReader.header.lodLevels == availableLODs, "V4 requires visible material for every baked LOD.");
+    const uint32_t visibleLODs = std::min(availableLODs, materialReader.header.lodLevels);
+    const uint32_t firstActiveNode = levelStart[maxDepth - visibleLODs];
+    const uint32_t visibleRecords = compact ? totalNodes - firstActiveNode : fileRecords;
+    FALCOR_CHECK(materialReader.header.nodeCount == visibleRecords, "Mismatched visible-material record count.");
+    std::unique_ptr<VisibilityMaskFile::Reader> maskReader;
+    if (materialReader.header.maskBytes)
+    {
+        const auto maskPath = binaryPath.string() + ".vbm";
+        materialReader.validateMasks(maskPath);
+        maskReader = std::make_unique<VisibilityMaskFile::Reader>(maskPath, visibleRecords, fingerprint);
+    }
+
+    const auto payloadRuns = remapPayloads(octreeNodes, compact, fileRecords, firstStoredNode, firstActiveNode);
+    uint32_t totalVoxels = 0;
+    for (const auto& run : payloadRuns) totalVoxels += run.count;
+    std::cout << "Octree: maxDepth=" << maxDepth << ", totalNodes=" << totalNodes
+              << ", filePayloads=" << fileRecords << ", residentPayloads=" << totalVoxels << std::endl;
+
+    // Create GPU buffer for octree nodes
+    // Fully clipped scenes still traverse an empty root and return the background.
+    const OctreeNode emptyRoot{};
+    auto pOctreeBuffer = mpDevice->createStructuredBuffer(
+        sizeof(OctreeNode), std::max(1u, totalNodes), ResourceBindFlags::ShaderResource,
+        MemoryType::DeviceLocal, totalNodes ? octreeNodes.data() : &emptyRoot
+    );
+
+    ref<Buffer> leafBrickBuffer;
+    if (mUseTransmissionBricks)
+    {
+        const auto bricks = buildLeafBricks(octreeNodes, levelStart, totalVoxels);
+        if (!bricks.empty())
+        {
+            leafBrickBuffer = mpDevice->createStructuredBuffer(sizeof(uint3), static_cast<uint32_t>(bricks.size()),
+                ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, bricks.data());
+            std::cout << "Transmission leaf bricks: " << bricks.size() << " (" << bricks.size() * sizeof(uint3) << " bytes)\n";
+        }
+        else
+            std::cout << "Transmission leaf bricks unavailable for this octree; using normal traversal.\n";
+    }
+
+    // Each split has its own pool. Bound its worst-case byte offset (eight
+    // lobes per node), then allocate only the actual lobes found in the split.
+    constexpr size_t materialStride = sizeof(VisibleMaterialRecord);
+    constexpr size_t maxBytesPerNode = std::max({materialStride, VISIBLE_LOBE_COUNT * sizeof(PackedVisibleLobe),
+        sizeof(Ellipsoid), sizeof(VisibilityMask::Data)});
+    constexpr size_t maxElemsPerBuffer = kRayMarchingBufferByteLimit / maxBytesPerNode;
+
+    const size_t splitCount64 = totalVoxels == 0
+        ? 1
+        : (size_t(totalVoxels) + maxElemsPerBuffer - 1) / maxElemsPerBuffer;
+    FALCOR_CHECK(splitCount64 <= std::numeric_limits<uint32_t>::max(), "Too many ray-marching buffer splits.");
+    const uint32_t splitCount = static_cast<uint32_t>(splitCount64);
+
+    std::vector<uint32_t> counts(splitCount, 0);
+    std::vector<uint32_t> splits(splitCount, 0);
+    size_t globalBase = 0;
+    for (uint32_t b = 0; b < splitCount; ++b)
+    {
+        const size_t count = std::min(maxElemsPerBuffer, size_t(totalVoxels) - globalBase);
+        counts[b] = static_cast<uint32_t>(count);
+        globalBase += count;
+        splits[b] = static_cast<uint32_t>(globalBase);
+    }
+
+    // Debug: print struct sizes
+    std::cout << "diskGeometryStride=" << fileStride
+              << " activeMaterialStride=" << materialStride
+              << " sizeof(Ellipsoid)=" << sizeof(Ellipsoid) << std::endl;
+    std::cout << "RayMarching buffers=" << splitCount
+              << ", maxElementsPerBuffer=" << maxElemsPerBuffer
+              << ", maxGBufferBytes=" << kRayMarchingBufferByteLimit << std::endl;
+    for (uint32_t b = 0; b < splitCount; ++b)
+    {
+        std::cout << "count[" << b << "]=" << counts[b]
+                  << " (" << (size_t(counts[b]) * materialStride / (1024.0 * 1024.0))
+                  << " MB gBuffer)" << std::endl;
+    }
+
+    std::vector<ref<Buffer>> gBuffers(splitCount);
+    std::vector<ref<Buffer>> lobeBuffers(splitCount);
+    std::vector<ref<Buffer>> pBuffers(splitCount);
+    std::vector<ref<Buffer>> maskBuffers(splitCount);
+
+    size_t runIndex = 0;
+    uint32_t usedInRun = 0;
+    for (uint32_t b = 0; b < splitCount; ++b)
+    {
+        // D3D12 needs a bindable resource even when clipping left this mode with zero payloads.
+        const uint32_t allocated = std::max(1u, counts[b]);
+        std::vector<VisibleMaterialRecord> visibleChunk(allocated);
+        std::vector<PackedVisibleLobe> lobeChunk;
+        std::vector<Ellipsoid> pChunk(allocated);
+        std::vector<VisibilityMask::Data> maskChunk(maskReader ? allocated : 0);
+        // Sidecars in a compact bake start at the first visible LOD, which
+        // may be finer than the first geometry LOD for approximate bakes.
+        const uint32_t visibleBase = compact ? firstActiveNode - firstStoredNode : 0;
+        for (uint32_t dst = 0; dst < counts[b];)
+        {
+            const auto& run = payloadRuns[runIndex];
+            const uint32_t disk = run.first + usedInRun;
+            // Limit disk scratch even when a contiguous run spans millions of nodes.
+            const uint32_t count = std::min({counts[b] - dst, run.count - usedInRun, 32768u});
+            std::vector<std::byte> rawGeometry(size_t(count) * fileStride);
+            size_t readOffset = payloadOffset + size_t(disk) * fileStride;
+            readFileRange(f, readOffset, rawGeometry.size(), rawGeometry.data(), fileSize);
+            const auto materials = materialReader.readPacked(disk - visibleBase, count);
+            const auto firstLobe = static_cast<uint32_t>(lobeChunk.size());
+            for (const auto& source : materials.lobes)
+                lobeChunk.push_back(convertVisibleLobe(source));
+            if (maskReader)
+            {
+                const auto masks = maskReader->read(disk - visibleBase, count);
+                std::copy(masks.begin(), masks.end(), maskChunk.begin() + dst);
+            }
+            for (uint32_t j = 0; j < count; ++j)
+            {
+                const auto& material = materials.records[j];
+                if (maskReader)
+                    FALCOR_CHECK(maskChunk[dst + j].sourceLobes() == material.sourceMask, "Mask/material lobe order mismatch.");
+                VoxelGeometry geometry;
+                std::memcpy(&geometry, rawGeometry.data() + size_t(j) * fileStride + geometryOffset, sizeof(geometry));
+                pChunk[dst + j] = geometry.ellipsoid;
+                visibleChunk[dst + j] = {geometry.primitiveProjAreaFunc, geometry.polygonsProjAreaFunc,
+                    material.area, firstLobe + material.firstLobe, material.lobeCount()};
+            }
+            dst += count;
+            usedInRun += count;
+            if (usedInRun == run.count) { ++runIndex; usedInRun = 0; }
+        }
+        // Keep an explicit zero record bound when no mask was baked.
+        maskBuffers[b] = mpDevice->createStructuredBuffer(sizeof(uint32_t),
+            (maskReader ? allocated : 1u) * VisibilityMask::WordsPerRecord,
+            ResourceBindFlags::ShaderResource);
+        const VisibilityMask::Data empty{};
+        maskBuffers[b]->setBlob(maskReader ? maskChunk.data() : &empty, 0,
+            (maskReader ? size_t(allocated) : 1) * sizeof(empty));
+
+        std::cout << "Visible lobes[" << b << "]: " << lobeChunk.size()
+                  << ", materialBytes=" << (size_t(allocated) * materialStride +
+                      std::max(size_t(1), lobeChunk.size()) * sizeof(PackedVisibleLobe)) << std::endl;
+        // An all-empty split still needs a bindable descriptor. No material references this element.
+        if (lobeChunk.empty()) lobeChunk.emplace_back();
+        lobeBuffers[b] = mpDevice->createStructuredBuffer(sizeof(PackedVisibleLobe), static_cast<uint32_t>(lobeChunk.size()),
+            ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, lobeChunk.data());
+        gBuffers[b] = mpDevice->createStructuredBuffer(
+            materialStride, allocated,
+            ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
+            MemoryType::DeviceLocal
+        );
+        pBuffers[b] = mpDevice->createStructuredBuffer(
+            sizeof(Ellipsoid), allocated,
+            ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
+            MemoryType::DeviceLocal
+        );
+        std::cout << "gBuffer[" << b << "]: " << (gBuffers[b] ? "OK" : "NULL!")
+                  << " (" << (size_t(counts[b]) * materialStride / (1024.0 * 1024.0)) << " MB)"
+                  << std::endl;
+        std::cout << "pBuffer[" << b << "]: " << (pBuffers[b] ? "OK" : "NULL!")
+                  << " (" << (size_t(counts[b]) * sizeof(Ellipsoid) / (1024.0 * 1024.0)) << " MB)"
+                  << std::endl;
+        if (gBuffers[b])
+            gBuffers[b]->setBlob(visibleChunk.data(),
+                0, size_t(allocated) * materialStride);
+        if (pBuffers[b])
+            pBuffers[b]->setBlob(pChunk.data(), 0, size_t(allocated) * sizeof(Ellipsoid));
+    }
+
+    VoxelGridAsset asset;
+    asset.grid = gd;
+    asset.formatVersion = metadata.version;
+    asset.lodMode = std::move(metadata.lodMode);
+    asset.producer = std::move(metadata.producer);
+    asset.availableLODs = visibleLODs;
+    asset.hasMasks = maskReader != nullptr;
+    asset.materials = std::move(gBuffers);
+    asset.lobes = std::move(lobeBuffers);
+    asset.ellipsoids = std::move(pBuffers);
+    asset.masks = std::move(maskBuffers);
+    asset.splitEnds = std::move(splits);
+    asset.octree = std::move(pOctreeBuffer);
+    asset.bricks = std::move(leafBrickBuffer);
+    asset.firstBrickNode = asset.bricks ? levelStart[maxDepth - 2] : UINT32_MAX;
+    asset.nodeCounts = std::move(nodeCounts);
+    return asset;
+}
+
+void RayMarchingPass::loadSelection(RenderContext* context)
+{
+    const auto& path = filePaths.at(selectedFile);
+    const bool instanced = path.extension() == ".json";
+    VoxelSceneManifest manifest;
+    if (instanced)
+        manifest = VoxelSceneManifest::read(path);
+    else
+        manifest.files.push_back(path);
+
+    std::vector<VoxelGridAsset> assets;
+    for (const auto& file : manifest.files)
+        assets.push_back(loadGrid(file));
+    auto instances = instanced ? std::make_unique<VoxelInstanceScene>(mpDevice, context, assets, manifest.instances) : nullptr;
+    if (!instanced) context->submit(true);
+
+    // Upload and validate the entire selection before replacing any resident resources.
+    std::vector<ref<Buffer>> materials, lobes, ellipsoids, masks;
+    std::vector<uint32_t> splitEnds;
+    uint32_t maxLod = 0;
+    bool anyMasks = false;
+    for (const auto& asset : assets)
+    {
+        const uint32_t base = splitEnds.empty() ? 0 : splitEnds.back();
+        FALCOR_CHECK(asset.splitEnds.back() <= UINT32_MAX - base, "Too many voxel scene payloads.");
+        for (uint32_t end : asset.splitEnds) splitEnds.push_back(base + end);
+        materials.insert(materials.end(), asset.materials.begin(), asset.materials.end());
+        lobes.insert(lobes.end(), asset.lobes.begin(), asset.lobes.end());
+        ellipsoids.insert(ellipsoids.end(), asset.ellipsoids.begin(), asset.ellipsoids.end());
+        masks.insert(masks.end(), asset.masks.begin(), asset.masks.end());
+        anyMasks |= asset.hasMasks;
+        maxLod = std::max(maxLod, asset.availableLODs);
+    }
+    const auto& first = assets.front();
+    gridData = first.grid;
+    if (!instanced) VoxelizationBase::GlobalGridData = gridData;
+    mOctreeBuffer = first.octree;
+    mLeafBrickBuffer = first.bricks;
+    mFirstBrickNode = first.firstBrickNode;
+    mOctreeNodeCounts = first.nodeCounts;
+    mOctreeMaxDepth = uint32_t(first.nodeCounts.size() - 1);
+    mAvailableLODLevels = maxLod;
+    mVisibilityMasksAvailable = anyMasks;
+    mHasVoxelMetadata = true;
+    mVoxelFormatVersion = first.formatVersion;
+    mVoxelProducer = first.producer;
+    mVoxelLodMode = first.lodMode;
+    mGBuffers = std::move(materials);
+    mLobeBuffers = std::move(lobes);
+    mPBuffers = std::move(ellipsoids);
+    mVisibilityMaskBuffers = std::move(masks);
+    mGBufferSplits = std::move(splitEnds);
+    mBufferCount = uint32_t(mGBufferSplits.size());
+    mpVoxelInstances = std::move(instances);
+    mExtensionStatus = instanced ? fmt::format("Loaded {} voxel prototypes and {} instances.", assets.size(), manifest.instances.size())
+                                : (anyMasks ? "Visible material + paired masks" : "Visible material; no masks (Q=1)");
+    std::cout << mExtensionStatus << std::endl;
+    mpFullScreenPass = nullptr;
+    mpDisplayNDFPass = nullptr;
+    mFrameIndex = 0;
+    mDisplayNDF = false;
+    mInspectNode = false;
+    mSelectedHit = false;
+    mSelection = {};
+    mSelectedVoxel = nullptr;
+    if (mpInspector) mpInspector->reset();
 }
 
 void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& renderData)
@@ -226,278 +556,14 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
     if (mLoadRequested)
     {
         mLoadRequested = false;
-        mInspectNode = false;
-        mSelectedHit = false;
-        mSelection = {};
-        mSelectedVoxel = nullptr;
-        if (mpInspector) mpInspector->reset();
         try
         {
-        GridData gd{};
-
-        std::ifstream f;
-        f.open(filePaths[selectedFile], std::ios::binary | std::ios::ate);
-        if (!f.is_open())
-        {
-            mExtensionStatus = "Cannot open voxel file: " + filePaths[selectedFile].string();
-            std::cerr << mExtensionStatus << std::endl;
-            return;
-        }
-
-        std::cout << "Reading voxel data from: " << filePaths[selectedFile] << std::endl;
-        size_t fileSize = std::filesystem::file_size(filePaths[selectedFile]);
-        size_t offset = 0;
-
-        // Read GridData header
-        readFileRange(f, offset, sizeof(GridData), &gd, fileSize);
-
-        // Read octree header
-        uint32_t maxDepth = 0;
-        readFileRange(f, offset, sizeof(uint32_t), &maxDepth, fileSize);
-        FALCOR_CHECK(maxDepth <= 23, "Octree exceeds the ray traversal's maximum depth.");
-
-        std::vector<uint32_t> nodeCounts(maxDepth + 1);
-        readFileRange(f, offset, nodeCounts.size() * sizeof(uint32_t), nodeCounts.data(), fileSize);
-
-        std::vector<uint32_t> levelStart(nodeCounts.size() + 1, 0);
-        for (size_t i = 0; i < nodeCounts.size(); ++i)
-        {
-            FALCOR_CHECK(nodeCounts[i] <= std::numeric_limits<uint32_t>::max() - levelStart[i], "Octree node count overflow.");
-            levelStart[i + 1] = levelStart[i] + nodeCounts[i];
-        }
-        const uint32_t totalNodes = levelStart.back();
-
-        // CPU files use the Octahedral projection-area layout. Do not fall
-        // back to the old SH/legacy layout because VoxelData has changed.
-        VoxelizationMetadata::Metadata metadata;
-        const auto& binaryPath = filePaths[selectedFile];
-        FALCOR_CHECK(VoxelizationMetadata::read(binaryPath, metadata) &&
-            metadata.projectionEncoding == "octahedral" &&
-            metadata.projectionResolution == OCTA_RES &&
-            metadata.maxDepth == maxDepth &&
-            metadata.generatedLodLevels <= maxDepth &&
-            (metadata.totalNodes == 0 || metadata.totalNodes == totalNodes),
-            "Missing, incompatible or mismatched voxel metadata: {}", VoxelizationMetadata::sidecarPath(binaryPath).string());
-
-        const bool geometryOnly = metadata.version == VoxelizationMetadata::kCurrentVersion;
-        const size_t geometryOffset = geometryOnly ? 0 : kLegacyGeometryOffset;
-        const size_t fileStride = geometryOnly ? sizeof(VoxelGeometry) : kLegacyVoxelStride;
-        const bool compact = metadata.version != VoxelizationMetadata::kDenseVersion;
-        const uint32_t availableLODs = metadata.generatedLodLevels;
-        const uint32_t firstStoredNode = compact ? levelStart[maxDepth - availableLODs] : 0;
-        FALCOR_CHECK(gd.solidVoxelCount <= UINT32_MAX &&
-                     (!compact || gd.solidVoxelCount == totalNodes - firstStoredNode), "Invalid voxel payload count.");
-        const auto fileRecords = static_cast<uint32_t>(gd.solidVoxelCount);
-        FALCOR_CHECK((totalNodes == 0 || nodeCounts.front() == 1) &&
-                     fileSize - offset == size_t(totalNodes) * sizeof(OctreeNode) + size_t(fileRecords) * fileStride,
-                     "Octree and payload sizes do not match the voxel file.");
-        std::vector<OctreeNode> octreeNodes(totalNodes);
-        readFileRange(f, offset, octreeNodes.size() * sizeof(OctreeNode), octreeNodes.data(), fileSize);
-        const size_t payloadOffset = offset;
-
-        const auto materialPath = binaryPath.string() + ".vmat";
-        FALCOR_CHECK(std::filesystem::is_regular_file(materialPath),
-            "Missing visible material: {}. Rebake from the source scene with LargeSceneVoxelization.", materialPath);
-        const auto fingerprint = VisibleMaterialFile::fingerprint(binaryPath.string());
-        VisibleMaterialFile::Reader materialReader(materialPath, maxDepth, fingerprint);
-        FALCOR_CHECK(!compact || materialReader.header.lodLevels <= availableLODs, "Visible LODs exceed stored geometry.");
-        FALCOR_CHECK(!geometryOnly || materialReader.header.lodLevels == availableLODs, "V4 requires visible material for every baked LOD.");
-        const uint32_t visibleLODs = std::min(availableLODs, materialReader.header.lodLevels);
-        const uint32_t firstActiveNode = levelStart[maxDepth - visibleLODs];
-        const uint32_t visibleRecords = compact ? totalNodes - firstActiveNode : fileRecords;
-        FALCOR_CHECK(materialReader.header.nodeCount == visibleRecords, "Mismatched visible-material record count.");
-        std::unique_ptr<VisibilityMaskFile::Reader> maskReader;
-        if (materialReader.header.maskBytes)
-        {
-            const auto maskPath = binaryPath.string() + ".vbm";
-            materialReader.validateMasks(maskPath);
-            maskReader = std::make_unique<VisibilityMaskFile::Reader>(maskPath, visibleRecords, fingerprint);
-        }
-
-        const auto payloadRuns = remapPayloads(octreeNodes, compact, fileRecords, firstStoredNode, firstActiveNode);
-        uint32_t totalVoxels = 0;
-        for (const auto& run : payloadRuns) totalVoxels += run.count;
-        std::cout << "Octree: maxDepth=" << maxDepth << ", totalNodes=" << totalNodes
-                  << ", filePayloads=" << fileRecords << ", residentPayloads=" << totalVoxels << std::endl;
-
-        // Create GPU buffer for octree nodes
-        // Fully clipped scenes still traverse an empty root and return the background.
-        const OctreeNode emptyRoot{};
-        auto pOctreeBuffer = mpDevice->createStructuredBuffer(
-            sizeof(OctreeNode), std::max(1u, totalNodes), ResourceBindFlags::ShaderResource,
-            MemoryType::DeviceLocal, totalNodes ? octreeNodes.data() : &emptyRoot
-        );
-
-        ref<Buffer> leafBrickBuffer;
-        if (mUseTransmissionBricks)
-        {
-            const auto bricks = buildLeafBricks(octreeNodes, levelStart, totalVoxels);
-            if (!bricks.empty())
-            {
-                leafBrickBuffer = mpDevice->createStructuredBuffer(sizeof(uint3), static_cast<uint32_t>(bricks.size()),
-                    ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, bricks.data());
-                std::cout << "Transmission leaf bricks: " << bricks.size() << " (" << bricks.size() * sizeof(uint3) << " bytes)\n";
-            }
-            else
-                std::cout << "Transmission leaf bricks unavailable for this octree; using normal traversal.\n";
-        }
-
-        // Each split has its own pool. Bound its worst-case byte offset (eight
-        // lobes per node), then allocate only the actual lobes found in the split.
-        constexpr size_t materialStride = sizeof(VisibleMaterialRecord);
-        constexpr size_t maxBytesPerNode = std::max({materialStride, VISIBLE_LOBE_COUNT * sizeof(PackedVisibleLobe),
-            sizeof(Ellipsoid), sizeof(VisibilityMask::Data)});
-        constexpr size_t maxElemsPerBuffer = kRayMarchingBufferByteLimit / maxBytesPerNode;
-
-        const size_t splitCount64 = totalVoxels == 0
-            ? 1
-            : (size_t(totalVoxels) + maxElemsPerBuffer - 1) / maxElemsPerBuffer;
-        FALCOR_CHECK(splitCount64 <= std::numeric_limits<uint32_t>::max(), "Too many ray-marching buffer splits.");
-        const uint32_t splitCount = static_cast<uint32_t>(splitCount64);
-
-        std::vector<uint32_t> counts(splitCount, 0);
-        std::vector<uint32_t> splits(splitCount, 0);
-        size_t globalBase = 0;
-        for (uint32_t b = 0; b < splitCount; ++b)
-        {
-            const size_t count = std::min(maxElemsPerBuffer, size_t(totalVoxels) - globalBase);
-            counts[b] = static_cast<uint32_t>(count);
-            globalBase += count;
-            splits[b] = static_cast<uint32_t>(globalBase);
-        }
-
-        // Debug: print struct sizes
-        std::cout << "diskGeometryStride=" << fileStride
-                  << " activeMaterialStride=" << materialStride
-                  << " sizeof(Ellipsoid)=" << sizeof(Ellipsoid) << std::endl;
-        std::cout << "RayMarching buffers=" << splitCount
-                  << ", maxElementsPerBuffer=" << maxElemsPerBuffer
-                  << ", maxGBufferBytes=" << kRayMarchingBufferByteLimit << std::endl;
-        for (uint32_t b = 0; b < splitCount; ++b)
-        {
-            std::cout << "count[" << b << "]=" << counts[b]
-                      << " (" << (size_t(counts[b]) * materialStride / (1024.0 * 1024.0))
-                      << " MB gBuffer)" << std::endl;
-        }
-
-        std::vector<ref<Buffer>> gBuffers(splitCount);
-        std::vector<ref<Buffer>> lobeBuffers(splitCount);
-        std::vector<ref<Buffer>> pBuffers(splitCount);
-        std::vector<ref<Buffer>> maskBuffers(splitCount);
-
-        size_t runIndex = 0;
-        uint32_t usedInRun = 0;
-        for (uint32_t b = 0; b < splitCount; ++b)
-        {
-            // D3D12 needs a bindable resource even when clipping left this mode with zero payloads.
-            const uint32_t allocated = std::max(1u, counts[b]);
-            std::vector<VisibleMaterialRecord> visibleChunk(allocated);
-            std::vector<PackedVisibleLobe> lobeChunk;
-            std::vector<Ellipsoid> pChunk(allocated);
-            std::vector<VisibilityMask::Data> maskChunk(maskReader ? allocated : 0);
-            // Sidecars in a compact bake start at the first visible LOD, which
-            // may be finer than the first geometry LOD for approximate bakes.
-            const uint32_t visibleBase = compact ? firstActiveNode - firstStoredNode : 0;
-            for (uint32_t dst = 0; dst < counts[b];)
-            {
-                const auto& run = payloadRuns[runIndex];
-                const uint32_t disk = run.first + usedInRun;
-                // Limit disk scratch even when a contiguous run spans millions of nodes.
-                const uint32_t count = std::min({counts[b] - dst, run.count - usedInRun, 32768u});
-                std::vector<std::byte> rawGeometry(size_t(count) * fileStride);
-                size_t readOffset = payloadOffset + size_t(disk) * fileStride;
-                readFileRange(f, readOffset, rawGeometry.size(), rawGeometry.data(), fileSize);
-                const auto materials = materialReader.readPacked(disk - visibleBase, count);
-                const auto firstLobe = static_cast<uint32_t>(lobeChunk.size());
-                for (const auto& source : materials.lobes)
-                    lobeChunk.push_back(convertVisibleLobe(source));
-                if (maskReader)
-                {
-                    const auto masks = maskReader->read(disk - visibleBase, count);
-                    std::copy(masks.begin(), masks.end(), maskChunk.begin() + dst);
-                }
-                for (uint32_t j = 0; j < count; ++j)
-                {
-                    const auto& material = materials.records[j];
-                    if (maskReader)
-                        FALCOR_CHECK(maskChunk[dst + j].sourceLobes() == material.sourceMask, "Mask/material lobe order mismatch.");
-                    VoxelGeometry geometry;
-                    std::memcpy(&geometry, rawGeometry.data() + size_t(j) * fileStride + geometryOffset, sizeof(geometry));
-                    pChunk[dst + j] = geometry.ellipsoid;
-                    visibleChunk[dst + j] = {geometry.primitiveProjAreaFunc, geometry.polygonsProjAreaFunc,
-                        material.area, firstLobe + material.firstLobe, material.lobeCount()};
-                }
-                dst += count;
-                usedInRun += count;
-                if (usedInRun == run.count) { ++runIndex; usedInRun = 0; }
-            }
-            // Keep an explicit zero record bound when no mask was baked.
-            maskBuffers[b] = mpDevice->createStructuredBuffer(sizeof(uint32_t),
-                (maskReader ? allocated : 1u) * VisibilityMask::WordsPerRecord,
-                ResourceBindFlags::ShaderResource);
-            const VisibilityMask::Data empty{};
-            maskBuffers[b]->setBlob(maskReader ? maskChunk.data() : &empty, 0,
-                (maskReader ? size_t(allocated) : 1) * sizeof(empty));
-
-            std::cout << "Visible lobes[" << b << "]: " << lobeChunk.size()
-                      << ", materialBytes=" << (size_t(allocated) * materialStride +
-                          std::max(size_t(1), lobeChunk.size()) * sizeof(PackedVisibleLobe)) << std::endl;
-            // An all-empty split still needs a bindable descriptor. No material references this element.
-            if (lobeChunk.empty()) lobeChunk.emplace_back();
-            lobeBuffers[b] = mpDevice->createStructuredBuffer(sizeof(PackedVisibleLobe), static_cast<uint32_t>(lobeChunk.size()),
-                ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, lobeChunk.data());
-            gBuffers[b] = mpDevice->createStructuredBuffer(
-                materialStride, allocated,
-                ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
-                MemoryType::DeviceLocal
-            );
-            pBuffers[b] = mpDevice->createStructuredBuffer(
-                sizeof(Ellipsoid), allocated,
-                ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
-                MemoryType::DeviceLocal
-            );
-            std::cout << "gBuffer[" << b << "]: " << (gBuffers[b] ? "OK" : "NULL!")
-                      << " (" << (size_t(counts[b]) * materialStride / (1024.0 * 1024.0)) << " MB)"
-                      << std::endl;
-            std::cout << "pBuffer[" << b << "]: " << (pBuffers[b] ? "OK" : "NULL!")
-                      << " (" << (size_t(counts[b]) * sizeof(Ellipsoid) / (1024.0 * 1024.0)) << " MB)"
-                      << std::endl;
-            if (gBuffers[b])
-                gBuffers[b]->setBlob(visibleChunk.data(),
-                    0, size_t(allocated) * materialStride);
-            if (pBuffers[b])
-                pBuffers[b]->setBlob(pChunk.data(), 0, size_t(allocated) * sizeof(Ellipsoid));
-        }
-
-        // Flush the uploads before Step 2 reads the buffers.
-        pRenderContext->submit(true);
-
-        gridData = gd;
-        mHasVoxelMetadata = true;
-        mVoxelFormatVersion = metadata.version;
-        mVoxelLodMode = std::move(metadata.lodMode);
-        mVoxelProducer = std::move(metadata.producer);
-        mAvailableLODLevels = visibleLODs;
-        mVisibilityMasksAvailable = maskReader != nullptr;
-        mExtensionStatus = maskReader ? "Visible material + paired masks" : "Visible material; no masks (Q=1)";
-        mGBuffers = std::move(gBuffers);
-        mLobeBuffers = std::move(lobeBuffers);
-        mPBuffers = std::move(pBuffers);
-        mVisibilityMaskBuffers = std::move(maskBuffers);
-        mGBufferSplits = std::move(splits);
-        mBufferCount = splitCount;
-        mOctreeBuffer = pOctreeBuffer;
-        mLeafBrickBuffer = std::move(leafBrickBuffer);
-        mFirstBrickNode = mLeafBrickBuffer ? levelStart[maxDepth - 2] : 0;
-        mOctreeMaxDepth = maxDepth;
-        mOctreeNodeCounts = std::move(nodeCounts);
-
+            loadSelection(pRenderContext);
         }
         catch (const std::exception& error)
         {
             mExtensionStatus = error.what();
             std::cerr << "Voxel loading failed: " << mExtensionStatus << std::endl;
-            return;
         }
     }
 
@@ -549,7 +615,13 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             desc.addTypeConformances(mpScene->getTypeConformances());
             DefineList defines = mpScene->getSceneDefines();
             defines.add(kBufferCountDefine, std::to_string(mBufferCount));
-            defines.add("USE_LEAF_BRICKS", mLeafBrickBuffer ? "1" : "0");
+            const bool bricks = mpVoxelInstances ? mpVoxelInstances->hasBricks : bool(mLeafBrickBuffer);
+            defines.add("USE_LEAF_BRICKS", bricks ? "1" : "0");
+            if (mpVoxelInstances)
+            {
+                defines.add("VOXEL_INSTANCED_SCENE", "1");
+                defines.add("VOXEL_PROTOTYPE_COUNT", std::to_string(mpVoxelInstances->octrees.size()));
+            }
             defines.add("USE_TRANSMISSION_ROULETTE", useTransmissionRoulette() ? "1" : "0");
             mpFullScreenPass = FullScreenPass::create(mpDevice, desc, defines);
         }
@@ -597,21 +669,29 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             var["pBuffer"][i] = mPBuffers[i];
             var["visibilityMaskBuffer"][i] = mVisibilityMaskBuffers[i];
         }
-        var["octreeBuffer"] = mOctreeBuffer;
-        if (mLeafBrickBuffer) var["leafBricks"] = mLeafBrickBuffer;
         var["selectedVoxel"] = mSelectedVoxel;
-
-        auto cb_GridData = var["GridData"];
-        cb_GridData["gridMin"] = gridData.gridMin;
-        cb_GridData["voxelSize"] = gridData.voxelSize;
-        cb_GridData["voxelCount"] = gridData.voxelCount;
-        cb_GridData["octreeMaxDepth"] = mOctreeMaxDepth;
-
         auto cb = var["CB"];
-        if (mLeafBrickBuffer) cb["firstBrickNode"] = mFirstBrickNode;
+        if (mpVoxelInstances)
+        {
+            mpVoxelInstances->bind(var);
+        }
+        else
+        {
+            var["octreeBuffer"] = mOctreeBuffer;
+            if (mLeafBrickBuffer)
+            {
+                var["leafBricks"] = mLeafBrickBuffer;
+                cb["firstBrickNode"] = mFirstBrickNode;
+            }
+            auto grid = var["GridData"];
+            grid["gridMin"] = gridData.gridMin;
+            grid["voxelSize"] = gridData.voxelSize;
+            grid["voxelCount"] = gridData.voxelCount;
+            grid["octreeMaxDepth"] = mOctreeMaxDepth;
+        }
         cb["pixelCount"] = mOutputResolution;
         cb["invVP"] = math::inverse(pCamera->getViewProjMatrixNoJitter());
-        cb["shadowBias"] = mShadowBias100 / 100 / gridData.voxelSize.x;
+        cb["shadowBias"] = (mShadowBias100 / 100.f) / (mpVoxelInstances ? 1.f : gridData.voxelSize.x);
         cb["drawMode"] = mDrawMode;
         cb["frameIndex"] = mFrameIndex;
         cb["minPdf"] = mMinPdf100 / 100;
@@ -754,48 +834,40 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         widget.dropdown("File", list, selectedFile);
     widget.checkbox("Transmission leaf bricks (apply with Read)", mUseTransmissionBricks);
 
-    if (mpScene && selectedFile < filePaths.size() && widget.button("Read"))
+    bool load = mpScene && selectedFile < filePaths.size() && widget.button("Read");
+    if (widget.button("Open voxel scene or grid..."))
     {
-        // The buffer count is part of the shader resource layout. Drop the
-        // old resources and passes before execute() computes the new count.
-        // All file I/O is deferred to that single load attempt.
-        mGBuffers.clear();
-        mLobeBuffers.clear();
-        mPBuffers.clear();
-        mVisibilityMaskBuffers.clear();
-        mVisibilityMasksAvailable = false;
-        mExtensionStatus.clear();
-        mGBufferSplits.clear();
-        mOctreeBuffer = nullptr;
-        mLeafBrickBuffer = nullptr;
-        mFirstBrickNode = 0;
-        mOctreeMaxDepth = 0;
-        mOctreeNodeCounts.clear();
-        mAvailableLODLevels = 0;
-        mVoxelFormatVersion = 0;
-        mVoxelLodMode.clear();
-        mVoxelProducer.clear();
-        mHasVoxelMetadata = false;
-        mBufferCount = 1;
-        mpFullScreenPass = nullptr;
-        mpDisplayNDFPass = nullptr;
-
-        requestRecompile();
+        std::filesystem::path path;
+        if (openFileDialog({{"json", "Voxel instance scene"}, {"bin", "Single voxel grid"}}, path))
+        {
+            auto match = std::find(filePaths.begin(), filePaths.end(), path);
+            if (match == filePaths.end()) { filePaths.push_back(path); match = filePaths.end() - 1; }
+            selectedFile = uint32_t(match - filePaths.begin());
+            load = true;
+        }
+    }
+    if (load)
+    {
         mLoadRequested = true;
         mOptionsChanged = true;
     }
     if (mGBuffers.empty()) widget.text("Select a voxel file and press Read to load it.");
 
-    widget.text("Voxel Size: " + ToString(gridData.voxelSize));
-    widget.text("Voxel Count: " + ToString((int3)gridData.voxelCount));
-    widget.text("Grid Min: " + ToString(gridData.gridMin));
-    if (!mOctreeNodeCounts.empty())
+    if (mpVoxelInstances)
+        widget.text(fmt::format("Instance scene: {} prototypes, {} placements", mpVoxelInstances->octrees.size(), mpVoxelInstances->instanceCount));
+    else
     {
-        widget.text("Occupied Leaf Count: " + std::to_string(mOctreeNodeCounts.back()));
-        widget.text("Leaf Occupancy: " + std::to_string(mOctreeNodeCounts.back() / (float)gridData.totalVoxelCount()));
-        widget.text("Resident Payload Count: " + std::to_string(mGBufferSplits.back()));
+        widget.text("Voxel Size: " + ToString(gridData.voxelSize));
+        widget.text("Voxel Count: " + ToString((int3)gridData.voxelCount));
+        widget.text("Grid Min: " + ToString(gridData.gridMin));
+        if (!mOctreeNodeCounts.empty())
+        {
+            widget.text("Occupied Leaf Count: " + std::to_string(mOctreeNodeCounts.back()));
+            widget.text("Leaf Occupancy: " + std::to_string(mOctreeNodeCounts.back() / (float)gridData.totalVoxelCount()));
+            widget.text("Resident Payload Count: " + std::to_string(mGBufferSplits.back()));
+        }
+        widget.text("Ray-Marching Buffer Count: " + std::to_string(mBufferCount));
     }
-    widget.text("Ray-Marching Buffer Count: " + std::to_string(mBufferCount));
     if (!mExtensionStatus.empty()) widget.text(mExtensionStatus);
     if (!mGBuffers.empty())
     {
@@ -825,23 +897,26 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         if (widget.var("Mask incident direction", mMaskIncidentDirection)) mOptionsChanged = true;
         if (widget.slider("Mask lobe", mMaskLobe, 0u, 7u)) mOptionsChanged = true;
     }
-    widget.text("Max Polygon Count: " + std::to_string(gridData.maxPolygonCount));
-    widget.text("Total Polygon Count: " + std::to_string(gridData.totalPolygonCount));
-
-    if (mOctreeMaxDepth > 0)
+    if (!mpVoxelInstances)
     {
-        widget.text("Octree Max Depth: " + std::to_string(mOctreeMaxDepth));
-        widget.text("Available LOD Levels: " + std::to_string(mAvailableLODLevels));
-        if (mHasVoxelMetadata)
+        widget.text("Max Polygon Count: " + std::to_string(gridData.maxPolygonCount));
+        widget.text("Total Polygon Count: " + std::to_string(gridData.totalPolygonCount));
+
+        if (mOctreeMaxDepth > 0)
         {
-            widget.text("Voxel Format Version: " + std::to_string(mVoxelFormatVersion));
-            widget.text("Voxel Producer: " + mVoxelProducer);
-            widget.text("LOD Build Mode: " + mVoxelLodMode);
+            widget.text("Octree Max Depth: " + std::to_string(mOctreeMaxDepth));
+            widget.text("Available LOD Levels: " + std::to_string(mAvailableLODLevels));
+            if (mHasVoxelMetadata)
+            {
+                widget.text("Voxel Format Version: " + std::to_string(mVoxelFormatVersion));
+                widget.text("Voxel Producer: " + mVoxelProducer);
+                widget.text("LOD Build Mode: " + mVoxelLodMode);
+            }
+            uint32_t totalNodes = 0;
+            for (auto c : mOctreeNodeCounts)
+                totalNodes += c;
+            widget.text("Octree Total Nodes: " + std::to_string(totalNodes));
         }
-        uint32_t totalNodes = 0;
-        for (auto c : mOctreeNodeCounts)
-            totalNodes += c;
-        widget.text("Octree Total Nodes: " + std::to_string(totalNodes));
     }
 
     // ---- Ray marching controls (original) ----
@@ -854,10 +929,12 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
     {
         if (mSelectedHit)
         {
+            if (mpVoxelInstances)
+                widget.text(fmt::format("Selected instance {}, prototype {}", mSelection.reserved, mSelection.reserved2));
             widget.text("Selected node min cell: " + ToString(mSelectedCellInt));
             widget.text("Selected node size: " + std::to_string(mSelection.nodeSize) + " leaf cells");
             widget.text("Selected node data index: " + std::to_string(mSelectedGbOffset));
-            if (widget.checkbox("Inspect isolated node", mInspectNode))
+            if (!mpVoxelInstances && widget.checkbox("Inspect isolated node", mInspectNode))
             {
                 mOptionsChanged = true;
                 if (mInspectNode)
@@ -931,7 +1008,7 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         }
         widget.tooltip("Scales the angle added by each surface reflection. 0 keeps the incoming angle. Press Enter to apply.");
     }
-    if (mDebug && widget.checkbox("Display NDF", mDisplayNDF))
+    if (mDebug && widget.checkbox(mpVoxelInstances ? "Display NDF (prototype space)" : "Display NDF", mDisplayNDF))
         mOptionsChanged = true;
     if (widget.rgbColor("Clear Color", mClearColor))
         mOptionsChanged = true;

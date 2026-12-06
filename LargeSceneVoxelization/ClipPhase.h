@@ -53,13 +53,20 @@ static inline float3 transformNormal(const float3& localNormal, const glm::mat4&
     return safeNormalize(float3(wn.x, wn.y, wn.z));
 }
 
+// A triangle on an outer grid face belongs to the last cell, including on
+// short axes of the virtual cubic tree. Keep floor(position) in that cell.
+inline float3 lastCellInterior(const GridData& grid) {
+    return {std::nextafter(float(grid.voxelCount.x), 0.f), std::nextafter(float(grid.voxelCount.y), 0.f),
+            std::nextafter(float(grid.voxelCount.z), 0.f)};
+}
+
 inline Triangle makeTriangle(const MeshGeometry& mesh, const glm::mat4& worldM, uint32_t localTid,
-                             const float3& gridMin, const float3& invVoxelSize) {
+                             const float3& gridMin, const float3& invVoxelSize, const float3& clipMax) {
     Triangle tri;
     const uint3 indices = mesh.triangles[localTid];
     for (unsigned i = 0; i < 3; ++i) {
         const auto idx = indices[i];
-        tri.vertices[i] = localToVoxel(mesh.positions[idx], worldM, gridMin, invVoxelSize);
+        tri.vertices[i] = glm::clamp(localToVoxel(mesh.positions[idx], worldM, gridMin, invVoxelSize), float3(0), clipMax);
         tri.uvs[i] = mesh.texCoords[idx];
         tri.normals[i] = transformNormal(mesh.normals[idx], worldM);
     }
@@ -152,6 +159,7 @@ static void clipWorker(
         ++stats.openedShards;
         writersByLevel[result.targetLevel] = &writers.back();
     }
+    const float3 clipMax = lastCellInterior(grid);
     const float3 invVoxelSize(1.0f / grid.voxelSize.x,
                               1.0f / grid.voxelSize.y,
                               1.0f / grid.voxelSize.z);
@@ -167,7 +175,7 @@ static void clipWorker(
             const size_t end = std::min(start + 1024, mesh.triangles.size());
             for (size_t t = start; t < end; ++t) {
                 const auto triangleID = static_cast<uint32_t>(t);
-                Triangle tri = makeTriangle(mesh, instance.transform, triangleID, grid.gridMin, invVoxelSize);
+                Triangle tri = makeTriangle(mesh, instance.transform, triangleID, grid.gridMin, invVoxelSize, clipMax);
                 const TriangleRef ref{instance.meshID, triangleID, mesh.materialID, instIdx};
                 clipHierarchicalToShards(ref, tri, tri.calcAABBInt(), int3(0), 0, maxDepth, writersByLevel);
             }

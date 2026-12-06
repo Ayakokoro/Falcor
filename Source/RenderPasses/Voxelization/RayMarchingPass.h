@@ -1,6 +1,7 @@
 #pragma once
 #include "VoxelizationBase.h"
 #include "VoxelInspector.h"
+#include "VoxelInstanceScene.h"
 #include <Rendering/Lights/EnvMapSampler.h>
 #include <Core/Pass/FullScreenPass.h>
 #include <fstream>
@@ -26,6 +27,8 @@ public:
     virtual bool onMouseEvent(const MouseEvent& mouseEvent) override;
 
 private:
+    VoxelGridAsset loadGrid(const std::filesystem::path& binaryPath);
+    void loadSelection(RenderContext* context);
     void readFileRange(std::ifstream& f, size_t& offset, size_t bytes, void* dst, size_t fileSize);
     bool useTransmissionRoulette() const { return mTransmissionRoulette && mTransmissionRouletteSurvival < 1.f; }
 
@@ -45,8 +48,9 @@ private:
     ref<Fbo> mpFbo;
     std::unique_ptr<EnvMapSampler> mpEnvMapSampler;
 
-    GridData& gridData;
+    GridData gridData{};
     std::vector<std::filesystem::path> filePaths;
+    std::unique_ptr<VoxelInstanceScene> mpVoxelInstances;
     bool mFileListInitialized = false;
     std::string mFileListError;
 

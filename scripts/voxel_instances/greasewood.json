@@ -1,0 +1,17 @@
+{
+  "prototypes": [
+    {"file": "../../resource/comparison_bakes/Greasewood/64/greasewood.bin"}
+  ],
+  "instances": [
+    {"prototype": 0},
+    {
+      "prototype": 0,
+      "transform": [
+        0.60621778, 0, -0.35, 0,
+        0, 0.86, 0, 0,
+        0.36, 0, 0.62353829, 0,
+        0.62, 0.08, 0.18, 1
+      ]
+    }
+  ]
+}

@@ -16,6 +16,7 @@ int main(int argc, char* argv[]) {
     uint32_t resolution = 512;
     uint32_t minResolution = 0;
     bool hasCubicResolution = false;
+    std::optional<ExplicitGridLayout> gridLayout;
     uint32_t sampleFrequency = 1024;
     uint32_t lodLevels = 0;
     uint32_t maxPolygonsPerNode = SAFE_PER_NODE_POLYGON_LIMIT;
@@ -52,6 +53,20 @@ int main(int argc, char* argv[]) {
                 resolution = n;
                 hasCubicResolution = true;
             }
+        } else if (arg == "--grid-layout") {
+            auto read = [&](auto& value) {
+                if (i + 1 >= argc) return false;
+                const std::string_view word = argv[++i];
+                const auto [end, error] = std::from_chars(word.data(), word.data() + word.size(), value);
+                return error == std::errc{} && end == word.data() + word.size();
+            };
+            ExplicitGridLayout layout;
+            if (!read(layout.origin.x) || !read(layout.origin.y) || !read(layout.origin.z) || !read(layout.pitch) ||
+                !read(layout.counts.x) || !read(layout.counts.y) || !read(layout.counts.z)) {
+                std::cerr << "--grid-layout requires minX minY minZ pitch countX countY countZ.\n";
+                return 1;
+            }
+            gridLayout = layout;
         } else if (arg == "--projection-backend" || arg == "--clip-backend") {
             const std::string_view backend = i + 1 < argc ? argv[++i] : "";
             if (backend != "cpu" && backend != "slang") {
@@ -97,8 +112,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (hasCubicResolution && minResolution != 0) {
-        std::cerr << "Specify either -r or --min-resolution.\n";
+    if (int(hasCubicResolution) + int(minResolution != 0) + int(gridLayout.has_value()) > 1) {
+        std::cerr << "Specify only one of -r, --min-resolution or --grid-layout.\n";
         return 1;
     }
 
@@ -108,6 +123,7 @@ int main(int argc, char* argv[]) {
                   << "  -o <path>         Output file (default: <input>_voxelized.bin)\n"
                   << "  -r <N>            Cubic grid resolution, rounded up to a power of two (default: 512)\n"
                   << "  --min-resolution <R>  Fit the scene using R or 2R cells per axis (R must be a power of two)\n"
+                  << "  --grid-layout <x y z pitch nx ny nz>  Fixed enclosing grid, with a power-of-two count per axis\n"
                   << "  -s <N>            Ray samples per octahedral direction (default: 1024)\n"
                   << "  --clip-backend <cpu|slang>  Clip triangles at the leaf and exact LOD levels (default: cpu)\n"
                   << "  --projection-backend <cpu|slang>  Projection maps, visible materials and visibility masks (default: cpu)\n"
@@ -135,6 +151,7 @@ int main(int argc, char* argv[]) {
     VoxelizationConfig config;
     config.baseResolution = resolution;
     config.minResolution = minResolution;
+    config.gridLayout = gridLayout;
     config.visibilityBitmask = visibilityBitmask;
     config.sampleFrequency = sampleFrequency;
     config.useSpecGlossMaterials = useSpecGlossMaterials;
@@ -145,7 +162,11 @@ int main(int argc, char* argv[]) {
     std::cout << "=== LargeSceneVoxelization ===" << std::endl;
     std::cout << "  Input:       " << inputPath << std::endl;
     std::cout << "  Output:      " << outputPath << std::endl;
-    if (minResolution)
+    if (gridLayout)
+        std::cout << "  Grid layout: " << gridLayout->counts.x << " x " << gridLayout->counts.y << " x "
+                  << gridLayout->counts.z << ", pitch " << gridLayout->pitch << ", min (" << gridLayout->origin.x
+                  << ", " << gridLayout->origin.y << ", " << gridLayout->origin.z << ")\n";
+    else if (minResolution)
         std::cout << "  Min resolution: " << minResolution << " (scene-fitted grid)" << std::endl;
     else
         std::cout << "  Resolution:  " << resolution << std::endl;

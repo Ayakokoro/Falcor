@@ -1,0 +1,167 @@
+#pragma once
+
+float worldCellLength(HitResult hit, float3 direction)
+{
+    VoxelInstance inst = voxelInstances[hit.placement.instanceID];
+    return voxelPrototypes[hit.placement.prototypeID].originAndPitch.w / length(inst.toLocal(direction,0));
+}
+
+// Each candidate traces its local tree in cell units. The shared segment and cursor
+// order actual ellipsoid hits in world ray units, including overlapping instances.
+HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, RayCone cone,
+                             int fixedLod, OctreeQuery mode, float shadowSample, out float coverage)
+{
+    HitResult best = {};
+    coverage = 0.0f;
+    RayDesc desc;
+    desc.Origin = ray.origin;
+    desc.Direction = ray.direction;
+    desc.TMin = cursor.hit ? max(0.0f,cursor.placement.t * (1.0f-2e-6f)) : 0.0f;
+    desc.TMax = ray.primary ? length(ray.cameraEnd-ray.origin) : 3.402823466e38f;
+    if (limit >= 0.0f) desc.TMax = min(desc.TMax,limit);
+    if (desc.TMax <= desc.TMin) return best;
+
+    RayQuery<RAY_FLAG_SKIP_TRIANGLES> query;
+    query.TraceRayInline(voxelSceneAS, RAY_FLAG_NONE, 255, desc);
+    [loop] while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_PROCEDURAL_PRIMITIVE) continue;
+        uint id = query.CandidateInstanceID();
+        VoxelInstance inst = voxelInstances[id];
+        uint assetID = inst.metadata.x;
+        VoxelPrototype asset = voxelPrototypes[assetID];
+        float pitch = asset.originAndPitch.w;
+        float3 start = (inst.toLocal(ray.origin,1)-asset.originAndPitch.xyz)/pitch;
+        bool source = ray.sourceSize != 0 && id == ray.sourceInstance;
+        if (source) start = ray.sourceCell;
+        float3 velocity = inst.toLocal(ray.direction,0)/pitch;
+        float rate = length(velocity);
+        float3 direction = velocity/rate;
+        float3 count = float3(asset.shapeAndDepth.xyz);
+        float3 from;
+        if (ray.primary)
+        {
+            // Match the original camera/grid clipping and bias in single-grid renders.
+            float3 end = (inst.toLocal(ray.cameraEnd,1)-asset.originAndPitch.xyz)/pitch;
+            float2 interval = clip(0.0f,count,start,end);
+            if (interval.x < 0.0f) continue;
+            float entry = min(interval.x + 1e-6f, (interval.x+interval.y)*0.5f);
+            from = start + entry * (end-start);
+        }
+        else if (source)
+        {
+            // Use the same source-cell departure as a single-grid shadow/reflection.
+            // Other TLAS candidates still start at the world origin of the new ray.
+            from = start;
+        }
+        else
+        {
+            float2 x = intersect(0.0f,count.x,start.x,direction.x);
+            float2 y = intersect(0.0f,count.y,start.y,direction.y);
+            float2 z = intersect(0.0f,count.z,start.z,direction.z);
+            float entry = max(0.0f,max(x.x,max(y.x,z.x)));
+            float exit = min(x.y,min(y.y,z.y));
+            if (exit < entry) continue;
+            from = start + direction*entry;
+        }
+        float entryT = max(0.0f,dot(from-start,direction)/rate);
+        float currentLimit = mode == OctreeQuery::FirstHit && best.hit ?
+            min(desc.TMax,best.placement.t+max(abs(best.placement.t)*2e-6f,1e-8f)) : desc.TMax;
+        if (entryT > currentLimit) continue;
+        LocalGridQuery job = {};
+        job.instanceID = id;
+        job.prototypeID = assetID;
+        job.anchorCell = start;
+        job.cellsPerWorldUnit = rate;
+        job.cursorT = cursor.hit ? cursor.placement.t : -1.0f;
+        job.cursorInstance = cursor.placement.instanceID;
+        job.cursorPayload = cursor.gbIndex;
+        // Convert a world cone radius to local cells. Both rotations and uniform
+        // scales are exact. For anisotropy use the largest stretch perpendicular to
+        // this ray; an inflated footprint avoids underfiltering scaled prototypes.
+        float3 axisU,axisV;
+        buildTBN(axisU,axisV,ray.direction);
+        float3 u = inst.toLocal(axisU,0)/pitch;
+        float3 v = inst.toLocal(axisV,0)/pitch;
+        float uu = dot(u,u), vv = dot(v,v), uv = dot(u,v);
+        float radialRate = sqrt(0.5f*(uu+vv+length(float2(uu-vv,2.0f*uv))));
+        RayCone localCone = { cone.tanHalfAngle * radialRate / rate,
+                              (ray.radius + entryT*cone.tanHalfAngle) * radialRate };
+        float localCoverage;
+        float threshold = mode == OctreeQuery::Shadow ? saturate((shadowSample-coverage)/max(1.0f-coverage,1e-30f)) : 0.0f;
+        // -1 is the single-tree unlimited-distance convention.
+        float localLimit = currentLimit < 1e30f ? max((currentLimit-entryT)*rate,1e-8f) : -1.0f;
+        int localLod = fixedLod;
+        if (asset.resources.y == 0)
+            localLod = 0;
+        else if (ray.inheritedWidth > 0)
+            localLod = clamp(int(round(log2(rate*ray.inheritedWidth))),0,int(asset.resources.y));
+        HitResult hit = traceOctree(job, from,direction,localLimit,source ? ray.sourceSize : 0,localCone,0,localLod,
+                                    mode,localCoverage,threshold,0,ray.sourceMin,cursor.hit);
+        if (mode != OctreeQuery::FirstHit)
+            coverage += (1.0f-coverage) * localCoverage;
+        if (hit.hit)
+        {
+            hit.placement.instanceID = id;
+            hit.placement.prototypeID = assetID;
+            hit.placement.segment = ray;
+            if (mode == OctreeQuery::Shadow) return hit;
+            if (!best.hit || hit.placement.t < best.placement.t ||
+                (hit.placement.t == best.placement.t && id < best.placement.instanceID))
+            {
+                best = hit;
+                // Keep coincident candidates eligible for deterministic instance-ID tie breaking.
+                float bound = hit.placement.t+max(abs(hit.placement.t)*2e-6f,1e-8f);
+                if (mode == OctreeQuery::FirstHit && bound > desc.TMin && bound < query.CommittedRayT())
+                    query.CommitProceduralPrimitiveHit(bound);
+            }
+        }
+    }
+    return best;
+}
+
+InstanceRay outgoingInstanceRay(HitResult hit, float3 direction, float3 biasW, float radius)
+{
+    InstanceRay ray = {};
+    VoxelPrototype asset = voxelPrototypes[hit.placement.prototypeID];
+    VoxelInstance inst = voxelInstances[hit.placement.instanceID];
+    float pitch = asset.originAndPitch.w;
+    ray.origin = inst.toWorld(asset.originAndPitch.xyz + hit.cell*pitch,1) + biasW;
+    ray.sourceCell = hit.cell + inst.toLocal(biasW,0)/pitch;
+    ray.direction = direction;
+    ray.sourceSize = hit.nodeSize;
+    ray.sourceInstance = hit.placement.instanceID;
+    ray.sourceMin = hit.nodeMinCell;
+    ray.radius = radius;
+    return ray;
+}
+
+HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool straightThrough)
+{
+    InstanceRay ray = straightThrough ? hit.placement.segment : outgoingInstanceRay(hit,direction,0,cone.bias);
+    if (!straightThrough && reflectionLodMode == 0u)
+        ray.inheritedWidth = worldCellLength(hit,direction)*hit.nodeSize;
+    float unused;
+    return traceInstanceScene(ray,-1.0f,straightThrough ? hit : (HitResult)0,cone,-1,OctreeQuery::FirstHit,0,unused);
+}
+
+float calcLightVisibility(HitResult hit,float3 direction,float3 normal,float distance,RayCone cone,inout UniformSampleGenerator sg)
+{
+    float3 biasW = normal*shadowBias;
+    float limit = -1.0f;
+    if (distance >= 0.0f)
+    {
+        limit = distance - dot(biasW,direction) - 2.0f*worldCellLength(hit,direction);
+        if (limit <= 0) return 1;
+    }
+    InstanceRay ray = outgoingInstanceRay(hit,direction,biasW,cone.bias);
+    ray.inheritedWidth = worldCellLength(hit,direction)*hit.nodeSize;
+    float coverage;
+    float sample = 0;
+#if CHECK_COVERAGE
+    sample = sampleNext1D(sg);
+#endif
+    HitResult blocker = traceInstanceScene(ray,limit,(HitResult)0,cone,(int)firstbithigh(hit.nodeSize),
+                                          OctreeQuery::Shadow,sample,coverage);
+    return blocker.hit ? 0 : 1;
+}

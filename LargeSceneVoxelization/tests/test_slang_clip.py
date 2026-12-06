@@ -95,6 +95,8 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     with scratch_directory(work) as root:
         scene = boundary_scene(root)
+        bake_pair(executable, root, scene, ['--grid-layout', '-2', '-1', '-0.5', '0.25', '16', '8', '4',
+                                           '-l', '0'], masks=True)
         bake_pair(executable, root, scene, ['--min-resolution', '4', '-l', '2', '--lod-mode', 'brute-force'],
                   exact_lods=2, masks=True)
         bake_pair(executable, root, scene, ['--min-resolution', '4', '-l', '0'], memory=True, masks=True)

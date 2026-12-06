@@ -8,7 +8,17 @@ example use
 .\build\Release\LargeSceneVoxelization.exe "..\Scene\SimplePlane\simpleplane.fbx" -o "..\resource\SimplePlane_fitted.bin" --min-resolution 512
 ```
 
-`-r N` 选择原有的立方网格。两种模式生成的 `.bin` 均可由 `RayMarchingPass` 直接读取。
+`-r N` 选择立方网格。已有体素布局时，`--grid-layout minX minY minZ pitch nx ny nz` 按给定原点、立方体素边长和三个轴的体素数烘焙。每个轴的格数须为 2 的幂，输入几何应位于指定范围内。例如 `--grid-layout -500 -1.953125 -500 3.90625 256 1 256` 对应一层厚的地面原型。三种布局均使用同一 `.bin` 格式。
+
+## 从 GLB 摆放体素实例
+
+[渲染端用法与 Greasewood 双实例示例](../docs/usage/voxel-instances.md)
+
+将每个源 mesh 在自身局部坐标中烘焙一次，按源 mesh 索引命名为 `mesh_000.bin`、`mesh_001.bin` 等，并与相应的材质和可见性文件放在同一目录。从仓库根目录运行以下命令生成 `RayMarchingPass` 的 `voxelScene` 清单。导出器遍历 GLB 的活动场景，将父子节点变换累乘为原型到世界的矩阵，共享同一 mesh 的节点引用同一份网格。
+
+```powershell
+python scripts/python/export_voxel_instances.py Scene/metropolis/Metropolis.glb resource/comparison_bakes/Metropolis/instanced-max256/grids resource/comparison_bakes/Metropolis/instanced-max256/instances.json
+```
 
 ## 用 CPU 一次裁剪多个精确 LOD
 

@@ -32,6 +32,10 @@ target_sources(Voxelization PRIVATE
 
     RayMarchingPass.cpp
     RayMarchingPass.h
+    VoxelInstanceScene.cpp
+    VoxelInstanceScene.h
+    VoxelInstanceResources.slang
+    VoxelInstanceTraversal.slang
     TransmissionLeafBricks.h
     RayMarching.ps.slang
     DisplayNDF.ps.slang
