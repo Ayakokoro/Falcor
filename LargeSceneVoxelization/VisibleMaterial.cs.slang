@@ -204,7 +204,8 @@ void fitMaterial(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             normal = normalizeOrZero(normal);
             diffuse /= float(samples);
             specular /= float(samples);
-            roughness /= float(samples);
+            // A reciprocal multiply can round n/n one ULP above the valid roughness range.
+            roughness = roughness == float(samples) ? 1.0f : roughness / float(samples);
         }
     }
     GroupMemoryBarrierWithGroupSync();
