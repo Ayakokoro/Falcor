@@ -6,6 +6,7 @@
 #endif
 #include "SdfField.slang"
 #include "Intersection.slang"
+import Utils.Color.ColorHelpers;
 #if GPIS_UNIFIED_FIELD
 #include "UnifiedGPIS.slang"
 #endif
@@ -81,8 +82,13 @@ struct PassParameters
     float2 gHeightRange;
     float gLatticeSpacingInEll;
     float gKernelRadiusInEll;
+    uint gUseRussianRoulette;
+    uint gRussianRouletteStartBounce;
     int gStationaryRadius;
     float2 gStationaryInvVariance;
+#if GPIS_UNIFIED_FIELD
+    float gFieldBandSigma;
+#endif
 #if GPIS_SECOND_FIELD
     uint gSurfaceEnabled, gCloudEnabled;
     float3 gCloudCenter, gCloudRadii;
@@ -185,19 +191,30 @@ void main(uint3 threadID : SV_DispatchThreadID)
     [loop]
     for (uint bounce = 0; bounce <= 20; ++bounce)
     {
+        uint flightSeed = latticeHash(seed + (bounce + 1u) * 0x9e3779b9u);
+        // At the start of this flight all scattering branches have already applied
+        // the albedo for exactly 'bounce' hits. Use a separate draw before tracing.
+        if (CB.gUseRussianRoulette != 0u && bounce >= CB.gRussianRouletteStartBounce)
+        {
+            float weight = luminance(throughput);
+            if (weight <= 0.f) break;
+            float survival = clamp(weight, 0.05f, 0.95f);
+            float u = (float(latticeHash(flightSeed ^ 0xa511e9b3u) >> 9) + 0.5f) / 8388608.f;
+            if (u >= survival) break;
+            throughput /= survival;
+        }
         float lightDistance;
         float3 light = incidentLight(origin, direction, lightDistance);
         float2 span = float2(0.f, lightDistance);
         bool hit = false;
         float distance = 0.f;
-        uint flightSeed = latticeHash(seed + (bounce + 1u) * 0x9e3779b9u);
         float3 birthGradient = gradient;
 #if GPIS_UNIFIED_FIELD
         float cloudWeight = 0.f;
         if (clipBox(origin, direction, gField.boundsMin, gField.boundsMax, span))
         {
             hit = unifiedGPISIntersect(origin, direction, span.x, span.y, flightSeed, spacing, CB.gKernelRadiusInEll,
-                                       bounce != 0, birthGradient, distance, gradient, cloudWeight);
+                                       CB.gFieldBandSigma, bounce != 0, birthGradient, distance, gradient, cloudWeight);
         }
 #else
         bool traceSurface = true;

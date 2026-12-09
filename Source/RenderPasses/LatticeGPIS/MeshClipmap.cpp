@@ -78,6 +78,7 @@ MeshClipmap::MeshClipmap(ref<Device> device, uint32_t resolution, uint32_t level
 void MeshClipmap::initialize(ref<Device> device, uint32_t levelCount, float coarseSpacing)
 {
     mLevels.resize(levelCount);
+    mFirstLevel = levelCount;
     for (uint32_t i = 0; i < levelCount; ++i)
         mLevels[i].spacing = std::ldexp(coarseSpacing, int(i) - int(levelCount - 1));
     const float3 maxPerAxis = max(abs(mBounds.minPoint), abs(mBounds.maxPoint));
@@ -97,60 +98,106 @@ AABB MeshClipmap::getMeshBounds() const
     return mpMesh->getBounds();
 }
 
-void MeshClipmap::update(RenderContext* context, float3 cameraPosition)
+MeshClipmap::MeshClipmap(ref<Device> device, const MeshClipmap& spatialField)
+    : mSampleFieldRow(spatialField.mSampleFieldRow), mBounds(spatialField.mBounds), mResolution(9)
 {
-    FALCOR_CHECK(std::isfinite(cameraPosition.x) && std::isfinite(cameraPosition.y) && std::isfinite(cameraPosition.z),
-                 "LatticeGPIS: clipmap camera position must be finite.");
-    mUpdatedVoxels = 0;
-    mDistances.clear();
-    mFieldValues.clear();
-    mRows.clear();
-    const int coarsest = int(mLevels.size()) - 1;
-    updateLevel(coarsest, int3(0));
-    mFirstLevel = uint32_t(coarsest);
-    for (int i = coarsest - 1; i >= 0; --i)
-    {
-        const Level& parent = mLevels[i + 1];
-        const int childWidthInParent = (mResolution - 1) / 2;
-        int3 origin;
-        bool nearWindow = true;
-        for (int axis = 0; axis < 3; ++axis)
-        {
-            const double camera = (double(cameraPosition[axis]) - mBounds.minPoint[axis]) / parent.spacing;
-            const int lower = parent.origin[axis] + 1;
-            const int upper = parent.origin[axis] + childWidthInParent - 1;
-            const int start = int(std::clamp(std::round(camera - childWidthInParent * 0.5), double(lower), double(upper)));
-            origin[axis] = 2 * start;
-            nearWindow &= camera >= start - 1.0 && camera <= start + childWidthInParent + 1.0;
-        }
-        // The root remains visible from any distance. A far camera is not pinned to
-        // the nearest face of the mesh, which would waste work on distant detail.
-        if (!nearWindow) break;
-        updateLevel(i, origin);
-        mFirstLevel = uint32_t(i);
-    }
-    if (!mRows.empty())
-    {
-        upload(context);
-        // Commit origins only after every sampled level has been uploaded. A failed update
-        // leaves dirty levels invalid so the next attempt completely refreshes them.
-        for (size_t i = mFirstLevel; i < mLevels.size(); ++i) mLevels[i].valid = true;
-    }
+    const int stride = (spatialField.mResolution - 1) / (mResolution - 1);
+    initialize(device, 1, spatialField.mLevels.back().spacing * stride);
 }
 
-void MeshClipmap::updateLevel(int index, int3 origin)
+float MeshClipmap::getFinestActiveSpacing() const
 {
-    Level& level = mLevels[index];
-    const int3 delta = origin - level.origin;
-    if (level.valid && all(delta == int3(0))) return;
+    if (getActiveLevelCount()) return mLevels[mFirstLevel].spacing;
+    return mpPreview ? mpPreview->getFinestSpacing() : mLevels.back().spacing;
+}
 
+bool MeshClipmap::FrameBudget::exhausted() const
+{
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    return milliseconds > 0.0 && Milliseconds(std::chrono::steady_clock::now() - start).count() >= milliseconds;
+}
+
+bool MeshClipmap::childOrigin(const Level& parent, float3 cameraPosition, int3& origin) const
+{
+    const int childWidthInParent = (mResolution - 1) / 2;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const double camera = (double(cameraPosition[axis]) - mBounds.minPoint[axis]) / parent.spacing;
+        const int lower = parent.origin[axis] + 1;
+        const int upper = parent.origin[axis] + childWidthInParent - 1;
+        const int start = int(std::clamp(std::round(camera - childWidthInParent * 0.5), double(lower), double(upper)));
+        if (camera < start - 1.0 || camera > start + childWidthInParent + 1.0) return false;
+        origin[axis] = 2 * start;
+    }
+    return true;
+}
+
+bool MeshClipmap::update(RenderContext* context, float3 cameraPosition, double budgetMs)
+{
+    FALCOR_CHECK(all(isfinite(cameraPosition)) && std::isfinite(budgetMs) && budgetMs >= 0.0,
+                 "LatticeGPIS: expected a finite camera position and a finite nonnegative clipmap update budget.");
+    FrameBudget budget{std::chrono::steady_clock::now(), budgetMs};
+    mUpdatedVoxels = 0;
+    const int coarsest = int(mLevels.size()) - 1;
+    if (budgetMs > 0.0 && !mLevels.back().valid && !mpPreview && mSampleFieldRow && mResolution > 9)
+    {
+        // A 9^3 preview covers precisely the root bounds while the full root is being sampled.
+        std::unique_ptr<MeshClipmap> preview(new MeshClipmap(context->getDevice(), *this));
+        preview->update(context, cameraPosition);
+        mUpdatedVoxels = preview->getUpdatedVoxelCount();
+        mpPreview = std::move(preview);
+        return true;
+    }
+
+    const uint32_t previousFirst = mFirstLevel;
+    mFirstLevel = uint32_t(mLevels.size());
+    bool published = false;
+    for (int i = coarsest; i >= 0; --i)
+    {
+        int3 origin(0);
+        if (i < coarsest && !childOrigin(mLevels[i + 1], cameraPosition, origin)) break;
+        Level& level = mLevels[i];
+        if (!level.valid || any(level.origin != origin))
+        {
+            // Always advance at least one batch in a working frame, even with a tiny budget.
+            if (mUpdatedVoxels && budget.exhausted()) break;
+            const bool obsolete = any(level.origin != origin) &&
+                (budgetMs == 0.0 || any(abs(level.origin - origin) >= int3(mResolution)));
+            if (level.dirtyRegions.empty() || obsolete) beginUpdate(level, origin);
+            // The minimum-size root itself serves as the initial preview.
+            const bool needsInitialRoot = i == coarsest && !mpPreview;
+            advanceUpdate(context, i, needsInitialRoot ? FrameBudget{budget.start, 0.0} : budget);
+            if (!level.valid) break;
+            if (i < coarsest && any(level.origin != origin))
+            {
+                // The camera moved during the fill. A completed window is still a valid
+                // world-space refinement as long as its transition faces are inside its parent.
+                const int3 parentOrigin = mLevels[i + 1].origin;
+                const int3 lower = 2 * (parentOrigin + 1);
+                const int3 upper = 2 * (parentOrigin + (mResolution - 1) / 2 - 1);
+                if (any(level.origin < lower) || any(level.origin > upper)) break;
+            }
+            published = true;
+        }
+        mFirstLevel = uint32_t(i);
+    }
+    if (mLevels.back().valid) mpPreview.reset();
+    return published || previousFirst != mFirstLevel;
+}
+
+void MeshClipmap::beginUpdate(Level& level, int3 origin)
+{
+    const int3 delta = origin - level.origin;
     const bool refill = !level.valid || any(abs(delta) >= int3(mResolution));
+    level.dirtyRegions.clear();
+    level.regionIndex = 0;
+    level.nextRow = 0;
     level.valid = false;
     level.origin = origin;
     if (refill)
     {
         level.ringOffset = int3(0);
-        sampleRegion(index, int3(0), int3(mResolution));
+        level.dirtyRegions.push_back({int3(0), int3(mResolution)});
     }
     else
     {
@@ -166,34 +213,71 @@ void MeshClipmap::updateLevel(int index, int3 origin)
             {
                 int3 slabStart = lower;
                 slabStart[axis] = mResolution - delta[axis];
-                sampleRegion(index, slabStart, upper);
+                level.dirtyRegions.push_back({slabStart, upper});
                 upper[axis] = slabStart[axis];
             }
             if (delta[axis] < 0)
             {
                 int3 slabEnd = upper;
                 slabEnd[axis] = -delta[axis];
-                sampleRegion(index, lower, slabEnd);
+                level.dirtyRegions.push_back({lower, slabEnd});
                 lower[axis] = slabEnd[axis];
             }
         }
     }
 }
 
-void MeshClipmap::sampleRegion(int index, int3 lower, int3 upper)
+void MeshClipmap::advanceUpdate(RenderContext* context, int index, const FrameBudget& budget)
+{
+    Level& level = mLevels[index];
+    size_t regionIndex = level.regionIndex;
+    int row = level.nextRow;
+    mDistances.clear();
+    mFieldValues.clear();
+    mRows.clear();
+    do
+    {
+        const Region& region = level.dirtyRegions[regionIndex];
+        const int3 size = region.upper - region.lower;
+        const int totalRows = size.y * size.z;
+        const int remaining = totalRows - row;
+        // Both long SDF rows and many short rows have a cost. Check the clock between small parallel batches.
+        const int batch = budget.milliseconds > 0.0 ? std::min(remaining, std::min(32, 1024 / size.x)) : remaining;
+        sampleRows(index, region, row, batch);
+        row += batch;
+        if (row == totalRows)
+        {
+            ++regionIndex;
+            row = 0;
+        }
+    } while (regionIndex < level.dirtyRegions.size() && !budget.exhausted());
+
+    // Only acknowledge rows after their upload was submitted. A failed batch can be repeated.
+    upload(context);
+    level.regionIndex = regionIndex;
+    level.nextRow = row;
+    if (regionIndex == level.dirtyRegions.size())
+    {
+        level.valid = true;
+        level.dirtyRegions.clear();
+    }
+}
+
+void MeshClipmap::sampleRows(int index, const Region& region, int firstRow, int rowCount)
 {
     const Level& level = mLevels[index];
-    const int3 size = upper - lower;
+    const int3 size = region.upper - region.lower;
     const size_t base = mSampleFieldRow ? mFieldValues.size() : mDistances.size();
     const size_t rowBase = mRows.size();
-    const size_t newSize = base + size_t(size.x) * size.y * size.z;
+    const size_t newSize = base + size_t(size.x) * rowCount;
     if (mSampleFieldRow) mFieldValues.resize(newSize);
     else mDistances.resize(newSize);
-    mRows.resize(rowBase + size_t(size.y) * size.z);
-    NumericRange<int> rows(0, size.y * size.z);
+    mRows.resize(rowBase + rowCount);
+    NumericRange<int> rows(0, rowCount);
     std::for_each(std::execution::par, rows.begin(), rows.end(), [&](int row)
     {
-        const int3 local = lower + int3(0, row % size.y, row / size.y);
+        const int logicalRow = firstRow + row;
+        const int3 local = region.lower + int3(0, logicalRow % size.y, logicalRow / size.y);
         const int3 node = level.origin + local;
         const float3 start(mBounds.minPoint.x, mBounds.minPoint.y + node.y * level.spacing, mBounds.minPoint.z + node.z * level.spacing);
         const uint32_t offset = uint32_t(base + size_t(row) * size.x);
@@ -227,11 +311,16 @@ void MeshClipmap::upload(RenderContext* context)
     const uint32_t groupsX = std::min(256u, uint32_t(mRows.size()));
     vars["gGroupsX"] = groupsX;
     mpUploadPass->execute(context, groupsX * 64, (uint32_t(mRows.size()) + groupsX - 1) / groupsX);
-    mUpdatedVoxels = mSampleFieldRow ? mFieldValues.size() : mDistances.size();
+    mUpdatedVoxels += mSampleFieldRow ? mFieldValues.size() : mDistances.size();
 }
 
 void MeshClipmap::bind(const ShaderVar& var) const
 {
+    if (mpPreview && !getActiveLevelCount())
+    {
+        mpPreview->bind(var);
+        return;
+    }
     var["clipValues"] = mpAtlas;
     var["boundsMin"] = mBounds.minPoint;
     var["boundsMax"] = mBounds.maxPoint;

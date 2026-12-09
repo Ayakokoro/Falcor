@@ -6,10 +6,19 @@ and cloud band. A ray samples one random field through the transition.
 fieldBlendWidth sets the width of the transition in mean-field units (world
 distance). cloudDensityTranslation moves the band, and cloudExtinctionScale
 controls its density-to-mean conversion.
+fieldBandSigma=3 lets rays skip cells where zero lies outside the local
+three-sigma band. This approximation can miss rare crossings. Set it to 0
+to trace with the original intersection bounds.
+Russian roulette starts after three scattering events. Set useRussianRoulette
+to False to compare against the fixed-depth path tracer.
+clipmapUpdateBudgetMs is the CPU sampling budget per frame. A 9x9x9 preview
+covers the scene at startup, and each finer grid appears once its upload is
+complete. Set the budget to 0 for an immediate full-quality frame.
 Enable GPIS > Show clipmap voxels to inspect the cells around the mountain
 and cloud surfaces, or pass visualizeClipmap=True below. Brown cells have
 mountain parameters and blue cells have cloud parameters. The cell size
-follows the active clipmap level.
+follows the active clipmap level. The view uses fieldBandSigma when enabled
+and a two-sigma band when disabled.
 """
 from pathlib import Path
 from runpy import run_path
@@ -23,9 +32,13 @@ make_graph = run_path(str(scene_dir.parents[1] / "scripts" / "LatticeGPIS.py"))[
 graph = make_graph(
     meshFile=str(scene_dir / "Ridge.obj"),
     kernelMode="spatial",
+    useRussianRoulette=True,
+    russianRouletteStartBounce=3,
     fieldBlendWidth=0.04,
+    fieldBandSigma=3.0,
     clipmapResolution=65,
     clipmapLevels=6,
+    clipmapUpdateBudgetMs=2.0,
     correlationLength=0.055,
     amplitude=0.004,
     cloudEnabled=True,

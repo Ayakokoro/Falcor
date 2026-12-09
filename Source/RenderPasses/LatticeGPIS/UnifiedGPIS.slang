@@ -25,6 +25,21 @@ struct UnifiedFieldCell
 {
     float4 nodes[8];
 
+    // The extrema of the trilinear fields mean +/- k*sigma lie at corners.
+    // Their sign bounds the nominal band. Gaussian realizations can exceed it.
+    float bandSide(float k)
+    {
+        float lower = 3.402823466e38f, upper = -3.402823466e38f;
+        [unroll] for (int j = 0; j < 8; ++j)
+        {
+            float mu = nodes[j].x;
+            float width = k * nodes[j].y + 1.e-5f * abs(mu);
+            lower = min(lower, mu - width);
+            upper = max(upper, mu + width);
+        }
+        return lower > 0.f ? 1.f : (upper < 0.f ? -1.f : 0.f);
+    }
+
     void channelRange(out float4 lo, out float4 hi)
     {
         lo = hi = nodes[0];
@@ -95,16 +110,23 @@ struct UnifiedFlight
         return 6.2f * sigma * 0.9f * sqrt(s) * (value + (width / (3.f * ell)) * slope);
     }
 
-    float cellSign(float4 lo, float4 hi, float t, float cellEnd)
+    float cellSign(UnifiedFieldCell cell, float fieldBandSigma, float t, float cellEnd)
     {
+        float4 lo, hi;
+        cell.channelRange(lo, hi);
         if (lo.x <= 0.f && hi.x >= 0.f) return 0.f;
         float bound = 0.f;
         if (hi.y > 0.f)
         {
-            if (any(lo.yz != hi.yz)) return 0.f;
             // Coefficients corrected at birth are confined to its finite
             // support. Both endpoints of every later piece must miss it.
             if (birth.active && t <= radiusInEll * (birth.profile.ell + hi.z) + spacing) return 0.f;
+            if (fieldBandSigma > 0.f)
+            {
+                float side = cell.bandSide(fieldBandSigma);
+                if (side != 0.f) return side;
+            }
+            if (any(lo.yz != hi.yz)) return 0.f;
             // Successive float(knot)*spacing endpoints can be farther than
             // spacing by a pair of rounding errors on a long flight.
             float knotWidthBound = spacing + 2.4e-7f * cellEnd;
@@ -137,7 +159,7 @@ int unifiedNextKnot(float t, float spacing)
 }
 
 bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tFar, uint seed,
-                          float spacing, float radiusInEll, bool conditioned, float3 birthGradient,
+                          float spacing, float radiusInEll, float fieldBandSigma, bool conditioned, float3 birthGradient,
                           out float hitDistance, out float3 hitGradient, out float cloudWeight)
 {
     hitDistance = cloudWeight = 0.f;
@@ -160,9 +182,7 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
         UnifiedFieldCell cell = loadUnifiedCell(grid);
         float nearest = min(edges.x, min(edges.y, edges.z));
         float cellEnd = min(nearest, grid.end);
-        float4 lo, hi;
-        cell.channelRange(lo, hi);
-        float side = (t == 0.f && conditioned) ? 0.f : flight.cellSign(lo, hi, t, cellEnd);
+        float side = (t == 0.f && conditioned) ? 0.f : flight.cellSign(cell, fieldBandSigma, t, cellEnd);
         if (side != 0.f)
         {
             if (t == 0.f) orientation = side;

@@ -1,18 +1,5 @@
-// Draw whole clipmap cells intersecting the two-sigma band, using the same
+// Draw whole clipmap cells intersecting the selected band, using the same
 // finest-level selection and transition nodes as unified GPIS intersections.
-bool inClipmapVoxelBand(UnifiedFieldCell cell)
-{
-    float lower = 3.4e38f, upper = -3.4e38f;
-    [unroll] for (int j = 0; j < 8; ++j)
-    {
-        float2 ms = cell.nodes[j].xy;
-        lower = min(lower, ms.x - 2.f * ms.y);
-        upper = max(upper, ms.x + 2.f * ms.y);
-    }
-    // Both combinations are trilinear; their extrema occur at the corners.
-    return lower <= 0.f && upper >= 0.f;
-}
-
 float2 voxelFaceUV(float3 p, int axis)
 {
     return axis == 0 ? p.yz : (axis == 1 ? p.xz : p.xy);
@@ -80,7 +67,7 @@ float3 clipmapVoxelView(float3 origin, float3 direction, float rayLength)
         if (cellEnd > t)
         {
             UnifiedFieldCell cell = loadUnifiedCell(grid);
-            if (inClipmapVoxelBand(cell))
+            if (cell.bandSide(CB.gFieldBandSigma > 0.f ? CB.gFieldBandSigma : 2.f) == 0.f)
                 return shadeClipmapVoxel(grid, cell, t, cellEnd, span.x, direction, rayLength);
             t = cellEnd;
         }

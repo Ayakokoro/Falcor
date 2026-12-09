@@ -43,6 +43,7 @@ private:
         std::filesystem::path baseColorTexture;
         uint32_t clipmapResolution = 33;
         uint32_t clipmapLevels = 8;
+        float clipmapUpdateBudgetMs = 2.f;
         std::string gridName = "sdf";
         KernelMode kernelMode = KernelMode::Stationary;
         float correlationLength = 0.2f;
@@ -53,6 +54,7 @@ private:
         float latticeSpacingInEll = 0.5f;
         float kernelRadiusInEll = 3.f;
         float fieldBlendWidth = 0.04f;
+        float fieldBandSigma = 0.f;
         bool visualizeClipmap = false;
         bool surfaceEnabled = true;
         bool cloudEnabled = false;
@@ -70,6 +72,8 @@ private:
         float cloudExtinctionScale = 1.f;
         float cloudDensityWorldScale = 1.f;
         float3 cloudDensityTranslation = float3(0.f);
+        bool useRussianRoulette = false;
+        uint32_t russianRouletteStartBounce = 3;
         uint32_t seed = 0;
         bool usesUnifiedField() const { return kernelMode == KernelMode::Spatial; }
         bool showsClipmapVoxels() const { return usesUnifiedField() && visualizeClipmap; }

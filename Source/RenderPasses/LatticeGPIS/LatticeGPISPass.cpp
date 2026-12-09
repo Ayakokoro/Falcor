@@ -43,6 +43,7 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("meshFile", options.meshFile);
     props.getTo("clipmapResolution", options.clipmapResolution);
     props.getTo("clipmapLevels", options.clipmapLevels);
+    props.getTo("clipmapUpdateBudgetMs", options.clipmapUpdateBudgetMs);
     FALCOR_CHECK(!(props.has("sdfFile") && props.has("meshFile") && !options.sdfFile.empty() && !options.meshFile.empty()),
                  "Choose a single geometry source, either meshFile or sdfFile.");
     if (props.has("sdfFile") && !options.sdfFile.empty()) options.meshFile.clear();
@@ -60,6 +61,7 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("latticeSpacingInEll", options.latticeSpacingInEll);
     props.getTo("kernelRadiusInEll", options.kernelRadiusInEll);
     props.getTo("fieldBlendWidth", options.fieldBlendWidth);
+    props.getTo("fieldBandSigma", options.fieldBandSigma);
     props.getTo("visualizeClipmap", options.visualizeClipmap);
     props.getTo("surfaceEnabled", options.surfaceEnabled);
     props.getTo("cloudEnabled", options.cloudEnabled);
@@ -77,6 +79,8 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("cloudExtinctionScale", options.cloudExtinctionScale);
     props.getTo("cloudDensityWorldScale", options.cloudDensityWorldScale);
     props.getTo("cloudDensityTranslation", options.cloudDensityTranslation);
+    props.getTo("useRussianRoulette", options.useRussianRoulette);
+    props.getTo("russianRouletteStartBounce", options.russianRouletteStartBounce);
     props.getTo("seed", options.seed);
     setOptions(std::move(options), props);
 }
@@ -221,6 +225,11 @@ AABB LatticeGPISPass::Options::cloudBounds(const DensityClipmap* density) const
 
 void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap* density) const
 {
+    FALCOR_CHECK(russianRouletteStartBounce >= 1 && russianRouletteStartBounce <= 20,
+                 "Russian roulette start bounce must be in [1, 20].");
+    FALCOR_CHECK(std::isfinite(clipmapUpdateBudgetMs) && clipmapUpdateBudgetMs >= 0.f,
+                 "Clipmap update budget must be finite and nonnegative.");
+    FALCOR_CHECK(std::isfinite(fieldBandSigma) && fieldBandSigma >= 0.f, "Field band width in sigma must be finite and nonnegative.");
     FALCOR_CHECK(std::isfinite(cloudExtinctionScale) && cloudExtinctionScale >= 0.f, "Cloud extinction scale must be finite and nonnegative.");
     FALCOR_CHECK(std::isfinite(cloudDensityWorldScale) && cloudDensityWorldScale > 0.f && std::isfinite(1.f / cloudDensityWorldScale),
                  "Cloud density world scale must be finite and positive.");
@@ -341,6 +350,7 @@ Properties LatticeGPISPass::getProperties() const
     props["baseColorTexture"] = mOptions.baseColorTexture;
     props["clipmapResolution"] = mOptions.clipmapResolution;
     props["clipmapLevels"] = mOptions.clipmapLevels;
+    props["clipmapUpdateBudgetMs"] = mOptions.clipmapUpdateBudgetMs;
     props["gridName"] = mOptions.gridName;
     props["kernelMode"] = mOptions.kernelMode;
     props["correlationLength"] = mOptions.correlationLength;
@@ -351,6 +361,7 @@ Properties LatticeGPISPass::getProperties() const
     props["latticeSpacingInEll"] = mOptions.latticeSpacingInEll;
     props["kernelRadiusInEll"] = mOptions.kernelRadiusInEll;
     props["fieldBlendWidth"] = mOptions.fieldBlendWidth;
+    props["fieldBandSigma"] = mOptions.fieldBandSigma;
     props["visualizeClipmap"] = mOptions.visualizeClipmap;
     props["surfaceEnabled"] = mOptions.surfaceEnabled;
     props["cloudEnabled"] = mOptions.cloudEnabled;
@@ -368,6 +379,8 @@ Properties LatticeGPISPass::getProperties() const
     props["cloudExtinctionScale"] = mOptions.cloudExtinctionScale;
     props["cloudDensityWorldScale"] = mOptions.cloudDensityWorldScale;
     props["cloudDensityTranslation"] = mOptions.cloudDensityTranslation;
+    props["useRussianRoulette"] = mOptions.useRussianRoulette;
+    props["russianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
     props["seed"] = mOptions.seed;
     return props;
 }
@@ -444,7 +457,11 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     }
     const auto& camera = (mpScene ? mpScene->getCamera() : mpCamera)->getData();
     if (mpClipmap && (mOptions.surfaceEnabled || mOptions.usesUnifiedField()))
-        mpClipmap->update(context, camera.posW);
+    {
+        const bool unified = mOptions.usesUnifiedField();
+        const bool layoutChanged = mpClipmap->update(context, camera.posW, unified ? mOptions.clipmapUpdateBudgetMs : 0.f);
+        if (unified && layoutChanged) mReset = true;
+    }
     if (mOptions.usesDensityShader())
         mpDensityClipmap->update(context, (camera.posW - mOptions.cloudDensityTranslation) / mOptions.cloudDensityWorldScale);
     if (!mpTrace)
@@ -478,6 +495,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
 
     cb["gFrameDim"] = dims;
     cb["gSeed"] = mOptions.seed + mFrameIndex;
+    cb["gUseRussianRoulette"] = uint32_t(mOptions.useRussianRoulette);
+    cb["gRussianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
     cb["gKernelMode"] = uint32_t(mOptions.kernelMode);
     cb["gCorrelationLength"] = mOptions.correlationLength;
     cb["gCorrelationLengthEnd"] = mOptions.correlationLengthEnd;
@@ -486,6 +505,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gHeightRange"] = mOptions.heightRange;
     cb["gLatticeSpacingInEll"] = mOptions.latticeSpacingInEll;
     cb["gKernelRadiusInEll"] = mOptions.kernelRadiusInEll;
+    if (mOptions.usesUnifiedField()) cb["gFieldBandSigma"] = mOptions.fieldBandSigma;
     cb["gStationaryRadius"] = mStationaryRadius;
     cb["gStationaryInvVariance"] = mStationaryInvVariance;
     if (mOptions.usesDualFieldShader())
@@ -589,8 +609,9 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         }
         const uint32_t active = mpClipmap->getActiveLevelCount();
         widget.text(fmt::format("Active clipmap levels: {} / {}", active, mOptions.clipmapLevels));
-        widget.text(fmt::format("Finest active voxel: {:.5g} world units",
-                                std::ldexp(mpClipmap->getFinestSpacing(), int(mOptions.clipmapLevels - active))));
+        if (mOptions.usesUnifiedField() && !active) widget.text("Showing coarse preview");
+        if (active || mOptions.usesUnifiedField())
+            widget.text(fmt::format("Finest active voxel: {:.5g} world units", mpClipmap->getFinestActiveSpacing()));
         widget.text(fmt::format("Field nodes updated this frame: {}",
                                 mOptions.surfaceEnabled || mOptions.usesUnifiedField() ? mpClipmap->getUpdatedVoxelCount() : 0));
     }
@@ -637,8 +658,12 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     changed |= widget.dropdown("Kernel", options.kernelMode);
     if (options.usesUnifiedField())
     {
+        changed |= widget.var("Clipmap update budget (ms)", options.clipmapUpdateBudgetMs, 0.f, std::numeric_limits<float>::max(), 0.1f);
+        widget.tooltip("Target CPU time per frame for sampling the shared clipmap. Use 0 to finish all pending updates in one frame.");
+        changed |= widget.var("Field band (sigma)", options.fieldBandSigma, 0.f, std::numeric_limits<float>::max(), 0.1f);
+        widget.tooltip("Skip cells whose mean lies entirely outside this many local standard deviations of zero. Smaller widths can miss more crossings. Set 0 to disable this approximation.");
         changed |= widget.checkbox("Show clipmap voxels", options.visualizeClipmap);
-        widget.tooltip("Show cells in the two-sigma band around the mean zero surface, colored by their cloud weight.");
+        widget.tooltip("Show cells in the selected field band, colored by cloud weight. With the band disabled, this view uses two sigma.");
         changed |= widget.var("Mountain/cloud blend width", options.fieldBlendWidth, 0.f);
         widget.tooltip("World-space width of the transition between the mountain and cloud means on the shared clipmap.");
     }
@@ -656,6 +681,16 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     widget.tooltip(
         "One-sided radius in local correlation lengths. The stationary kernel rounds its radius up to a whole number of intervals."
     );
+    if (!options.showsClipmapVoxels())
+    {
+        changed |= widget.checkbox("Russian roulette", options.useRussianRoulette);
+        widget.tooltip("Randomly terminate paths based on their throughput and reweight surviving paths.");
+        if (options.useRussianRoulette)
+        {
+            changed |= widget.var("Russian roulette start bounce", options.russianRouletteStartBounce, 1u, 20u);
+            widget.tooltip("Number of completed scattering events before the first survival test.");
+        }
+    }
     changed |= widget.var("Seed", options.seed);
     if (changed)
     {

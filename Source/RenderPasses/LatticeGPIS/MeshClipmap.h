@@ -1,6 +1,7 @@
 #pragma once
 #include "Falcor.h"
 #include "Core/Pass/ComputePass.h"
+#include <chrono>
 #include <functional>
 
 class MeshDistanceField;
@@ -23,27 +24,47 @@ public:
     MeshClipmap(Falcor::ref<Falcor::Device> device, uint32_t resolution, uint32_t levelCount,
                 const Falcor::AABB& worldBounds, FieldRowSampler sampler);
 
-    void update(Falcor::RenderContext* context, Falcor::float3 cameraPosition);
+    // A positive sampling budget spreads spatial updates over frames. Returns true when the visible grid changes.
+    bool update(Falcor::RenderContext* context, Falcor::float3 cameraPosition, double budgetMs = 0.0);
     void bind(const Falcor::ShaderVar& var) const;
     Falcor::AABB getBounds() const { return mBounds; }
     Falcor::AABB getMeshBounds() const;
     float getFinestSpacing() const { return mLevels.front().spacing; }
+    float getFinestActiveSpacing() const;
     uint64_t getUpdatedVoxelCount() const { return mUpdatedVoxels; }
     uint32_t getActiveLevelCount() const { return uint32_t(mLevels.size()) - mFirstLevel; }
 
 private:
+    struct Region
+    {
+        Falcor::int3 lower, upper;
+    };
+
     struct Level
     {
         Falcor::int3 origin = Falcor::int3(0); ///< Absolute node indices relative to the root's lower corner, in this level's units.
         Falcor::int3 ringOffset = Falcor::int3(0); ///< Physical texel coordinates of the logical lower corner.
         float spacing = 0.f;
         bool valid = false;
+        std::vector<Region> dirtyRegions;
+        size_t regionIndex = 0;
+        int nextRow = 0;
     };
 
-    void updateLevel(int levelIndex, Falcor::int3 origin);
+    struct FrameBudget
+    {
+        std::chrono::steady_clock::time_point start;
+        double milliseconds;
+        bool exhausted() const;
+    };
+
+    MeshClipmap(Falcor::ref<Falcor::Device> device, const MeshClipmap& spatialField);
+    bool childOrigin(const Level& parent, Falcor::float3 cameraPosition, Falcor::int3& origin) const;
+    void beginUpdate(Level& level, Falcor::int3 origin);
+    void advanceUpdate(Falcor::RenderContext* context, int levelIndex, const FrameBudget& budget);
     void initialize(Falcor::ref<Falcor::Device> device, uint32_t levelCount, float coarseSpacing);
     void initializeWorldGrid(Falcor::ref<Falcor::Device> device, uint32_t levelCount, const Falcor::AABB& bounds, float padding);
-    void sampleRegion(int levelIndex, Falcor::int3 lower, Falcor::int3 upper);
+    void sampleRows(int levelIndex, const Region& region, int firstRow, int rowCount);
     void upload(Falcor::RenderContext* context);
 
     std::shared_ptr<const MeshDistanceField> mpMesh;
@@ -56,6 +77,7 @@ private:
     std::vector<Falcor::float4> mFieldValues;
     std::vector<Falcor::uint4> mRows; ///< Destination linear texel, source offset, row length, padding.
     std::vector<Level> mLevels;
+    std::unique_ptr<MeshClipmap> mpPreview;
     Falcor::AABB mBounds;
     int mResolution;
     uint32_t mFirstLevel = 0;
