@@ -631,22 +631,19 @@ inline bool SceneVoxelization::processDisk(
             stage.next("Merge LOD " + std::to_string(lod));
             auto lodMergeResult = MergePhase::executeLevel(
                 lodClipResult, levelMergeDir, mMaxDepth, targetLevel,
-                mConfig.maxPolygonsPerNode);
+                mConfig.maxPolygonsPerNode, &octree);
             lodClipResult = {};
 
             stage.next("Analyze LOD " + std::to_string(lod));
-            if (lodMergeResult.totalNodes > 0) {
-                AnalyzePhase::executeNodes(
-                    lodMergeResult.nodesIdxPath,
-                    lodMergeResult.polygonsDatPath,
-                    octree,
-                    actx,
-                    mNumThreads,
-                    "LOD " + std::to_string(lod));
-            } else {
-                std::cerr << "  [LOD " << lod << "] merge produced no nodes."
-                          << std::endl;
-            }
+            if (lodMergeResult.totalNodes != octree.levelNodeCounts.at(targetLevel))
+                throw std::runtime_error("LOD " + std::to_string(lod) + " merge did not cover all occupied octree nodes.");
+            AnalyzePhase::executeNodes(
+                lodMergeResult.nodesIdxPath,
+                lodMergeResult.polygonsDatPath,
+                octree,
+                actx,
+                mNumThreads,
+                "LOD " + std::to_string(lod));
 
             // Polygon files are only needed until this level is analyzed.
             stage.next("Cleanup LOD " + std::to_string(lod));

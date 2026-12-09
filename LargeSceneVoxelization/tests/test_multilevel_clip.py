@@ -93,6 +93,22 @@ def check_buffer_flush(executable, root):
     assert [face[1] for face in leaves] == [0, 1, 2048]
 
 
+def check_parent_without_leaves(executable, root):
+    # The first face has area 1.5e-8 across the x=1 leaf boundary. Its parent
+    # passes the 1e-8 area cutoff but neither half does. A second face gives
+    # the octree an occupied leaf in a different parent.
+    scene = root / 'sliver.obj'
+    scene.write_text('v 0.99985 0.25 0.25\nv 1.00015 0.25 0.25\nv 1 0.2501 0.25\n'
+                     'v 2.1 0.1 0.25\nv 2.7 0.1 0.25\nv 2.1 0.7 0.25\nf 1 2 3\nf 4 5 6\n', encoding='ascii')
+    cache = root / 'sliver'
+    run = bake(executable, scene, cache, ['--grid-layout', '0', '0', '0', '1', '4', '4', '4', '-l', '2'])
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert 'excluded 1 coarse nodes without occupied leaves' in run.stdout, run.stdout
+    _, records, _, counts, _, _ = geometry(cache / 'out.bin')
+    assert counts == (1, 1, 1) and records == 3
+    extension(cache / 'out.bin', 2)
+
+
 def check_write_failure(executable, scene, root):
     cache = root / 'retry'
     blocked = cache / 'clip_lod_1/thread_0001.bin'
@@ -126,6 +142,7 @@ def main():
         scene = instanced_scene(root)
         compare_levels(executable, scene, root)
         check_buffer_flush(executable, root)
+        check_parent_without_leaves(executable, root)
         check_write_failure(executable, scene, root)
         check_pending_lod_cleanup(executable, scene, root)
 

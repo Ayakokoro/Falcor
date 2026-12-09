@@ -95,7 +95,8 @@ inline LevelMergeResult executeLevel(
     const std::filesystem::path& mergeDir,
     uint32_t maxDepth,
     uint32_t targetLevel,
-    uint32_t maxPolygonsPerNode = 0)
+    uint32_t maxPolygonsPerNode = 0,
+    const OctreeBuilder::OctreeResult* leafTopology = nullptr)
 {
     namespace fs = std::filesystem;
     fs::create_directories(mergeDir);
@@ -223,14 +224,11 @@ inline LevelMergeResult executeLevel(
     uint64_t currentOffset = 0;
     uint32_t currentCount = 0;
     bool firstGroup = true;
+    bool inTree = true;
+    uint64_t outsideNodes = 0;
 
     for (const auto& ref : refs) {
-        if (firstGroup) {
-            currentKey = ref.nodeKey;
-            currentOffset = outputOffset + outputBuffer.size();
-            currentCount = 0;
-            firstGroup = false;
-        } else if (ref.nodeKey != currentKey) {
+        if (firstGroup || ref.nodeKey != currentKey) {
             // Finalize previous node.  The cap is applied after all shard
             // entries for this node have been brought together, so it is a
             // global per-node limit rather than a per-thread limit.
@@ -238,11 +236,17 @@ inline LevelMergeResult executeLevel(
                 nodeIndices.push_back({currentKey, currentOffset, currentCount, 0});
             }
 
-            // Start new leaf
+            firstGroup = false;
             currentKey = ref.nodeKey;
             currentOffset = outputOffset + outputBuffer.size();
             currentCount = 0;
+            // A sliver can survive the parent area cutoff while every finer
+            // fragment is rejected. Only ancestors of occupied leaves have
+            // a payload in the tree traversed by the renderer.
+            inTree = !leafTopology || leafTopology->keyToBFSIndex.contains(currentKey);
+            if (!inTree) ++outsideNodes;
         }
+        if (!inTree) continue;
 
         bool keep = maxPolygonsPerNode == 0 ||
                     currentCount < maxPolygonsPerNode;
@@ -313,6 +317,8 @@ inline LevelMergeResult executeLevel(
               << " polygons";
     if (truncatedPolygons > 0)
         std::cout << ", truncated " << truncatedPolygons;
+    if (outsideNodes > 0)
+        std::cout << ", excluded " << outsideNodes << " coarse nodes without occupied leaves";
     std::cout << "." << std::endl;
 
     // Cleanup shard files (always deleted after merge).
