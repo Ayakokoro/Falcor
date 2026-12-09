@@ -6,6 +6,7 @@
 #include "MeshClipmap.h"
 #include "MeshDistanceField.h"
 #include "SdfField.h"
+#include "UnifiedGPISField.h"
 
 using namespace Falcor;
 
@@ -29,9 +30,10 @@ public:
     enum class KernelMode : uint32_t
     {
         Stationary,
-        Linear
+        Linear,
+        Spatial
     };
-    FALCOR_ENUM_INFO(KernelMode, {{KernelMode::Stationary, "stationary"}, {KernelMode::Linear, "linear"}});
+    FALCOR_ENUM_INFO(KernelMode, {{KernelMode::Stationary, "stationary"}, {KernelMode::Linear, "linear"}, {KernelMode::Spatial, "spatial"}});
 
 private:
     struct Options
@@ -50,6 +52,8 @@ private:
         float2 heightRange = {0.f, 0.6f};
         float latticeSpacingInEll = 0.5f;
         float kernelRadiusInEll = 3.f;
+        float fieldBlendWidth = 0.04f;
+        bool visualizeClipmap = false;
         bool surfaceEnabled = true;
         bool cloudEnabled = false;
         float3 cloudCenter = {0.55f, 0.15f, 0.25f};
@@ -67,8 +71,11 @@ private:
         float cloudDensityWorldScale = 1.f;
         float3 cloudDensityTranslation = float3(0.f);
         uint32_t seed = 0;
-        bool usesDualFieldShader() const { return cloudEnabled || !surfaceEnabled; }
-        bool usesDensityShader() const { return cloudEnabled && !cloudDensityFile.empty(); }
+        bool usesUnifiedField() const { return kernelMode == KernelMode::Spatial; }
+        bool showsClipmapVoxels() const { return usesUnifiedField() && visualizeClipmap; }
+        bool usesDualFieldShader() const { return !usesUnifiedField() && (cloudEnabled || !surfaceEnabled); }
+        bool usesDensityShader() const { return !usesUnifiedField() && cloudEnabled && !cloudDensityFile.empty(); }
+        UnifiedGPISParameters unifiedParameters() const;
         bool hasVaryingKernel() const
         {
             return kernelMode == KernelMode::Linear && (correlationLength != correlationLengthEnd || amplitude != amplitudeEnd);
@@ -77,7 +84,7 @@ private:
         void validate(const AABB& bounds, const DensityClipmap* density) const;
     };
 
-    void applyOptions(Options options, const AABB& bounds, const DensityClipmap* density);
+    void setOptions(Options options, const Properties& props);
     void renderDensitySourceUI(Gui::Widgets& widget);
     void updateStationaryWeights(const Options& options);
     AABB getFieldBounds() const;

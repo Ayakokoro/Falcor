@@ -1,12 +1,15 @@
-"""Open this script in Mogwai to trace a mountain and an intersecting cloud band.
+"""Open in Mogwai to trace a single spatially varying GPIS.
 
-Ridge.obj supplies the mountain's mean surface. CloudBand.vdb stores the
-cloud density in the same world coordinates. The GPIS pass converts it to a
-mean along each ray and chooses the nearest hit from either field.
-The cloud crosses the front slope near y=0.85, below the 2.19-unit summit.
-Adjust cloudDensityTranslation to move the band or cloudExtinctionScale to
-change its optical thickness. Render surface and Render cloudlike GPIS in
-the pass controls show the two components individually.
+Each clipmap node samples Ridge.obj and CloudBand.vdb in world space.
+The stored mean, amplitude and correlation length vary across the hillside
+and cloud band. A ray samples one random field through the transition.
+fieldBlendWidth sets the width of the transition in mean-field units (world
+distance). cloudDensityTranslation moves the band, and cloudExtinctionScale
+controls its density-to-mean conversion.
+Enable GPIS > Show clipmap voxels to inspect the cells around the mountain
+and cloud surfaces, or pass visualizeClipmap=True below. Brown cells have
+mountain parameters and blue cells have cloud parameters. The cell size
+follows the active clipmap level.
 """
 from pathlib import Path
 from runpy import run_path
@@ -19,6 +22,8 @@ make_graph = run_path(str(scene_dir.parents[1] / "scripts" / "LatticeGPIS.py"))[
 
 graph = make_graph(
     meshFile=str(scene_dir / "Ridge.obj"),
+    kernelMode="spatial",
+    fieldBlendWidth=0.04,
     clipmapResolution=65,
     clipmapLevels=6,
     correlationLength=0.055,
@@ -26,8 +31,8 @@ graph = make_graph(
     cloudEnabled=True,
     cloudDensityFile=str(scene_dir / "CloudBand.vdb"),
     cloudDensityGrid="density",
-    densityUseClipmap=False,
     cloudCorrelationLength=0.045,
+    cloudAmplitude=0.095,
     cloudExtinctionScale=3.5,
     cloudColor=float3(0.95, 0.97, 0.99),
 )

@@ -37,9 +37,20 @@ MeshClipmap::MeshClipmap(ref<Device> device, std::shared_ptr<const MeshDistanceF
     FALCOR_CHECK(mpMesh, "LatticeGPIS: a mesh is required for the SDF clipmap.");
     validateSize(device, resolution, levelCount);
     FALCOR_CHECK(std::isfinite(padding) && padding >= 0.f, "LatticeGPIS: clipmap padding must be finite and nonnegative.");
+    initializeWorldGrid(device, levelCount, getMeshBounds(), padding);
+}
 
-    const AABB meshBounds = getMeshBounds();
-    const float3 extent = meshBounds.extent();
+MeshClipmap::MeshClipmap(ref<Device> device, uint32_t resolution, uint32_t levelCount, const AABB& worldBounds, FieldRowSampler sampler)
+    : mSampleFieldRow(std::move(sampler)), mResolution(int(resolution))
+{
+    validateSize(device, resolution, levelCount);
+    FALCOR_CHECK(mSampleFieldRow && worldBounds.valid(), "Invalid world-space field clipmap layout.");
+    initializeWorldGrid(device, levelCount, worldBounds, 0.f);
+}
+
+void MeshClipmap::initializeWorldGrid(ref<Device> device, uint32_t levelCount, const AABB& bounds, float padding)
+{
+    const float3 extent = bounds.extent();
     const double side = double(std::max({extent.x, extent.y, extent.z})) + 2.0 * padding;
     const int cells = mResolution - 1;
     // Each child stays one parent cell inside its parent. Three coarse cells of padding
@@ -48,7 +59,7 @@ MeshClipmap::MeshClipmap(ref<Device> device, std::shared_ptr<const MeshDistanceF
     FALCOR_CHECK(coarseSpacing > 0.f && std::isfinite(coarseSpacing), "LatticeGPIS: mesh clipmap extent is not representable.");
     for (int axis = 0; axis < 3; ++axis)
     {
-        const double center = (double(meshBounds.maxPoint[axis]) + meshBounds.minPoint[axis]) * 0.5;
+        const double center = (double(bounds.maxPoint[axis]) + bounds.minPoint[axis]) * 0.5;
         mBounds.minPoint[axis] = float(center - double(cells) * coarseSpacing * 0.5);
         mBounds.maxPoint[axis] = mBounds.minPoint[axis] + cells * coarseSpacing;
     }
@@ -73,9 +84,12 @@ void MeshClipmap::initialize(ref<Device> device, uint32_t levelCount, float coar
     const float maxCoord = std::max({maxPerAxis.x, maxPerAxis.y, maxPerAxis.z});
     FALCOR_CHECK(std::isfinite(maxCoord) && std::nextafter(maxCoord, INFINITY) - maxCoord <= getFinestSpacing(),
                  "LatticeGPIS: the finest spacing is below world-coordinate precision. Recenter the model or reduce its clipmap levels.");
-    mpAtlas = device->createTexture3D(mResolution, mResolution, mResolution * levelCount, ResourceFormat::R32Float, 1, nullptr,
+    const auto format = mSampleFieldRow ? ResourceFormat::RGBA32Float : ResourceFormat::R32Float;
+    mpAtlas = device->createTexture3D(mResolution, mResolution, mResolution * levelCount, format, 1, nullptr,
                                       ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess);
-    mpUploadPass = ComputePass::create(device, "RenderPasses/LatticeGPIS/UploadMeshClipmap.cs.slang");
+    DefineList defines;
+    if (mSampleFieldRow) defines.add("PACKED_FIELD", "1");
+    mpUploadPass = ComputePass::create(device, "RenderPasses/LatticeGPIS/UploadMeshClipmap.cs.slang", "main", defines);
 }
 
 AABB MeshClipmap::getMeshBounds() const
@@ -89,6 +103,7 @@ void MeshClipmap::update(RenderContext* context, float3 cameraPosition)
                  "LatticeGPIS: clipmap camera position must be finite.");
     mUpdatedVoxels = 0;
     mDistances.clear();
+    mFieldValues.clear();
     mRows.clear();
     const int coarsest = int(mLevels.size()) - 1;
     updateLevel(coarsest, int3(0));
@@ -169,9 +184,11 @@ void MeshClipmap::sampleRegion(int index, int3 lower, int3 upper)
 {
     const Level& level = mLevels[index];
     const int3 size = upper - lower;
-    const size_t base = mDistances.size();
+    const size_t base = mSampleFieldRow ? mFieldValues.size() : mDistances.size();
     const size_t rowBase = mRows.size();
-    mDistances.resize(base + size_t(size.x) * size.y * size.z);
+    const size_t newSize = base + size_t(size.x) * size.y * size.z;
+    if (mSampleFieldRow) mFieldValues.resize(newSize);
+    else mDistances.resize(newSize);
     mRows.resize(rowBase + size_t(size.y) * size.z);
     NumericRange<int> rows(0, size.y * size.z);
     std::for_each(std::execution::par, rows.begin(), rows.end(), [&](int row)
@@ -180,7 +197,8 @@ void MeshClipmap::sampleRegion(int index, int3 lower, int3 upper)
         const int3 node = level.origin + local;
         const float3 start(mBounds.minPoint.x, mBounds.minPoint.y + node.y * level.spacing, mBounds.minPoint.z + node.z * level.spacing);
         const uint32_t offset = uint32_t(base + size_t(row) * size.x);
-        if (mSampleRow) mSampleRow(index, node, size.x, mDistances.data() + offset);
+        if (mSampleFieldRow) mSampleFieldRow(start, level.spacing, node.x, size.x, mFieldValues.data() + offset);
+        else if (mSampleRow) mSampleRow(index, node, size.x, mDistances.data() + offset);
         else mpMesh->sampleRow(start, level.spacing, size.x, mDistances.data() + offset, node.x);
         int3 dst = (local + level.ringOffset) % int3(mResolution);
         dst.z += index * mResolution;
@@ -197,7 +215,8 @@ void MeshClipmap::upload(RenderContext* context)
             buffer = context->getDevice()->createStructuredBuffer(stride, uint32_t(data.size()), ResourceBindFlags::ShaderResource);
         context->updateBuffer(buffer.get(), data.data(), 0, data.size() * stride);
     };
-    stage(mpDistances, mDistances);
+    if (mSampleFieldRow) stage(mpDistances, mFieldValues);
+    else stage(mpDistances, mDistances);
     stage(mpRows, mRows);
     auto vars = mpUploadPass->getRootVar();
     vars["gAtlas"] = mpAtlas;
@@ -208,7 +227,7 @@ void MeshClipmap::upload(RenderContext* context)
     const uint32_t groupsX = std::min(256u, uint32_t(mRows.size()));
     vars["gGroupsX"] = groupsX;
     mpUploadPass->execute(context, groupsX * 64, (uint32_t(mRows.size()) + groupsX - 1) / groupsX);
-    mUpdatedVoxels = mDistances.size();
+    mUpdatedVoxels = mSampleFieldRow ? mFieldValues.size() : mDistances.size();
 }
 
 void MeshClipmap::bind(const ShaderVar& var) const

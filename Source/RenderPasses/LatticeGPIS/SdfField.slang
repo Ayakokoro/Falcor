@@ -1,6 +1,15 @@
 #ifndef GPIS_MESH_CLIPMAP
 #define GPIS_MESH_CLIPMAP 0
 #endif
+#ifndef GPIS_UNIFIED_FIELD
+#define GPIS_UNIFIED_FIELD 0
+#endif
+
+#if GPIS_UNIFIED_FIELD
+typedef float4 ClipNodeValue; // mean, amplitude, correlation length, cloud weight
+#else
+typedef float ClipNodeValue;
+#endif
 
 // Texels are SDF samples at integer index positions (OpenVDB node convention).
 struct SdfCell
@@ -33,7 +42,7 @@ struct SdfField
 #if GPIS_MESH_CLIPMAP
     // Each level occupies N consecutive Z slices in the atlas. Its local
     // (0,0,0) maps to the ring offset, so moving a window reuses old nodes.
-    Texture3D<float> clipValues;
+    Texture3D<ClipNodeValue> clipValues;
     int clipCount;
     int clipFirstLevel;
     int clipResolution;
@@ -66,7 +75,7 @@ struct SdfField
 // per-invocation storage for each inlined texture read on the SPIR-V target.
 ParameterBlock<SdfField> gField;
 
-float clipNode(int level, int3 node)
+ClipNodeValue clipNode(int level, int3 node)
 {
     int3 address = node + gField.clipOffsets[level].xyz;
     address -= int3(address >= gField.clipResolution) * gField.clipResolution;
@@ -74,6 +83,7 @@ float clipNode(int level, int3 node)
     return gField.clipValues.Load(int4(address, 0));
 }
 
+#if !GPIS_UNIFIED_FIELD
 SdfCell rawClipCell(int level, int3 i)
 {
     SdfCell cell;
@@ -83,8 +93,9 @@ SdfCell rawClipCell(int level, int3 i)
                      clipNode(level, i + int3(0, 1, 1)), clipNode(level, i + 1));
     return cell;
 }
+#endif
 
-float clipTransitionNode(int level, int3 node, int3 parentOffset)
+ClipNodeValue clipTransitionNode(int level, int3 node, int3 parentOffset)
 {
     if (all(node > 0) && all(node < gField.clipResolution - 1))
         return clipNode(level, node);
@@ -95,14 +106,15 @@ float clipTransitionNode(int level, int3 node, int3 parentOffset)
     // Origins are parent-aligned and the fine box has a one-parent-cell inset.
     int3 i = parentOffset + (node >> 1);
     int3 odd = node & 1;
-    float first = clipNode(level + 1, i);
+    ClipNodeValue first = clipNode(level + 1, i);
     if (all(odd == 0)) return first;
     int3 axis = odd.x != 0 ? int3(1, 0, 0) : (odd.y != 0 ? int3(0, 1, 0) : int3(0, 0, 1));
-    float row = 0.5f * (first + clipNode(level + 1, i + axis));
+    ClipNodeValue row = 0.5f * (first + clipNode(level + 1, i + axis));
     if (all(odd == axis)) return row;
     return 0.5f * (row + 0.5f * (clipNode(level + 1, i + odd - axis) + clipNode(level + 1, i + odd)));
 }
 
+#if !GPIS_UNIFIED_FIELD
 SdfCell loadClipCell(int level, int3 i)
 {
     if (level == gField.clipCount - 1 || (all(i > 0) && all(i < gField.clipResolution - 2)))
@@ -115,6 +127,7 @@ SdfCell loadClipCell(int level, int3 i)
                      clipTransitionNode(level, i + int3(0, 1, 1), parentOffset), clipTransitionNode(level, i + 1, parentOffset));
     return cell;
 }
+#endif
 #else
 uniform SdfField gField;
 #endif

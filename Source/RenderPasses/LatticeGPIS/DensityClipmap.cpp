@@ -1,4 +1,5 @@
 #include "DensityClipmap.h"
+#include "DensityGridUtils.h"
 #include "MeshClipmap.h"
 #include <slang-gfx.h>
 #include <algorithm>
@@ -10,7 +11,6 @@
 #pragma warning(push)
 #pragma warning(disable : 4146 4244 4267 4275 4456 4996)
 #endif
-#include <openvdb/openvdb.h>
 #include <openvdb/tools/Dense.h>
 #include <openvdb/tools/GridTransformer.h>
 #include <openvdb/tools/MultiResGrid.h>
@@ -20,11 +20,9 @@
 
 using namespace Falcor;
 
-namespace
+namespace GPISDensity
 {
-constexpr float kVacuumMean = 32.f;
 constexpr int kBakedBrickWidth = 8;
-constexpr double kSqrtTwoPi = 2.5066282746310005;
 
 openvdb::FloatGrid::Ptr readFloatGrid(const std::filesystem::path& path, const std::string& name)
 {
@@ -38,7 +36,7 @@ openvdb::FloatGrid::Ptr readFloatGrid(const std::filesystem::path& path, const s
     return grid;
 }
 
-void validateBake(float ell, float sigma, float extinctionScale, float worldScale)
+static void validateBake(float ell, float sigma, float extinctionScale, float worldScale)
 {
     FALCOR_CHECK(ell > 0.f && std::isfinite(ell) && sigma > 0.f && std::isfinite(sigma) &&
                  extinctionScale >= 0.f && std::isfinite(extinctionScale) && worldScale > 0.f && std::isfinite(worldScale),
@@ -85,7 +83,7 @@ float normalizedMean(double target)
     return float(.5 * (lo + hi));
 }
 
-float3 toFloat3(const openvdb::Vec3d& p)
+static float3 toFloat3(const openvdb::Vec3d& p)
 {
     return float3(float(p.x()), float(p.y()), float(p.z()));
 }
@@ -98,7 +96,11 @@ AABB transformBox(const openvdb::math::Transform& transform, openvdb::Vec3d lo, 
             (i & 1) ? hi.x() : lo.x(), (i & 2) ? hi.y() : lo.y(), (i & 4) ? hi.z() : lo.z()))));
     return box;
 }
+}
 
+using namespace GPISDensity;
+namespace
+{
 ref<Texture> makeBakedBricks(const ref<Device>& device, const float* nodes, uint3 dim)
 {
     const uint3 brickDim = (dim - 1u + uint32_t(kBakedBrickWidth - 1)) / uint32_t(kBakedBrickWidth);

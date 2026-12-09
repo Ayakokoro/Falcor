@@ -47,7 +47,14 @@ The script caches the conversion under build/gpis-bakes. Both paths use the
 same directional light, isotropic phase, scattering albedo and background.
 Their linear transmittance and single-scattering radiance can be captured as EXR.
 
-Both surface kernel modes accept latticeSpacingInEll (default 0.5) and
+Scene/MountainCloud/RenderGPIS.py uses kernelMode="spatial" with meshFile
+and cloudDensityFile. One world-space clipmap stores the mean, amplitude,
+correlation length and cloud shading weight at each node. clipmapResolution
+and clipmapLevels control this shared layout. fieldBlendWidth is measured in
+world-distance units. The field transitions between the mesh and density
+parameters before the ray samples its first zero crossing.
+
+All kernel modes accept latticeSpacingInEll (default 0.5) and
 kernelRadiusInEll (default 3.0). Spacing is measured in units of the
 shortest correlation length and support radius in units of the local length.
 The stationary support boundary rounds up to the next lattice knot.

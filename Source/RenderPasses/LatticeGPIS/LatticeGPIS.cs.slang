@@ -1,5 +1,14 @@
+#ifndef GPIS_UNIFIED_FIELD
+#define GPIS_UNIFIED_FIELD 0
+#endif
+#ifndef GPIS_VISUALIZE_CLIPMAP
+#define GPIS_VISUALIZE_CLIPMAP 0
+#endif
 #include "SdfField.slang"
 #include "Intersection.slang"
+#if GPIS_UNIFIED_FIELD
+#include "UnifiedGPIS.slang"
+#endif
 
 #ifndef GPIS_TEXTURED_MESH
 #define GPIS_TEXTURED_MESH 0
@@ -16,7 +25,7 @@
 #include "DensityGPIS.slang"
 #endif
 #endif
-#if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD
+#if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD
 import Utils.Math.MathHelpers;
 #endif
 #if GPIS_TEXTURED_MESH
@@ -41,7 +50,7 @@ float3 meshAlbedo(float3 hit, float3 ray, float3 normal, float pixelWidth)
 }
 #endif
 
-#if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD
+#if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD
 float3 sampleGPISDiffuse(float3 normal, uint key)
 {
     uint2 bits = uint2(latticeHash(key), latticeHash(key ^ 0x27d4eb2fu));
@@ -77,12 +86,15 @@ struct PassParameters
 #if GPIS_SECOND_FIELD
     uint gSurfaceEnabled, gCloudEnabled;
     float3 gCloudCenter, gCloudRadii;
-    float gCloudCorrelationLength, gCloudAmplitude, gCloudMeanOffset;
-    float3 gCloudColor;
+    float gCloudAmplitude, gCloudMeanOffset;
 #if GPIS_DENSITY_CLIPMAP
     float3 gDensityTranslation;
     float gDensityWorldScale, gDensityExtinctionScale;
 #endif
+#endif
+#if GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD
+    float gCloudCorrelationLength;
+    float3 gCloudColor;
 #endif
 };
 uniform PassParameters CB;
@@ -133,6 +145,9 @@ float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
 #endif
 }
 
+#if GPIS_UNIFIED_FIELD && GPIS_VISUALIZE_CLIPMAP
+#include "ClipmapVoxelView.slang"
+#else
 [numthreads(8, 8, 1)]
 void main(uint3 threadID : SV_DispatchThreadID)
 {
@@ -147,6 +162,9 @@ void main(uint3 threadID : SV_DispatchThreadID)
     float pathLength = 0.f;
 #endif
 
+#if GPIS_UNIFIED_FIELD
+    float spacing = CB.gLatticeSpacingInEll * min(CB.gCorrelationLength, CB.gCloudCorrelationLength);
+#else
     LatticeKernel kernel;
     kernel.nonstationary = CB.gKernelMode;
     kernel.lengthScale = float2(CB.gCorrelationLength, CB.gCorrelationLengthEnd);
@@ -156,6 +174,7 @@ void main(uint3 threadID : SV_DispatchThreadID)
     kernel.kernelRadiusInEll = CB.gKernelRadiusInEll;
     kernel.stationaryRadius = CB.gStationaryRadius;
     kernel.stationaryInvVariance = CB.gStationaryInvVariance;
+#endif
 
     float3 throughput = float3(1.f);
     float3 radiance = float3(0.f);
@@ -173,6 +192,14 @@ void main(uint3 threadID : SV_DispatchThreadID)
         float distance = 0.f;
         uint flightSeed = latticeHash(seed + (bounce + 1u) * 0x9e3779b9u);
         float3 birthGradient = gradient;
+#if GPIS_UNIFIED_FIELD
+        float cloudWeight = 0.f;
+        if (clipBox(origin, direction, gField.boundsMin, gField.boundsMax, span))
+        {
+            hit = unifiedGPISIntersect(origin, direction, span.x, span.y, flightSeed, spacing, CB.gKernelRadiusInEll,
+                                       bounce != 0, birthGradient, distance, gradient, cloudWeight);
+        }
+#else
         bool traceSurface = true;
         bool conditionSurface = bounce != 0;
 #if GPIS_SECOND_FIELD
@@ -213,6 +240,7 @@ void main(uint3 threadID : SV_DispatchThreadID)
         }
         previousWasCloud = cloudHit;
 #endif
+#endif
         if (!hit)
         {
             radiance = throughput * light;
@@ -221,29 +249,41 @@ void main(uint3 threadID : SV_DispatchThreadID)
         origin += distance * direction;
         float n2 = dot(gradient, gradient);
         if (!(n2 > 0.f)) break;
+        float3 normal = gradient * rsqrt(n2);
+        if (dot(normal, direction) > 0.f) normal = -normal;
 #if GPIS_TEXTURED_MESH
         pathLength += distance;
 #endif
-#if GPIS_SECOND_FIELD
+#if GPIS_SECOND_FIELD || (GPIS_UNIFIED_FIELD && !GPIS_TEXTURED_MESH)
+#if GPIS_UNIFIED_FIELD
+        // Sample the diffuse/cloud and mirror/surface lobes in proportion to their weights.
+        float chooseLobe = (float(latticeHash(flightSeed ^ 0x47a94e1bu) >> 9) + 0.5f) / 8388608.f;
+        if (chooseLobe < cloudWeight)
+#else
         if (cloudHit)
+#endif
         {
-            float3 normal = gradient * rsqrt(n2);
-            if (dot(normal, direction) > 0.f) normal = -normal;
             throughput *= CB.gCloudColor;
             direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0xc2b2ae35u));
             continue;
         }
 #endif
 #if GPIS_TEXTURED_MESH
-        float3 normal = gradient * rsqrt(n2);
-        if (dot(normal, direction) > 0.f) normal = -normal;
         // Cosine sampling cancels Lambert's cosine / pi term in the path weight.
-        throughput *= meshAlbedo(origin, direction, normal, pathLength * pixelAngle);
+#if GPIS_UNIFIED_FIELD
+        float3 albedo = CB.gCloudColor;
+        if (cloudWeight < 1.f)
+            albedo = lerp(meshAlbedo(origin, direction, normal, pathLength * pixelAngle), CB.gCloudColor, cloudWeight);
+#else
+        float3 albedo = meshAlbedo(origin, direction, normal, pathLength * pixelAngle);
+#endif
+        throughput *= albedo;
         direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0x165667b1u));
 #else
-        direction = normalize(reflect(direction, gradient * rsqrt(n2)));
+        direction = normalize(reflect(direction, normal));
         throughput *= float3(0.15f, 0.8f, 0.5f);
 #endif
     }
     gOutput[pixel] = float4(radiance, 1.f);
 }
+#endif

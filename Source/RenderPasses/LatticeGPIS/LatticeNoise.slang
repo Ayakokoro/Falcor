@@ -176,6 +176,7 @@ struct VaryingLatticeSample
     float value;
     float slope;   // per world distance along this flight
     float dY;      // gradient contribution from changing the parameters
+    float2 parameterResponse; // partial derivatives with respect to local sigma and ell
     float variance;
 };
 
@@ -285,6 +286,7 @@ VaryingLatticeSample varyingSample(float t, float spacing, float radiusInEll, fl
     VaryingLatticeSample sample;
     sample.value = sum.x;
     sample.dY = dot(sum.zw, profile.gradientY);
+    sample.parameterResponse = sum.zw;
     sample.slope = sum.y + directionY * sample.dY;
     sample.variance = variance;
     return sample;

@@ -331,6 +331,7 @@ ClipRayGrid beginClipRayGrid(float3 origin, float3 direction, float t, float lim
 }
 #endif
 
+#if !GPIS_UNIFIED_FIELD
 bool latticeIntersect(float3 origin, float3 direction, float tNear, float tFar, uint seed, LatticeKernel kernel,
                       bool conditioned, float3 birthGradient, out float hitDistance, out float3 hitGradient)
 {
@@ -513,3 +514,4 @@ bool latticeIntersect(float3 origin, float3 direction, float tNear, float tFar, 
     }
     return false;
 }
+#endif

@@ -59,6 +59,8 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("heightRange", options.heightRange);
     props.getTo("latticeSpacingInEll", options.latticeSpacingInEll);
     props.getTo("kernelRadiusInEll", options.kernelRadiusInEll);
+    props.getTo("fieldBlendWidth", options.fieldBlendWidth);
+    props.getTo("visualizeClipmap", options.visualizeClipmap);
     props.getTo("surfaceEnabled", options.surfaceEnabled);
     props.getTo("cloudEnabled", options.cloudEnabled);
     props.getTo("cloudCenter", options.cloudCenter);
@@ -76,7 +78,11 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("cloudDensityWorldScale", options.cloudDensityWorldScale);
     props.getTo("cloudDensityTranslation", options.cloudDensityTranslation);
     props.getTo("seed", options.seed);
+    setOptions(std::move(options), props);
+}
 
+void LatticeGPISPass::setOptions(Options options, const Properties& props)
+{
     auto resolve = [](const std::filesystem::path& file)
     {
         auto path = AssetResolver::getDefaultResolver().resolvePath(file);
@@ -85,7 +91,10 @@ void LatticeGPISPass::setProperties(const Properties& props)
     };
 
     const bool useMesh = !options.meshFile.empty();
-    const bool modeChanged = useMesh != bool(mpClipmap);
+    const bool unified = options.usesUnifiedField();
+    FALCOR_CHECK(!unified || (useMesh && !options.cloudDensityFile.empty()),
+                 "The spatial kernel samples meshFile and cloudDensityFile on a shared world-space clipmap. Both files are required.");
+    const bool modeChanged = useMesh != bool(mpClipmap) || unified != mOptions.usesUnifiedField();
     auto mesh = mpMesh;
     auto texture = mpBaseColor;
     auto surfaceUV = mSurfaceUV;
@@ -123,7 +132,17 @@ void LatticeGPISPass::setProperties(const Properties& props)
             }
             else surfaceUV = {};
         }
-        if (reloadMesh || options.clipmapResolution != mOptions.clipmapResolution || options.clipmapLevels != mOptions.clipmapLevels)
+        const bool layoutChanged = reloadMesh || modeChanged || options.clipmapResolution != mOptions.clipmapResolution ||
+                                   options.clipmapLevels != mOptions.clipmapLevels;
+        if (unified)
+        {
+            auto parameters = options.unifiedParameters();
+            if (layoutChanged || props.has("cloudDensityFile") || options.cloudDensityGrid != mOptions.cloudDensityGrid ||
+                !(parameters == mOptions.unifiedParameters()))
+                newClipmap = UnifiedGPISField::create(mpDevice, mesh, resolve(options.cloudDensityFile), options.cloudDensityGrid,
+                                                      options.clipmapResolution, options.clipmapLevels, parameters);
+        }
+        else if (layoutChanged)
             newClipmap = std::make_unique<MeshClipmap>(mpDevice, mesh, options.clipmapResolution, options.clipmapLevels);
     }
     else if (!mpField || (!options.sdfFile.empty() && props.has("sdfFile")) ||
@@ -132,7 +151,7 @@ void LatticeGPISPass::setProperties(const Properties& props)
         auto path = options.sdfFile.empty() ? std::filesystem::path() : resolve(options.sdfFile);
         newField = std::make_unique<SdfField>(mpDevice, path, options.gridName);
     }
-    const bool useDensity = !options.cloudDensityFile.empty();
+    const bool useDensity = !unified && !options.cloudDensityFile.empty();
     std::unique_ptr<DensityClipmap> newDensity;
     if (useDensity && (!mpDensityClipmap || props.has("cloudDensityFile") || options.cloudDensityGrid != mOptions.cloudDensityGrid ||
                        options.densityUseClipmap != mOptions.densityUseClipmap ||
@@ -142,11 +161,18 @@ void LatticeGPISPass::setProperties(const Properties& props)
                                                        options.densityClipmapResolution, options.densityClipmapLevels, options.densityUseClipmap);
     const bool frameDensity = newDensity && options.cloudEnabled && (!mpDensityClipmap || props.has("cloudDensityFile"));
     const auto bounds = newClipmap ? newClipmap->getBounds() : (newField ? newField->getBounds() : getFieldBounds());
-    applyOptions(std::move(options), bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr);
+    options.validate(bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr);
+    if (!unified) updateStationaryWeights(options);
+    if (modeChanged || options.showsClipmapVoxels() != mOptions.showsClipmapVoxels() ||
+        options.usesDualFieldShader() != mOptions.usesDualFieldShader() ||
+        options.usesDensityShader() != mOptions.usesDensityShader() || bool(texture) != bool(mpBaseColor))
+        mpTrace = nullptr;
+    mOptions = std::move(options);
+    mError.clear();
+    mReset = true;
     if (newDensity) mpDensityClipmap = std::move(newDensity);
     if (!useDensity) mpDensityClipmap.reset();
     if (!useMesh) { texture = nullptr; surfaceUV = {}; }
-    if (modeChanged || bool(texture) != bool(mpBaseColor)) mpTrace = nullptr;
     mpBaseColor = std::move(texture);
     mSurfaceUV = std::move(surfaceUV);
     if (useMesh)
@@ -167,6 +193,22 @@ void LatticeGPISPass::setProperties(const Properties& props)
     mTextureInput = mOptions.baseColorTexture.string();
     mDensityFileInput = mOptions.cloudDensityFile.string();
     mDensityGridInput = mOptions.cloudDensityGrid;
+}
+
+UnifiedGPISParameters LatticeGPISPass::Options::unifiedParameters() const
+{
+    UnifiedGPISParameters p;
+    p.surfaceAmplitude = amplitude;
+    p.surfaceLength = correlationLength;
+    p.cloudAmplitude = cloudAmplitude;
+    p.cloudLength = cloudCorrelationLength;
+    p.extinctionScale = cloudExtinctionScale;
+    p.densityWorldScale = cloudDensityWorldScale;
+    p.densityTranslation = cloudDensityTranslation;
+    p.blendWidth = fieldBlendWidth;
+    p.surfaceEnabled = surfaceEnabled;
+    p.cloudEnabled = cloudEnabled;
+    return p;
 }
 
 AABB LatticeGPISPass::Options::cloudBounds(const DensityClipmap* density) const
@@ -230,10 +272,11 @@ void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap
         std::isfinite(kernelRadiusInEll) && kernelRadiusInEll > latticeSpacingInEll,
         "The kernel support radius must be finite and greater than the lattice spacing."
     );
-    const float endLength = kernelMode == KernelMode::Linear ? correlationLengthEnd : correlationLength;
+    const float endLength = usesUnifiedField() ? cloudCorrelationLength :
+                            (kernelMode == KernelMode::Linear ? correlationLengthEnd : correlationLength);
     const float spacing = latticeSpacingInEll * std::min(correlationLength, endLength);
     FALCOR_CHECK(std::isfinite(spacing) && spacing > 0.f, "The world-space lattice spacing must be finite and positive.");
-    const bool varying = hasVaryingKernel();
+    const bool varying = usesUnifiedField() || hasVaryingKernel();
     const float radiusInCells = std::ceil(kernelRadiusInEll / latticeSpacingInEll);
     FALCOR_CHECK(
         varying || (radiusInCells >= 2.f && radiusInCells <= 32768.f),
@@ -247,17 +290,6 @@ void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap
     FALCOR_CHECK(
         (diagonal + support) / spacing < 8388608.0, "The field and kernel support exceed float lattice index precision at this spacing."
     );
-}
-
-void LatticeGPISPass::applyOptions(Options options, const AABB& bounds, const DensityClipmap* density)
-{
-    options.validate(bounds, density);
-    updateStationaryWeights(options);
-    if (options.usesDualFieldShader() != mOptions.usesDualFieldShader() || options.usesDensityShader() != mOptions.usesDensityShader())
-        mpTrace = nullptr;
-    mOptions = std::move(options);
-    mError.clear();
-    mReset = true;
 }
 
 void LatticeGPISPass::updateStationaryWeights(const Options& options)
@@ -318,6 +350,8 @@ Properties LatticeGPISPass::getProperties() const
     props["heightRange"] = mOptions.heightRange;
     props["latticeSpacingInEll"] = mOptions.latticeSpacingInEll;
     props["kernelRadiusInEll"] = mOptions.kernelRadiusInEll;
+    props["fieldBlendWidth"] = mOptions.fieldBlendWidth;
+    props["visualizeClipmap"] = mOptions.visualizeClipmap;
     props["surfaceEnabled"] = mOptions.surfaceEnabled;
     props["cloudEnabled"] = mOptions.cloudEnabled;
     props["cloudCenter"] = mOptions.cloudCenter;
@@ -378,8 +412,8 @@ AABB LatticeGPISPass::getFieldBounds() const
 
 void LatticeGPISPass::frameField()
 {
-    AABB bounds = mpMesh ? mpMesh->getBounds() : getFieldBounds();
-    if (mOptions.cloudEnabled)
+    AABB bounds = mpMesh && !mOptions.usesUnifiedField() ? mpMesh->getBounds() : getFieldBounds();
+    if (mOptions.cloudEnabled && !mOptions.usesUnifiedField())
     {
         const AABB cloudBounds = mOptions.cloudBounds(mpDensityClipmap.get());
         if (mOptions.surfaceEnabled) bounds.include(cloudBounds);
@@ -409,7 +443,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         mReset |= mController.update();
     }
     const auto& camera = (mpScene ? mpScene->getCamera() : mpCamera)->getData();
-    if (mpClipmap && mOptions.surfaceEnabled)
+    if (mpClipmap && (mOptions.surfaceEnabled || mOptions.usesUnifiedField()))
         mpClipmap->update(context, camera.posW);
     if (mOptions.usesDensityShader())
         mpDensityClipmap->update(context, (camera.posW - mOptions.cloudDensityTranslation) / mOptions.cloudDensityWorldScale);
@@ -417,7 +451,9 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     {
         DefineList defines;
         if (mpClipmap) defines.add("GPIS_MESH_CLIPMAP", "1");
-        if (mpBaseColor) defines.add("GPIS_TEXTURED_MESH", "1");
+        if (mOptions.usesUnifiedField()) defines.add("GPIS_UNIFIED_FIELD", "1");
+        if (mOptions.showsClipmapVoxels()) defines.add("GPIS_VISUALIZE_CLIPMAP", "1");
+        else if (mpBaseColor) defines.add("GPIS_TEXTURED_MESH", "1");
         if (mOptions.usesDualFieldShader()) defines.add("GPIS_SECOND_FIELD", "1");
         if (mOptions.usesDensityShader()) defines.add("GPIS_DENSITY_CLIPMAP", "1");
         mpTrace = ComputePass::create(mpDevice, "RenderPasses/LatticeGPIS/LatticeGPIS.cs.slang", "main", defines);
@@ -458,9 +494,12 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         cb["gCloudEnabled"] = uint32_t(mOptions.cloudEnabled);
         cb["gCloudCenter"] = mOptions.cloudCenter;
         cb["gCloudRadii"] = mOptions.cloudRadii;
-        cb["gCloudCorrelationLength"] = mOptions.cloudCorrelationLength;
         cb["gCloudAmplitude"] = mOptions.cloudAmplitude;
         cb["gCloudMeanOffset"] = mOptions.cloudMeanOffset;
+    }
+    if (mOptions.usesDualFieldShader() || mOptions.usesUnifiedField())
+    {
+        cb["gCloudCorrelationLength"] = mOptions.cloudCorrelationLength;
         cb["gCloudColor"] = mOptions.cloudColor;
     }
     if (mOptions.usesDensityShader())
@@ -470,10 +509,10 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         cb["gDensityWorldScale"] = mOptions.cloudDensityWorldScale;
         mpDensityClipmap->bind(root["gDensity"]);
     }
-    root["gStationaryWeights"] = mpStationaryWeights;
+    if (!mOptions.usesUnifiedField()) root["gStationaryWeights"] = mpStationaryWeights;
     if (mpClipmap) mpClipmap->bind(root["gField"]);
     else mpField->bind(root["gField"]);
-    if (mpBaseColor)
+    if (mpBaseColor && !mOptions.showsClipmapVoxels())
     {
         mSurfaceUV.bind(root);
         root["gMeshBaseColor"] = mpBaseColor;
@@ -552,7 +591,8 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         widget.text(fmt::format("Active clipmap levels: {} / {}", active, mOptions.clipmapLevels));
         widget.text(fmt::format("Finest active voxel: {:.5g} world units",
                                 std::ldexp(mpClipmap->getFinestSpacing(), int(mOptions.clipmapLevels - active))));
-        widget.text(fmt::format("SDF nodes updated this frame: {}", mOptions.surfaceEnabled ? mpClipmap->getUpdatedVoxelCount() : 0));
+        widget.text(fmt::format("Field nodes updated this frame: {}",
+                                mOptions.surfaceEnabled || mOptions.usesUnifiedField() ? mpClipmap->getUpdatedVoxelCount() : 0));
     }
 
     if (!mpScene)
@@ -575,7 +615,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     {
         if (auto cloud = widget.group("Cloudlike GPIS parameters"))
         {
-            if (mpDensityClipmap)
+            if (mpDensityClipmap || options.usesUnifiedField())
             {
                 changed |= cloud.var("Density world scale", options.cloudDensityWorldScale, 0.f);
                 changed |= cloud.var("Density translation", options.cloudDensityTranslation);
@@ -595,6 +635,13 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         }
     }
     changed |= widget.dropdown("Kernel", options.kernelMode);
+    if (options.usesUnifiedField())
+    {
+        changed |= widget.checkbox("Show clipmap voxels", options.visualizeClipmap);
+        widget.tooltip("Show cells in the two-sigma band around the mean zero surface, colored by their cloud weight.");
+        changed |= widget.var("Mountain/cloud blend width", options.fieldBlendWidth, 0.f);
+        widget.tooltip("World-space width of the transition between the mountain and cloud means on the shared clipmap.");
+    }
     changed |= widget.var("Correlation length", options.correlationLength, 0.f);
     changed |= widget.var("Amplitude", options.amplitude, 0.f);
     if (options.kernelMode == KernelMode::Linear)
@@ -614,7 +661,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     {
         try
         {
-            applyOptions(std::move(options), getFieldBounds(), mpDensityClipmap.get());
+            setOptions(std::move(options), {});
         }
         catch (const std::exception& e)
         {
@@ -624,9 +671,10 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     if (!mError.empty())
         widget.textWrapped(mError);
 
-    const bool varying = mOptions.hasVaryingKernel();
-    const float ellMin = varying ? std::min(mOptions.correlationLength, mOptions.correlationLengthEnd) : mOptions.correlationLength;
-    const float ellMax = varying ? std::max(mOptions.correlationLength, mOptions.correlationLengthEnd) : mOptions.correlationLength;
+    const bool varying = mOptions.usesUnifiedField() || mOptions.hasVaryingKernel();
+    const float endLength = mOptions.usesUnifiedField() ? mOptions.cloudCorrelationLength : mOptions.correlationLengthEnd;
+    const float ellMin = varying ? std::min(mOptions.correlationLength, endLength) : mOptions.correlationLength;
+    const float ellMax = varying ? std::max(mOptions.correlationLength, endLength) : mOptions.correlationLength;
     const double spacing = double(mOptions.latticeSpacingInEll) * ellMin;
     widget.text(fmt::format("World lattice spacing: {:.5g}", spacing));
     if (varying && ellMin != ellMax)
@@ -644,7 +692,8 @@ void LatticeGPISPass::renderDensitySourceUI(Gui::Widgets& widget)
     auto group = widget.group("Cloud density source");
     if (!group) return;
     group.textbox("Density VDB", mDensityFileInput);
-    group.tooltip("Use a fog density grid, or clear the file to use the analytic ellipsoid.");
+    group.tooltip(mOptions.usesUnifiedField() ? "The spatial kernel samples this fog grid and the mesh on the same clipmap." :
+                                               "Use a fog density grid, or clear the file to use the analytic ellipsoid.");
     group.textbox("Density grid", mDensityGridInput);
     bool load = group.button("Browse density...");
     if (load)

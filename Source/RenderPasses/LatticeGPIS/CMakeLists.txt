@@ -1,12 +1,15 @@
 add_library(GPISDensityStorage STATIC
     DensityClipmap.h
     DensityClipmap.cpp
+    DensityGridUtils.h
     DensityClipmap.slang
     MeshClipmap.h
     MeshClipmap.cpp
     UploadMeshClipmap.cs.slang
     MeshDistanceField.h
     MeshDistanceField.cpp
+    UnifiedGPISField.cpp
+    UnifiedGPISField.h
     SdfField.slang
     GPISCameraRay.slang
     DensityLighting.slang
@@ -28,6 +31,8 @@ target_sources(LatticeGPISPass PRIVATE
     BakedLatticeNoise.slang
     LatticeNoise.slang
     Intersection.slang
+    UnifiedGPIS.slang
+    ClipmapVoxelView.slang
     CloudGPIS.slang
     DensityGPIS.slang
     MeshSurfaceUV.slang

@@ -1,6 +1,11 @@
-StructuredBuffer<float> gDistances;
+#if PACKED_FIELD
+typedef float4 ClipValue;
+#else
+typedef float ClipValue;
+#endif
+StructuredBuffer<ClipValue> gDistances;
 StructuredBuffer<uint4> gRows;
-RWTexture3D<float> gAtlas;
+RWTexture3D<ClipValue> gAtlas;
 uniform uint gResolution;
 uniform uint gRowCount;
 uniform uint gGroupsX;

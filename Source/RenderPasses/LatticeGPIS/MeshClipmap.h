@@ -18,6 +18,10 @@ public:
     using RowSampler = std::function<void(int level, Falcor::int3 node, int count, float* dst)>;
     MeshClipmap(Falcor::ref<Falcor::Device> device, uint32_t resolution, uint32_t levelCount,
                 float coarseSpacing, RowSampler sampler);
+    // Sample all four channels at the same world-space nodes and upload them together.
+    using FieldRowSampler = std::function<void(Falcor::float3 rowOrigin, float spacing, int firstX, int count, Falcor::float4* dst)>;
+    MeshClipmap(Falcor::ref<Falcor::Device> device, uint32_t resolution, uint32_t levelCount,
+                const Falcor::AABB& worldBounds, FieldRowSampler sampler);
 
     void update(Falcor::RenderContext* context, Falcor::float3 cameraPosition);
     void bind(const Falcor::ShaderVar& var) const;
@@ -38,15 +42,18 @@ private:
 
     void updateLevel(int levelIndex, Falcor::int3 origin);
     void initialize(Falcor::ref<Falcor::Device> device, uint32_t levelCount, float coarseSpacing);
+    void initializeWorldGrid(Falcor::ref<Falcor::Device> device, uint32_t levelCount, const Falcor::AABB& bounds, float padding);
     void sampleRegion(int levelIndex, Falcor::int3 lower, Falcor::int3 upper);
     void upload(Falcor::RenderContext* context);
 
     std::shared_ptr<const MeshDistanceField> mpMesh;
     RowSampler mSampleRow;
+    FieldRowSampler mSampleFieldRow;
     Falcor::ref<Falcor::Texture> mpAtlas;
     Falcor::ref<Falcor::ComputePass> mpUploadPass;
     Falcor::ref<Falcor::Buffer> mpDistances, mpRows;
     std::vector<float> mDistances;
+    std::vector<Falcor::float4> mFieldValues;
     std::vector<Falcor::uint4> mRows; ///< Destination linear texel, source offset, row length, padding.
     std::vector<Level> mLevels;
     Falcor::AABB mBounds;
