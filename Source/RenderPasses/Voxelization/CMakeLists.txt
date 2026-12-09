@@ -27,6 +27,7 @@ target_sources(Voxelization PRIVATE
     Shading.slang
     VisibleShading.slang
     RayMarchingMaterial.slang
+    VoxelPayloadAddress.slang
     VisibilityMask.slang
     MixLightSampler.slang
 

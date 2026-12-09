@@ -18,6 +18,9 @@ import Utils.Sampling.UniformSampleGenerator;
 #define RAY_MARCHING_BUFFER_COUNT 1
 #endif
 
+// The loader allocates at least one split per prototype, including empty grids.
+#define ONE_SPLIT_PER_PROTOTYPE (VOXEL_INSTANCED_SCENE && RAY_MARCHING_BUFFER_COUNT == VOXEL_PROTOTYPE_COUNT)
+
 #define RAY_BIAS 1e-4f // cell-space t-offset to avoid self-intersection
 
 StructuredBuffer<VisibleMaterialRecord> gBuffer[RAY_MARCHING_BUFFER_COUNT];
@@ -25,7 +28,6 @@ StructuredBuffer<PackedVisibleLobe> lobeBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<uint> visibilityMaskBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<Ellipsoid> pBuffer[RAY_MARCHING_BUFFER_COUNT];
 #if VOXEL_INSTANCED_SCENE
-#include "VoxelInstanceResources.slang"
 #define LOCAL_OCTREE prototypeOctrees[NonUniformResourceIndex(job.prototypeID)]
 #define LOCAL_BRICKS prototypeBricks[NonUniformResourceIndex(job.prototypeID)]
 #else
@@ -85,6 +87,11 @@ cbuffer CB
     uint maskLobe;
 }
 
+#include "VoxelPayloadAddress.slang"
+#if VOXEL_INSTANCED_SCENE
+#include "VoxelInstanceResources.slang"
+#endif
+
 // Ray cone: represents the angular footprint of a ray
 // Half-angle tangent grows with BSDF roughness at each bounce
 struct RayCone
@@ -93,12 +100,23 @@ struct RayCone
     float bias;         // footprint radius at ray origin (cell-space), inherited from previous bounces
 };
 
+// Compare the primary pixel footprint to a node's full width during traversal.
+// Shading keeps the physical ray cone for subsequent scattering events.
+static const float kPrimaryLodFootprintScale = 2.0f;
+
+RayCone primaryLodCone(RayCone cone)
+{
+    cone.tanHalfAngle *= kPrimaryLodFootprintScale;
+    cone.bias *= kPrimaryLodFootprintScale;
+    return cone;
+}
+
 struct HitResult
 {
     bool hit;
     int3 cellInt;    // in LOD-0 coordinate space
     float3 cell;     // in LOD-0 coordinate space
-    uint gbIndex;    // gBuffer offset at leaf node
+    VoxelPayloadAddress payload;
     uint nodeSize;   // size in LOD-0 cells of the node where hit occurred (1=leaf, >1=LOD stop)
     float lodLevel;  // continuous LOD = log2(footprint), clamped to ≥0; 0=leaf
     int3 nodeMinCell; // Actual traversed node, independent of rounding at its exit face.
@@ -124,44 +142,20 @@ bool outsideGrid(int3 cellInt, uint3 extent)
     return any(cellInt < int3(0)) || any(cellInt >= (int3)extent);
 }
 
-uint getBufferIndex(uint globalIdx)
+VisibleMaterialRecord loadGBuffer(VoxelPayloadAddress address)
 {
-    [unroll]
-    for (uint i = 0; i < RAY_MARCHING_BUFFER_COUNT; ++i)
-    {
-        if (globalIdx < gbSplits[i])
-            return i;
-    }
-    return RAY_MARCHING_BUFFER_COUNT - 1;
+    return gBuffer[NonUniformResourceIndex(address.bufferIndex)][address.localIndex];
 }
 
-uint getBufferOffset(uint globalIdx, uint bufferIndex)
+Ellipsoid loadPBuffer(VoxelPayloadAddress address)
 {
-    return globalIdx - (bufferIndex == 0 ? 0 : gbSplits[bufferIndex - 1]);
+    return pBuffer[NonUniformResourceIndex(address.bufferIndex)][address.localIndex];
 }
 
-VisibleMaterialRecord loadGBuffer(uint globalIdx)
+VisibilityMaskPair loadVisibilityMaskPair(VoxelPayloadAddress address, float3 l, float3 v)
 {
-    uint bufferIndex = getBufferIndex(globalIdx);
-    return gBuffer[NonUniformResourceIndex(bufferIndex)][getBufferOffset(globalIdx, bufferIndex)];
-}
-
-RayMarchingSurface loadSurface(uint globalIdx, VisibleMaterialRecord material)
-{
-    return material.loadSurface(lobeBuffer[NonUniformResourceIndex(getBufferIndex(globalIdx))]);
-}
-
-Ellipsoid loadPBuffer(uint globalIdx)
-{
-    uint bufferIndex = getBufferIndex(globalIdx);
-    return pBuffer[NonUniformResourceIndex(bufferIndex)][getBufferOffset(globalIdx, bufferIndex)];
-}
-
-VisibilityMaskPair loadVisibilityMaskPair(uint index, float3 l, float3 v)
-{
-    uint buffer = getBufferIndex(index);
-    uint first = getBufferOffset(index, buffer) * kVisibilityMaskWordsPerRecord;
-    return loadVisibilityMaskPair(visibilityMaskBuffer[NonUniformResourceIndex(buffer)], first, l, v);
+    uint first = address.localIndex * kVisibilityMaskWordsPerRecord;
+    return loadVisibilityMaskPair(visibilityMaskBuffer[NonUniformResourceIndex(address.bufferIndex)], first, l, v);
 }
 
 float3 localDirection(HitResult hit, float3 direction)
@@ -187,7 +181,7 @@ float3 evalVisibleSurface(RayMarchingSurface surface, HitResult hit, float3 l, f
     VisibilityMaskPair pair = {};
 #if CHECK_VISIBILITY
     if (internalVisibilityMode == 1 && hasVisibilityMasks(hit))
-        pair = loadVisibilityMaskPair(hit.gbIndex, localDirection(hit,l), localDirection(hit,v));
+        pair = loadVisibilityMaskPair(hit.payload, localDirection(hit,l), localDirection(hit,v));
 #endif
     return evalRayMarchingSurface(surface, l, v, h, true,
         internalVisibilityMode, hasVisibilityMasks(hit), pair);
@@ -212,7 +206,7 @@ float reflectedConeSlope(float incomingSlope, VoxelScatterSample scatter, uint p
     return tan(min(maxHalfAngle, atan(incomingSlope) + materialSpreadScale * depthScale * baseHalfAngle));
 }
 
-HitResult rayHitTE(Ellipsoid ellipsoid, float3 cell, float3 direction, int3 cellInt, uint gbIndex, uint nodeSize)
+HitResult rayHitTE(Ellipsoid ellipsoid, float3 cell, float3 direction, int3 cellInt, VoxelPayloadAddress address, uint nodeSize)
 {
     // Compute node-local coordinates for ellipsoid intersection.
     // Ellipsoid is defined in node-local [0,1]³ space (fitted over the entire node),
@@ -240,21 +234,21 @@ HitResult rayHitTE(Ellipsoid ellipsoid, float3 cell, float3 direction, int3 cell
     float3 hitCell = float3(nodeMinCell) + hitLocal * float(nodeSize);
     int3 hitCellInt = int3(floor(hitCell));
 
-    HitResult result = { inOut.x >= 0, hitCellInt, hitCell, gbIndex, nodeSize, 0.0f, nodeMinCell, 0 INITIAL_PLACEMENT };
+    HitResult result = { inOut.x >= 0, hitCellInt, hitCell, address, nodeSize, 0.0f, nodeMinCell, 0 INITIAL_PLACEMENT };
     return result;
 }
 
-HitResult rayHitVoxel(float3 cell, float3 direction, int3 cellInt, uint gbIndex, uint nodeSize)
+HitResult rayHitVoxel(float3 cell, float3 direction, int3 cellInt, VoxelPayloadAddress address, uint nodeSize)
 {
 #if !CHECK_ELLIPSOID
-    return { true, cellInt, cellInt + 0.5f, gbIndex, nodeSize, 0.0f, (cellInt / int(nodeSize)) * int(nodeSize), 0 INITIAL_PLACEMENT };
+    return { true, cellInt, cellInt + 0.5f, address, nodeSize, 0.0f, (cellInt / int(nodeSize)) * int(nodeSize), 0 INITIAL_PLACEMENT };
 #else
-    Ellipsoid ellipsoid = loadPBuffer(gbIndex);
-    HitResult hit = rayHitTE(ellipsoid, cell, direction, cellInt, gbIndex, nodeSize);
+    Ellipsoid ellipsoid = loadPBuffer(address);
+    HitResult hit = rayHitTE(ellipsoid, cell, direction, cellInt, address, nodeSize);
     if (hit.hit)
         return hit;
 #endif
-    return { false, cellInt, cellInt + 0.5f, 0, nodeSize, 0.0f, int3(0), 0 INITIAL_PLACEMENT };
+    return { false, cellInt, cellInt + 0.5f, (VoxelPayloadAddress)0, nodeSize, 0.0f, int3(0), 0 INITIAL_PLACEMENT };
 }
 
 // --- Parametric octree traversal (negative direction DDA) ---
@@ -304,6 +298,16 @@ HitResult traceOctree(
 #if USE_LEAF_BRICKS
     uint firstBrick = firstBrickNode;
 #endif
+#endif
+#if ONE_SPLIT_PER_PROTOTYPE
+    const uint firstBuffer = job.prototypeID;
+#elif VOXEL_INSTANCED_SCENE
+    const uint firstBuffer = resolveGlobalPayload(payloadBase).bufferIndex;
+#else
+    const uint firstBuffer = 0;
+#endif
+#if RAY_MARCHING_BUFFER_COUNT > 1 && !ONE_SPLIT_PER_PROTOTYPE
+    const uint firstSplitSize = gbSplits[firstBuffer] - payloadBase;
 #endif
     coverage = 0.0f;
     HitResult firstHit = {};
@@ -547,8 +551,15 @@ HitResult traceOctree(
             // Straight-through rays use a fixed LOD. Intermediate structural
             // nodes can be traversed without fetching their material record.
             bool shouldStop = false;
+            VoxelPayloadAddress address = { firstBuffer, childNode.dataIndex };
             if (!containsSource && (isLeaf || atFixedLevel || dynamicStop) && nodeLOD <= availableLevels)
-                shouldStop = loadGBuffer(payloadBase + childNode.dataIndex).area > 0.0f;
+            {
+#if RAY_MARCHING_BUFFER_COUNT > 1 && !ONE_SPLIT_PER_PROTOTYPE
+                if (address.localIndex >= firstSplitSize)
+                    address = resolveGlobalPayload(payloadBase + childNode.dataIndex);
+#endif
+                shouldStop = loadGBuffer(address).area > 0.0f;
+            }
             bool forcedStop = (atFixedLevel && shouldStop) || (containsSource && nodeSize == ignoreNodeSize);
 
             // --- Hit test when a stopping condition is met ---
@@ -570,9 +581,7 @@ HitResult traceOctree(
 
                 if (!outsideGrid(cellInt,voxelCount))
                 {
-                    uint gbIndex = payloadBase + childNode.dataIndex;
-
-                    HitResult hit = rayHitVoxel(hitCell, direction, cellInt, gbIndex, nodeSize);
+                    HitResult hit = rayHitVoxel(hitCell, direction, cellInt, address, nodeSize);
 #if VOXEL_INSTANCED_SCENE
                     if (hit.hit)
                     {
@@ -582,7 +591,7 @@ HitResult traceOctree(
                         hit.placement.t = max(0.0f,t);
                         bool consumed = t < job.cursorT || (hit.placement.t == job.cursorT &&
                             (job.instanceID < job.cursorInstance ||
-                             (job.instanceID == job.cursorInstance && gbIndex <= job.cursorPayload)));
+                             (job.instanceID == job.cursorInstance && address.atOrBefore(job.cursorPayload))));
                         if (consumed)
                         {
                             fixedLod = int(nodeLOD);
@@ -601,7 +610,7 @@ HitResult traceOctree(
                         if (nodeLOD < subtreeLod) hit.transmissionParent = hitParent;
                         if (query == OctreeQuery::FirstHit) return hit;
 
-                        VisibleMaterialRecord material = loadGBuffer(gbIndex);
+                        VisibleMaterialRecord material = loadGBuffer(address);
                         if (query == OctreeQuery::Shadow)
                         {
                             float c = material.thresholdedCoverage(-direction, transmittanceThreshold, coverageBlend);
@@ -774,7 +783,7 @@ float3 worldHitPoint(HitResult hit)
 
 RayMarchingSurface hitSurface(HitResult hit, VisibleMaterialRecord material)
 {
-    RayMarchingSurface surface = loadSurface(hit.gbIndex,material);
+    RayMarchingSurface surface = material.loadSurface(lobeBuffer[NonUniformResourceIndex(hit.payload.bufferIndex)]);
 #if VOXEL_INSTANCED_SCENE
     VoxelInstance inst = voxelInstances[hit.placement.instanceID];
     for (uint i=0; i<surface.lobeCount; ++i)
@@ -795,9 +804,8 @@ RayMarchingSurface hitSurface(HitResult hit, VisibleMaterialRecord material)
 
 float3 debugShading(HitResult hit, float3 v)
 {
-    uint offset = hit.gbIndex;
-    VisibleMaterialRecord material = loadGBuffer(offset);
-    Ellipsoid e = loadPBuffer(offset);
+    VisibleMaterialRecord material = loadGBuffer(hit.payload);
+    Ellipsoid e = loadPBuffer(hit.payload);
     float result = 0;
     switch (drawMode)
     {
@@ -823,7 +831,7 @@ float3 debugShading(HitResult hit, float3 v)
     case ABSDFDrawMode::InternalVisibility:
     {
         if (!hasVisibilityMasks(hit) || internalVisibilityMode == 2) return float3(1);
-        VisibilityMaskQuery q = queryVisibilityMask(loadVisibilityMaskPair(hit.gbIndex, localDirection(hit,maskIncidentDirection), localDirection(hit,v)),
+        VisibilityMaskQuery q = queryVisibilityMask(loadVisibilityMaskPair(hit.payload, localDirection(hit,maskIncidentDirection), localDirection(hit,v)),
             maskLobe, material.lobeCount);
         return q.supported ? float3(q.value) : float3(1, 0, 1);
     }
@@ -876,8 +884,7 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
     [loop]
     while (true)
     {
-        uint offset = hit.gbIndex;
-        VisibleMaterialRecord material = loadGBuffer(offset);
+        VisibleMaterialRecord material = loadGBuffer(hit.payload);
         float coverage = material.thresholdedCoverage(localDirection(hit,v), transmittanceThreshold, coverageBlend);
 
         float coverageSample;
@@ -1010,7 +1017,7 @@ float4 renderBackground(float3 direction)
 // LOD heatmap hue modulated by N·L and shadow.
 float3 lambertShading(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, float3 baseColor, inout UniformSampleGenerator shadowSg)
 {
-    RayMarchingSurface surface = hitSurface(hit, loadGBuffer(hit.gbIndex));
+    RayMarchingSurface surface = hitSurface(hit, loadGBuffer(hit.payload));
     float3 posW = worldHitPoint(hit);
 
     LightSample ls = {};
@@ -1079,7 +1086,7 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
     float initialDistance = (inOut.x + 1e-6) * length(delta);
     RayCone primaryCone = { coneTan, initialDistance * coneTan };
     float coverage;
-    HitResult hit = traceOctree(from, direction, -1, 0, primaryCone, initialDistance, -1,
+    HitResult hit = traceOctree(from, direction, -1, 0, primaryLodCone(primaryCone), initialDistance, -1,
                                 coverageView ? OctreeQuery::Coverage : OctreeQuery::FirstHit, coverage);
 #endif
 
@@ -1089,7 +1096,7 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
         if (hit.hit)
         {
             selection.valid = 1;
-            selection.gbIndex = hit.gbIndex;
+            selection.gbIndex = globalPayloadIndex(hit.payload);
             selection.nodeSize = hit.nodeSize;
             selection.nodeMinCell = hit.nodeMinCell;
             selection.viewDirection = localDirection(hit,-direction);

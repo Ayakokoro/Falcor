@@ -75,7 +75,7 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
         job.cellsPerWorldUnit = rate;
         job.cursorT = cursor.hit ? cursor.placement.t : -1.0f;
         job.cursorInstance = cursor.placement.instanceID;
-        job.cursorPayload = cursor.gbIndex;
+        job.cursorPayload = cursor.payload;
         // Convert a world cone radius to local cells. Both rotations and uniform
         // scales are exact. For anisotropy use the largest stretch perpendicular to
         // this ray; an inflated footprint avoids underfiltering scaled prototypes.
@@ -87,6 +87,8 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
         float radialRate = sqrt(0.5f*(uu+vv+length(float2(uu-vv,2.0f*uv))));
         RayCone localCone = { cone.tanHalfAngle * radialRate / rate,
                               (ray.radius + entryT*cone.tanHalfAngle) * radialRate };
+        if (ray.primary)
+            localCone = primaryLodCone(localCone);
         float localCoverage;
         float threshold = mode == OctreeQuery::Shadow ? saturate((shadowSample-coverage)/max(1.0f-coverage,1e-30f)) : 0.0f;
         // -1 is the single-tree unlimited-distance convention.

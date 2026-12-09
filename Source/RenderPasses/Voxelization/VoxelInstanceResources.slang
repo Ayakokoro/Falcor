@@ -59,7 +59,7 @@ struct LocalGridQuery
     float cellsPerWorldUnit;
     float cursorT;
     uint cursorInstance;
-    uint cursorPayload;
+    VoxelPayloadAddress cursorPayload;
 };
 
 StructuredBuffer<VoxelInstance> voxelInstances;

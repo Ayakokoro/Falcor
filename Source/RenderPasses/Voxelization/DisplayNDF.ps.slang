@@ -18,22 +18,12 @@ cbuffer CB
     uint gbSplits[RAY_MARCHING_BUFFER_COUNT];
 }
 
-uint getBufferIndex(uint globalIdx)
-{
-    [unroll]
-    for (uint i = 0; i < RAY_MARCHING_BUFFER_COUNT; ++i)
-    {
-        if (globalIdx < gbSplits[i])
-            return i;
-    }
-    return RAY_MARCHING_BUFFER_COUNT - 1;
-}
+#include "VoxelPayloadAddress.slang"
 
 RayMarchingSurface loadSurface(uint globalIdx)
 {
-    uint bufferIndex = getBufferIndex(globalIdx);
-    uint localIdx = globalIdx - (bufferIndex == 0 ? 0 : gbSplits[bufferIndex - 1]);
-    return gBuffer[bufferIndex][localIdx].loadSurface(lobeBuffer[bufferIndex]);
+    VoxelPayloadAddress address = resolveGlobalPayload(globalIdx);
+    return gBuffer[address.bufferIndex][address.localIndex].loadSurface(lobeBuffer[address.bufferIndex]);
 }
 
 struct PsOut
@@ -41,7 +31,7 @@ struct PsOut
     float4 color : SV_Target0;
 };
 
-float3 calcColor(float2 localCoord, int offset, float3 v)
+float3 calcColor(float2 localCoord, uint offset, float3 v)
 {
     RayMarchingSurface BRDF = loadSurface(offset);
     float3 t, b;
@@ -67,7 +57,7 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
         localCoord = localCoord * 2 - 1;                                                      // 映射到[-1,1]
         if (length(localCoord) <= 1)
         {
-            psOut.color = float4(calcColor(localCoord, (int)vo.gbIndex, vo.viewDirection), 1);
+            psOut.color = float4(calcColor(localCoord, vo.gbIndex, vo.viewDirection), 1);
         }
     }
     return psOut;
