@@ -871,7 +871,16 @@ float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout 
     return visibility * (ls.lightColor * response) / ls.pdf;
 }
 
-float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
+float4 renderBackground(float3 direction)
+{
+#if USE_ENV_MAP
+    if (renderBackGround)
+        return float4(gScene.envMap.eval(direction), 1.0f);
+#endif
+    return clearColor;
+}
+
+float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
 {
     float3 radiance = 0;
     float3 throughput = 1;
@@ -921,7 +930,7 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             float tolerance = voxelSize.x;
 #endif
             if (reflectionCount == 0 && checkHitEmissive(worldHitPoint(hit), tolerance, emission))
-                return radiance + throughput * emission;
+                return float4(radiance + throughput * emission, 1.0f);
 #endif
             RayMarchingSurface surface = hitSurface(hit, material);
             radiance += throughput * shadingDirect(hit, surface, v, sg, cone, shadowSg);
@@ -952,13 +961,13 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         HitResult nextHit = traceNextSurface(hit, l, nextCone, passThrough);
         if (!nextHit.hit)
         {
-#if USE_ENV_MAP
-            // Reflected environment lighting is already estimated by direct
-            // light sampling. Only the camera's uninterrupted null chain adds
-            // an environment endpoint, to avoid counting reflected light twice.
+            // A chain of null events still sees the camera background.
+            // Environment light after scattering is estimated by direct sampling.
             if (passThrough && reflectionCount == 0)
-                radiance += throughput * gEnvMapSampler.eval(l);
-#endif
+            {
+                float4 background = renderBackground(l);
+                return float4(radiance + throughput * background.rgb, background.a);
+            }
             break;
         }
 
@@ -976,7 +985,7 @@ float3 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         hit = nextHit;
         v = -l;
     }
-    return radiance;
+    return float4(radiance, 1.0f);
 }
 
 
@@ -998,18 +1007,6 @@ float2 randomJitter()
     float2 jitter = Next2(sg) - 0.5f;
     jitter /= pixelCount;
     return jitter;
-}
-
-float4 renderBackground(float3 direction)
-{
-#if USE_ENV_MAP
-    if (renderBackGround)
-    {
-        float3 color = gScene.envMap.eval(direction);
-        return float4(color, 1);
-    }
-#endif
-    return clearColor;
 }
 
 // Simple Lambert + shadow-ray shading for LOD heatmap visualization.
@@ -1124,8 +1121,8 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
 #else
                 primaryCone.bias += max(dot(hit.cell - from, direction), 0.0f) * coneTan;
 #endif
-            color = shadingGlobal(hit, -direction, sg, primaryCone, shadowSg);
-            break;
+            psOut.color = shadingGlobal(hit, -direction, sg, primaryCone, shadowSg);
+            return psOut;
         case ABSDFDrawMode::Coverage:
             color = float3(coverage);
             break;

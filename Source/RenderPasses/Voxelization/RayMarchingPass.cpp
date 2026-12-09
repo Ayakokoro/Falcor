@@ -144,6 +144,7 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
     mSelectedPixel = uint2(0);
 
     mOptionsChanged = false;
+    setProperties(props);
     mFrameIndex = 0;
     selectedFile = 0;
 
@@ -206,6 +207,23 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
     mpPointSampler = mpDevice->createSampler(samplerDesc);
 
     mpFbo = Fbo::create(mpDevice);
+}
+
+Properties RayMarchingPass::getProperties() const
+{
+    Properties props;
+    props["showEnvironmentBackground"] = mRenderBackGround;
+    return props;
+}
+
+void RayMarchingPass::setProperties(const Properties& props)
+{
+    if (props.has("showEnvironmentBackground"))
+    {
+        const bool show = props["showEnvironmentBackground"];
+        mOptionsChanged |= show != mRenderBackGround;
+        mRenderBackGround = show;
+    }
 }
 
 RenderPassReflection RayMarchingPass::reflect(const CompileData& compileData)
@@ -1012,8 +1030,9 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         mOptionsChanged = true;
     if (widget.rgbColor("Clear Color", mClearColor))
         mOptionsChanged = true;
-    if (widget.checkbox("Render Background", mRenderBackGround))
+    if (widget.checkbox("Show environment background", mRenderBackGround))
         mOptionsChanged = true;
+    widget.tooltip("Show the environment map to the camera, including through gaps. When off, use Clear Color. The environment still lights surfaces.");
 
     {
         Gui::DropdownList list_res;

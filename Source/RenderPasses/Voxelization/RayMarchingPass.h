@@ -19,6 +19,8 @@ public:
 
     RayMarchingPass(ref<Device> pDevice, const Properties& props);
 
+    Properties getProperties() const override;
+    void setProperties(const Properties& props) override;
     virtual RenderPassReflection reflect(const CompileData& compileData) override;
     virtual void execute(RenderContext* pRenderContext, const RenderData& renderData) override;
     virtual void compile(RenderContext* pRenderContext, const CompileData& compileData) override;
