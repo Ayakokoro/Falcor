@@ -213,17 +213,18 @@ Properties RayMarchingPass::getProperties() const
 {
     Properties props;
     props["showEnvironmentBackground"] = mRenderBackGround;
+    props["backgroundColor"] = mClearColor;
     return props;
 }
 
 void RayMarchingPass::setProperties(const Properties& props)
 {
-    if (props.has("showEnvironmentBackground"))
-    {
-        const bool show = props["showEnvironmentBackground"];
-        mOptionsChanged |= show != mRenderBackGround;
-        mRenderBackGround = show;
-    }
+    const bool showEnvironment = props.get("showEnvironmentBackground", mRenderBackGround);
+    const float3 color = props.get("backgroundColor", mClearColor);
+    FALCOR_CHECK(all(isfinite(color)) && all(color >= float3(0.f)), "backgroundColor must contain three finite, nonnegative linear RGB values.");
+    mOptionsChanged |= showEnvironment != mRenderBackGround || any(color != mClearColor);
+    mRenderBackGround = showEnvironment;
+    mClearColor = color;
 }
 
 RenderPassReflection RayMarchingPass::reflect(const CompileData& compileData)
@@ -1028,11 +1029,12 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
     }
     if (mDebug && widget.checkbox(mpVoxelInstances ? "Display NDF (prototype space)" : "Display NDF", mDisplayNDF))
         mOptionsChanged = true;
-    if (widget.rgbColor("Clear Color", mClearColor))
-        mOptionsChanged = true;
     if (widget.checkbox("Show environment background", mRenderBackGround))
         mOptionsChanged = true;
-    widget.tooltip("Show the environment map to the camera, including through gaps. When off, use Clear Color. The environment still lights surfaces.");
+    widget.tooltip("Show the environment map to the camera, including through gaps. The environment still lights surfaces when this is off.");
+    if (widget.rgbColor("Background color", mClearColor))
+        mOptionsChanged = true;
+    widget.tooltip("Linear RGB used when the environment background is hidden or no environment map is active.");
 
     {
         Gui::DropdownList list_res;

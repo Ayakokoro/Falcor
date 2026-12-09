@@ -3,7 +3,11 @@ import falcor
 def render_graph_Pass():
     g = RenderGraph("Voxelization")
 
-    marching_pass = createPass("RayMarchingPass", {"drawMode": 0})
+    marching_pass = createPass("RayMarchingPass", {
+        "drawMode": 0,
+        "showEnvironmentBackground": True,
+        "backgroundColor": [0.0, 0.0, 0.0],  # Linear RGB when the sky is hidden.
+    })
     viewport_pass = createPass("RenderToViewportPass")
     accumulate_pass = createPass("AccumulatePass", {"enabled": True, "precisionMode": "Single",'maxFrameCount': 1024})
     ToneMapper = createPass("ToneMapper", {'autoExposure': False, 'exposureCompensation': 0.0})
