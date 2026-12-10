@@ -175,6 +175,7 @@ struct VaryingLatticeSample
 {
     float value;
     float slope;   // per world distance along this flight
+    float fixedSlope; // axial derivative holding local sigma and ell fixed
     float dY;      // gradient contribution from changing the parameters
     float2 parameterResponse; // partial derivatives with respect to local sigma and ell
     float variance;
@@ -253,43 +254,69 @@ VaryingBirth varyBirth(LatticeProfile profile, float spacing, float radiusInEll,
     return birth;
 }
 
-VaryingLatticeSample varyingSample(float t, float spacing, float radiusInEll, float directionY, LatticeProfile profile, uint seed, VaryingBirth birth)
+int2 varyingPairRange(float grid, float radius)
 {
-    float grid = t / spacing;
-    float radius = radiusInEll * profile.ell / spacing;
-    int firstPair = int(floor(grid - radius)) >> 1;
-    int lastPair = int(ceil(grid + radius)) >> 1;
-    float4 sum = 0.f;
-    float variance = 0.f;
-    [loop]
-    for (int pair = firstPair; pair <= lastPair; ++pair)
+    return int2(int(floor(grid - radius)) >> 1, int(ceil(grid + radius)) >> 1);
+}
+
+float2 varyingCoefficientPair(int pair, float spacing, float radiusInEll, float directionY, uint seed, VaryingBirth birth)
+{
+    float2 z = latticeGaussianPair(pair, seed);
+    if (birth.active)
     {
-        float2 z = latticeGaussianPair(pair, seed);
         [unroll]
         for (int lane = 0; lane < 2; ++lane)
         {
-            int index = 2 * pair + lane;
-            float d = (grid - float(index)) * spacing;
-            float4 w = varyingWeight(d, spacing, radiusInEll, profile);
-            float coefficient = z[lane];
-            if (birth.active && abs(float(index) * spacing) < radiusInEll * birth.profile.ell)
+            float distance = -float(2 * pair + lane) * spacing;
+            if (abs(distance) < radiusInEll * birth.profile.ell)
             {
-                float distance = -float(index) * spacing;
                 float4 b = varyingWeight(distance, spacing, radiusInEll, birth.profile);
-                coefficient += dot(observationRow(b, distance / birth.profile.ell, directionY * birth.profile.gradientY, birth.centerSlope),
-                                   birth.gains);
+                z[lane] += dot(observationRow(b, distance / birth.profile.ell, directionY * birth.profile.gradientY, birth.centerSlope),
+                               birth.gains);
             }
-            sum += coefficient * w;
-            variance += w.x * w.x;
         }
     }
+    return z;
+}
+
+void accumulateVaryingPair(int pair, float2 z, float grid, float spacing, float radiusInEll, LatticeProfile profile,
+                           inout float4 sum, inout float variance)
+{
+    [unroll]
+    for (int lane = 0; lane < 2; ++lane)
+    {
+        float distance = (grid - float(2 * pair + lane)) * spacing;
+        float4 w = varyingWeight(distance, spacing, radiusInEll, profile);
+        sum += z[lane] * w;
+        variance += w.x * w.x;
+    }
+}
+
+VaryingLatticeSample finishVaryingSample(float4 sum, float variance, float directionY, LatticeProfile profile)
+{
     VaryingLatticeSample sample;
     sample.value = sum.x;
+    sample.fixedSlope = sum.y;
     sample.dY = dot(sum.zw, profile.gradientY);
     sample.parameterResponse = sum.zw;
     sample.slope = sum.y + directionY * sample.dY;
     sample.variance = variance;
     return sample;
+}
+
+VaryingLatticeSample varyingSample(float t, float spacing, float radiusInEll, float directionY, LatticeProfile profile, uint seed, VaryingBirth birth)
+{
+    float grid = t / spacing;
+    int2 range = varyingPairRange(grid, radiusInEll * profile.ell / spacing);
+    float4 sum = 0.f;
+    float variance = 0.f;
+    [loop]
+    for (int pair = range.x; pair <= range.y; ++pair)
+    {
+        float2 z = varyingCoefficientPair(pair, spacing, radiusInEll, directionY, seed, birth);
+        accumulateVaryingPair(pair, z, grid, spacing, radiusInEll, profile, sum, variance);
+    }
+    return finishVaryingSample(sum, variance, directionY, profile);
 }
 
 float3 latticeSurfaceGradient(float3 axis, float3 meanGradient, float axialSlope, float responseY, float transverseSD, uint seed)

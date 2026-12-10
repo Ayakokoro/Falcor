@@ -7,6 +7,7 @@
 #include "SdfField.slang"
 #include "Intersection.slang"
 import Utils.Color.ColorHelpers;
+static const uint kGPISGroupWidth = 8;
 #if GPIS_UNIFIED_FIELD
 #include "UnifiedGPIS.slang"
 #endif
@@ -154,8 +155,8 @@ float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
 #if GPIS_UNIFIED_FIELD && GPIS_VISUALIZE_CLIPMAP
 #include "ClipmapVoxelView.slang"
 #else
-[numthreads(8, 8, 1)]
-void main(uint3 threadID : SV_DispatchThreadID)
+[numthreads(kGPISGroupWidth, kGPISGroupWidth, 1)]
+void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
     uint2 pixel = threadID.xy;
     if (any(pixel >= CB.gFrameDim)) return;
@@ -214,7 +215,7 @@ void main(uint3 threadID : SV_DispatchThreadID)
         if (clipBox(origin, direction, gField.boundsMin, gField.boundsMax, span))
         {
             hit = unifiedGPISIntersect(origin, direction, span.x, span.y, flightSeed, spacing, CB.gKernelRadiusInEll,
-                                       CB.gFieldBandSigma, bounce != 0, birthGradient, distance, gradient, cloudWeight);
+                                       CB.gFieldBandSigma, bounce != 0, birthGradient, groupIndex, distance, gradient, cloudWeight);
         }
 #else
         bool traceSurface = true;

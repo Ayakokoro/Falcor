@@ -143,6 +143,13 @@ class TestSpatialGPIS(unittest.TestCase):
         deterministic = render(0, visualizeClipmap=False, amplitude=0, cloudAmplitude=0)
         np.testing.assert_array_equal(deterministic, render(3))
 
+        # At these radii the Gaussian has already underflowed before the taper begins.
+        # The same noisy field can exercise full evaluation, partially cached support
+        # (depending on local ell), and support that always fits the 16-pair window.
+        full = render(0, amplitude=0.004, cloudAmplitude=0.095, latticeSpacingInEll=1.0, kernelRadiusInEll=18.0)
+        for radius in (13.0, 11.5):
+            np.testing.assert_allclose(render(0, kernelRadiusInEll=radius), full, rtol=1e-4, atol=1e-4)
+
     @for_each_device_type
     def test_russian_roulette(self, device):
         scene = Path(__file__).resolve().parents[2] / "Scene" / "MountainCloud"

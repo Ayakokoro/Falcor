@@ -71,11 +71,32 @@ UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
     return cell;
 }
 
+// Each thread owns a column in these rings. No other thread reads or writes its slots.
+static const int kUnifiedPairCapacity = 16; // Power of two for signed pair index wrapping.
+static const uint kUnifiedGroupSize = kGPISGroupWidth * kGPISGroupWidth;
+groupshared float gUnifiedPairX[kUnifiedPairCapacity * kUnifiedGroupSize];
+groupshared float gUnifiedPairY[kUnifiedPairCapacity * kUnifiedGroupSize];
+
 struct UnifiedFlight
 {
     uint seed;
     float spacing, radiusInEll;
     VaryingBirth birth;
+    uint groupIndex;
+    int2 cachedPairs; // Inclusive bounds for this flight's seed and birth condition.
+
+    uint pairSlot(int pair)
+    {
+        return (uint(pair) & uint(kUnifiedPairCapacity - 1)) * kUnifiedGroupSize + groupIndex;
+    }
+
+    void cachePair(int pair)
+    {
+        float2 z = varyingCoefficientPair(pair, spacing, radiusInEll, 1.f, seed, birth);
+        uint slot = pairSlot(pair);
+        gUnifiedPairX[slot] = z.x;
+        gUnifiedPairY[slot] = z.y;
+    }
 
     // For fixed local sigma and ell, bound every endpoint jet without drawing
     // its coefficients. Box-Muller coefficients have magnitude < 6.2. A sum
@@ -118,12 +139,35 @@ struct UnifiedFlight
         return 0.f;
     }
 
-    VaryingLatticeSample noiseAt(float t, UnifiedFieldSample p, float3 indexDir)
+    [mutating] VaryingLatticeSample noiseAt(float t, UnifiedFieldSample p, float3 indexDir)
     {
-        return varyingSample(t, spacing, radiusInEll, 1.f, p.rayProfile(indexDir), seed, birth);
+        LatticeProfile profile = p.rayProfile(indexDir);
+        float grid = t / spacing;
+        int2 range = varyingPairRange(grid, radiusInEll * profile.ell / spacing);
+        if (range.y - range.x >= kUnifiedPairCapacity)
+        {
+            cachedPairs = int2(0, -1);
+            return varyingSample(t, spacing, radiusInEll, 1.f, profile, seed, birth);
+        }
+
+        // Fill both ends of the difference: varying ell can grow the support in either direction.
+        int leftEnd = min(range.y, cachedPairs.x - 1);
+        [loop] for (int pair = range.x; pair <= leftEnd; ++pair) cachePair(pair);
+        [loop] for (int pair = max(range.x, cachedPairs.y + 1); pair <= range.y; ++pair) cachePair(pair);
+        cachedPairs = range;
+
+        float4 sum = 0.f;
+        float variance = 0.f;
+        [loop] for (int pair = range.x; pair <= range.y; ++pair)
+        {
+            uint slot = pairSlot(pair);
+            float2 z = float2(gUnifiedPairX[slot], gUnifiedPairY[slot]);
+            accumulateVaryingPair(pair, z, grid, spacing, radiusInEll, profile, sum, variance);
+        }
+        return finishVaryingSample(sum, variance, 1.f, profile);
     }
 
-    float2 jet(float t, UnifiedFieldSample p, float3 indexDir)
+    [mutating] float2 jet(float t, UnifiedFieldSample p, float3 indexDir)
     {
         VaryingLatticeSample n = noiseAt(t, p, indexDir);
         return float2(p.value.x + n.value, p.rayDerivative(indexDir).x + n.slope);
@@ -201,7 +245,7 @@ int3 unifiedCellAfterJump(ClipRayGrid grid, float t)
 
 bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tFar, uint seed,
                           float spacing, float radiusInEll, float fieldBandSigma, bool conditioned, float3 birthGradient,
-                          out float hitDistance, out float3 hitGradient, out float cloudWeight)
+                          uint groupIndex, out float hitDistance, out float3 hitGradient, out float cloudWeight)
 {
     hitDistance = cloudWeight = 0.f;
     hitGradient = 0.f;
@@ -210,6 +254,8 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
     origin += tNear * direction;
     conditioned = conditioned && tNear == 0.f;
     UnifiedFlight flight = {};
+    flight.groupIndex = groupIndex;
+    flight.cachedPairs = int2(0, -1);
     flight.seed = seed;
     flight.spacing = spacing;
     flight.radiusInEll = radiusInEll;
@@ -220,6 +266,9 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
     bool useOctree = fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
     float unknownEnd = 0.f;
     float birthEnd = conditioned ? 0.f : -1.f;
+    float cachedT = -1.f;
+    float2 cachedParameters = 0.f;
+    float4 cachedKernel = 0.f;
     [loop] while (t < limit)
     {
         if (useOctree && t >= unknownEnd && t > birthEnd)
@@ -272,7 +321,13 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
             }
             else
             {
-                left = flight.jet(t, p, grid.indexDir);
+                if (t == cachedT && all(p.value.yz == cachedParameters))
+                {
+                    // The kernel matches at this face, but trilinear derivatives are one-sided.
+                    float4 d = p.rayDerivative(grid.indexDir);
+                    left = float2(p.value.x + cachedKernel.x, d.x + (cachedKernel.y + dot(cachedKernel.zw, d.yz)));
+                }
+                else left = flight.jet(t, p, grid.indexDir);
                 if (t == 0.f) orientation = left.x < 0.f ? -1.f : 1.f;
             }
             int nextKnot = unifiedNextKnot(t, spacing);
@@ -283,7 +338,8 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                 if (!(end > t)) return false; // Arclength exceeds float knot resolution.
                 float3 g = saturate(base + (end - grid.begin) * grid.indexDir);
                 UnifiedFieldSample q = cell.evaluate(g);
-                float2 right = flight.jet(end, q, grid.indexDir);
+                VaryingLatticeSample rightNoise = flight.noiseAt(end, q, grid.indexDir);
+                float2 right = float2(q.value.x + rightNoise.value, q.rayDerivative(grid.indexDir).x + rightNoise.slope);
                 float width = end - t;
                 // Spatially varying kernel weights are nonlinear. Hermite interpolation
                 // matches their value and total ray derivative on both ends of this piece.
@@ -303,6 +359,12 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                     hitDistance = tNear + at;
                     cloudWeight = saturate(h.value.w);
                     return true;
+                }
+                if (end == cellEnd)
+                {
+                    cachedT = end;
+                    cachedParameters = q.value.yz;
+                    cachedKernel = float4(rightNoise.value, rightNoise.fixedSlope, rightNoise.parameterResponse);
                 }
                 t = end;
                 f = g;
