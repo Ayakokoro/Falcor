@@ -48,6 +48,13 @@ struct SdfField
     int clipResolution;
     float4 clipLevels[12]; // lower corner in world space and world-space voxel width
     int4 clipOffsets[12];
+#if GPIS_UNIFIED_FIELD
+    StructuredBuffer<uint> octreeNodes;
+    StructuredBuffer<uint> octreeEntries;
+    uint octreeNodeCount;
+    float octreeMaxLength;
+    int4 octreeClipOrigins[12]; // absolute integer origins relative to the common root, in each level's cells
+#endif
 #else
     Texture3D<float> values;
     float3 worldOrigin;

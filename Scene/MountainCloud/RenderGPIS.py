@@ -6,9 +6,10 @@ and cloud band. A ray samples one random field through the transition.
 fieldBlendWidth sets the width of the transition in mean-field units (world
 distance). cloudDensityTranslation moves the band, and cloudExtinctionScale
 controls its density-to-mean conversion.
-fieldBandSigma=3 lets rays skip cells where zero lies outside the local
-three-sigma band. This approximation can miss rare crossings. Set it to 0
-to trace with the original intersection bounds.
+fieldBandSigma=3 enables a shared sparse octree over the active clipmap.
+Rays skip entire same-sign regions and resolve candidate regions against
+the GPIS. This approximation can miss rare crossings. Set the width to 0
+to disable octree skipping for a reference render.
 Russian roulette starts after three scattering events. Set useRussianRoulette
 to False to compare against the fixed-depth path tracer.
 clipmapUpdateBudgetMs is the CPU sampling budget per frame. A 9x9x9 preview

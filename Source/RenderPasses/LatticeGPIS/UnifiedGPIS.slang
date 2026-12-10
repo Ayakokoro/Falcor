@@ -25,21 +25,6 @@ struct UnifiedFieldCell
 {
     float4 nodes[8];
 
-    // The extrema of the trilinear fields mean +/- k*sigma lie at corners.
-    // Their sign bounds the nominal band. Gaussian realizations can exceed it.
-    float bandSide(float k)
-    {
-        float lower = 3.402823466e38f, upper = -3.402823466e38f;
-        [unroll] for (int j = 0; j < 8; ++j)
-        {
-            float mu = nodes[j].x;
-            float width = k * nodes[j].y + 1.e-5f * abs(mu);
-            lower = min(lower, mu - width);
-            upper = max(upper, mu + width);
-        }
-        return lower > 0.f ? 1.f : (upper < 0.f ? -1.f : 0.f);
-    }
-
     void channelRange(out float4 lo, out float4 hi)
     {
         lo = hi = nodes[0];
@@ -110,7 +95,7 @@ struct UnifiedFlight
         return 6.2f * sigma * 0.9f * sqrt(s) * (value + (width / (3.f * ell)) * slope);
     }
 
-    float cellSign(UnifiedFieldCell cell, float fieldBandSigma, float t, float cellEnd)
+    float cellSign(UnifiedFieldCell cell, float t, float cellEnd)
     {
         float4 lo, hi;
         cell.channelRange(lo, hi);
@@ -121,11 +106,6 @@ struct UnifiedFlight
             // Coefficients corrected at birth are confined to its finite
             // support. Both endpoints of every later piece must miss it.
             if (birth.active && t <= radiusInEll * (birth.profile.ell + hi.z) + spacing) return 0.f;
-            if (fieldBandSigma > 0.f)
-            {
-                float side = cell.bandSide(fieldBandSigma);
-                if (side != 0.f) return side;
-            }
             if (any(lo.yz != hi.yz)) return 0.f;
             // Successive float(knot)*spacing endpoints can be farther than
             // spacing by a pair of rounding errors on a long flight.
@@ -158,6 +138,67 @@ int unifiedNextKnot(float t, float spacing)
     return knot + 1;
 }
 
+// Find the leaf containing the current DDA cell, in integer units of the
+// active level. Its exit is capped at the next LOD boundary.
+float unifiedOctreeRegion(ClipRayGrid grid, out float regionEnd)
+{
+    int3 clipOrigin = gField.octreeClipOrigins[grid.level].xyz;
+    int3 cell = clipOrigin + grid.cell;
+    // Front-cache the shared tree at world-aligned 4^3 tiles. Uniform entries
+    // remember their larger ancestor extent; mixed entries need at most two descents.
+    int3 tile = (cell >> 2) - (clipOrigin >> 2);
+    int dim = (gField.clipResolution - 1) / 4 + 1;
+    uint entry = gField.octreeEntries[tile.x + dim * (tile.y + dim * (tile.z + dim * grid.level))];
+    int shift = int(entry & 31u);
+    uint node = entry >> 5;
+    if (node >= 3u)
+    {
+        // The tile cache follows every branch down to side four.
+        int3 octant = (cell >> 1) & 1;
+        node = gField.octreeNodes[node - 3u + uint(octant.x + 2 * octant.y + 4 * octant.z)];
+        shift = 1;
+        if (node >= 3u)
+        {
+            octant = cell & 1;
+            node = gField.octreeNodes[node - 3u + uint(octant.x + 2 * octant.y + 4 * octant.z)];
+            shift = 0;
+        }
+    }
+    // A deeper split can intersect a coarse cell near a fine window. Keep the
+    // entire coarse interpolation piece when the tree cannot classify it.
+    int size = 1 << shift;
+    // The last cell along each axis has exactly the node's outward face.
+    // Reuse the DDA arithmetic and its canonical LOD boundary handling.
+    grid.cell = (cell & -size) - clipOrigin + max(grid.step, 0) * (size - 1);
+    float3 faces = grid.nextFaces();
+    regionEnd = min(grid.end, min(faces.x, min(faces.y, faces.z)));
+    return node == 1u ? 1.f : (node == 2u ? -1.f : 0.f);
+}
+
+// Seek inside the same clip level without changing the ray frame used to
+// evaluate its Hermite pieces. At a face the downstream cell owns the ray.
+int3 unifiedCellAfterJump(ClipRayGrid grid, float t)
+{
+    int lastCell = gField.clipResolution - 2;
+    float3 p = grid.p + (t - grid.begin) * grid.indexDir;
+    int3 face = int3(round(p));
+    grid.cell = face - max(grid.step, 0);
+    float3 crossing = grid.nextFaces();
+    // The nearest lattice plane separates the two possible cells. Resolve
+    // its half-open ownership with the same time test as an ordinary DDA step.
+    int3 cell;
+    [unroll] for (int k = 0; k < 3; ++k)
+    {
+        if (grid.step[k] == 0) cell[k] = int(floor(p[k]));
+        else
+        {
+            bool lower = grid.step[k] > 0 ? t < crossing[k] : t >= crossing[k];
+            cell[k] = face[k] - int(lower);
+        }
+    }
+    return clamp(cell, int3(0), int3(lastCell));
+}
+
 bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tFar, uint seed,
                           float spacing, float radiusInEll, float fieldBandSigma, bool conditioned, float3 birthGradient,
                           out float hitDistance, out float3 hitGradient, out float cloudWeight)
@@ -173,16 +214,40 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
     flight.spacing = spacing;
     flight.radiusInEll = radiusInEll;
     ClipRayGrid grid = beginClipRayGrid(origin, direction, 0.f, limit);
-    float3 edges = grid.nextFaces();
     bool positiveOnLeft = !conditioned;
     float orientation = 1.f;
     float t = 0.f;
+    bool useOctree = fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
+    float unknownEnd = 0.f;
+    float birthEnd = conditioned ? 0.f : -1.f;
     [loop] while (t < limit)
     {
+        if (useOctree && t >= unknownEnd && t > birthEnd)
+        {
+            // Gather a run of empty nodes before lanes enter the expensive
+            // per-knot code. A candidate leaf is queried once until its exit.
+            [loop] for (;;)
+            {
+                float nodeEnd;
+                float side = unifiedOctreeRegion(grid, nodeEnd);
+                if (side == 0.f || !(nodeEnd > t))
+                {
+                    unknownEnd = nodeEnd;
+                    break;
+                }
+                if (t == 0.f) orientation = side;
+                positiveOnLeft = orientation * side > 0.f;
+                t = nodeEnd;
+                if (t >= limit) return false;
+                if (t >= grid.end) grid = beginClipRayGrid(origin, direction, t, limit);
+                else grid.cell = unifiedCellAfterJump(grid, t);
+            }
+        }
+        float3 edges = grid.nextFaces();
         UnifiedFieldCell cell = loadUnifiedCell(grid);
         float nearest = min(edges.x, min(edges.y, edges.z));
         float cellEnd = min(nearest, grid.end);
-        float side = (t == 0.f && conditioned) ? 0.f : flight.cellSign(cell, fieldBandSigma, t, cellEnd);
+        float side = (t == 0.f && conditioned) ? 0.f : flight.cellSign(cell, t, cellEnd);
         if (side != 0.f)
         {
             if (t == 0.f) orientation = side;
@@ -200,6 +265,8 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                 float outgoingSlope = dot(birthGradient, direction);
                 float2 target = float2(-p.value.x, outgoingSlope - p.rayDerivative(grid.indexDir).x);
                 flight.birth = varyBirth(p.rayProfile(grid.indexDir), spacing, radiusInEll, 1.f, seed, target);
+                if (flight.birth.active)
+                    birthEnd = radiusInEll * (flight.birth.profile.ell + gField.octreeMaxLength) + spacing;
                 left = float2(0.f, outgoingSlope);
                 orientation = outgoingSlope < 0.f ? -1.f : 1.f;
             }
@@ -250,7 +317,6 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
             [unroll] for (int k = 0; k < 3; ++k)
                 if (edges[k] <= t) grid.cell[k] += grid.step[k];
         }
-        edges = grid.nextFaces();
     }
     return false;
 }

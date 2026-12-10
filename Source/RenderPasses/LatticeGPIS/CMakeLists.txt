@@ -5,7 +5,10 @@ add_library(GPISDensityStorage STATIC
     DensityClipmap.slang
     MeshClipmap.h
     MeshClipmap.cpp
+    GPISOctree.h
+    GPISOctree.cpp
     UploadMeshClipmap.cs.slang
+    BuildOctreeEntries.cs.slang
     MeshDistanceField.h
     MeshDistanceField.cpp
     UnifiedGPISField.cpp

@@ -70,9 +70,9 @@ class TestSpatialGPIS(unittest.TestCase):
         np.testing.assert_array_equal(sample(surfaceEnabled=True, cloudEnabled=True), combined)
         np.testing.assert_array_equal(sample(cloudExtinctionScale=0.0), mountain)
 
-        # Enter a fine level, move its window, then compare with a freshly populated clipmap.
+        # Compare incremental signed-block updates against a fresh tree for the same fine-level window.
         app.scene.camera.position = falcor.float3(0.5, 1.4, 1.8)
-        sample(cloudExtinctionScale=3.5)
+        sample(cloudExtinctionScale=3.5, fieldBandSigma=3)
         app.scene.camera.position = falcor.float3(0.7, 1.3, 1.5)
         after_move = sample(seed=17)
         np.testing.assert_array_equal(sample(cloudDensityFile=str(scene / "CloudBand.vdb")), after_move)
@@ -115,7 +115,10 @@ class TestSpatialGPIS(unittest.TestCase):
             return image
 
         reference = render(0)
-        render(3)
+        # This wide band contains zero everywhere in the sampled noisy field.
+        # The indexed traversal must reproduce all primary and conditioned flights.
+        np.testing.assert_array_equal(reference, render(1e6))
+        original_band = render(3)
         self.assertEqual(gpis.properties["fieldBandSigma"], 3)
         with self.assertRaises(falcor.RuntimeError):
             gpis.set_properties({"fieldBandSigma": -1})
@@ -123,6 +126,16 @@ class TestSpatialGPIS(unittest.TestCase):
         # A deliberately narrow band removes visible noisy crossings for this fixed flight seed.
         self.assertFalse(np.array_equal(reference, render(0.125)))
         np.testing.assert_array_equal(reference, render(0))
+        np.testing.assert_array_equal(original_band, render(3))
+        # An overlapping motion and a larger jump both change the ring origins. Look
+        # across the fields along the X axis so rays enter nested windows from both sides.
+        for x in (0.7, -2.3):
+            app.scene.camera.position = falcor.float3(x, 1.1, 0)
+            app.scene.camera.target = falcor.float3(0, 1.1, 0)
+            from_cache = render(3)
+            np.testing.assert_array_equal(from_cache, render(3, cloudDensityFile=str(scene / "CloudBand.vdb")))
+        app.scene.camera.position = falcor.float3(0.5, 1.4, 1.8)
+        app.scene.camera.target = falcor.float3(0, 1.08, 0)
 
         wide_voxels = render(3, visualizeClipmap=True)
         self.assertFalse(np.array_equal(wide_voxels, render(0.125)))
@@ -190,6 +203,7 @@ class TestSpatialGPIS(unittest.TestCase):
             "cloudDensityFile": str(scene / "CloudBand.vdb"),
             "clipmapResolution": 33,
             "visualizeClipmap": True,
+            "fieldBandSigma": 3,
         }
         # Three levels give the root the same voxel-view color as a single-level graph.
         for name, levels, budget in (("Progressive", 3, 1e-6), ("Reference", 3, 0), ("Root", 1, 0)):

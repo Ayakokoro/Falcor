@@ -459,7 +459,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (mpClipmap && (mOptions.surfaceEnabled || mOptions.usesUnifiedField()))
     {
         const bool unified = mOptions.usesUnifiedField();
-        const bool layoutChanged = mpClipmap->update(context, camera.posW, unified ? mOptions.clipmapUpdateBudgetMs : 0.f);
+        const bool layoutChanged = mpClipmap->update(context, camera.posW, unified ? mOptions.clipmapUpdateBudgetMs : 0.f,
+                                                     unified ? mOptions.fieldBandSigma : 0.f);
         if (unified && layoutChanged) mReset = true;
     }
     if (mOptions.usesDensityShader())
@@ -532,6 +533,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (!mOptions.usesUnifiedField()) root["gStationaryWeights"] = mpStationaryWeights;
     if (mpClipmap) mpClipmap->bind(root["gField"]);
     else mpField->bind(root["gField"]);
+    if (mOptions.usesUnifiedField())
+        root["gField"]["octreeMaxLength"] = std::max(mOptions.correlationLength, mOptions.cloudCorrelationLength);
     if (mpBaseColor && !mOptions.showsClipmapVoxels())
     {
         mSurfaceUV.bind(root);
@@ -609,6 +612,8 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         }
         const uint32_t active = mpClipmap->getActiveLevelCount();
         widget.text(fmt::format("Active clipmap levels: {} / {}", active, mOptions.clipmapLevels));
+        if (mOptions.usesUnifiedField() && mOptions.fieldBandSigma > 0.f)
+            widget.text(fmt::format("Octree nodes: {}", mpClipmap->getOctreeNodeCount()));
         if (mOptions.usesUnifiedField() && !active) widget.text("Showing coarse preview");
         if (active || mOptions.usesUnifiedField())
             widget.text(fmt::format("Finest active voxel: {:.5g} world units", mpClipmap->getFinestActiveSpacing()));
@@ -660,8 +665,8 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     {
         changed |= widget.var("Clipmap update budget (ms)", options.clipmapUpdateBudgetMs, 0.f, std::numeric_limits<float>::max(), 0.1f);
         widget.tooltip("Target CPU time per frame for sampling the shared clipmap. Use 0 to finish all pending updates in one frame.");
-        changed |= widget.var("Field band (sigma)", options.fieldBandSigma, 0.f, std::numeric_limits<float>::max(), 0.1f);
-        widget.tooltip("Skip cells whose mean lies entirely outside this many local standard deviations of zero. Smaller widths can miss more crossings. Set 0 to disable this approximation.");
+        changed |= widget.var("Octree band (sigma)", options.fieldBandSigma, 0.f, std::numeric_limits<float>::max(), 0.1f);
+        widget.tooltip("Skip whole octree regions whose local field bands stay on one side of zero. Smaller widths can miss more crossings. Set 0 to disable octree skipping.");
         changed |= widget.checkbox("Show clipmap voxels", options.visualizeClipmap);
         widget.tooltip("Show cells in the selected field band, colored by cloud weight. With the band disabled, this view uses two sigma.");
         changed |= widget.var("Mountain/cloud blend width", options.fieldBlendWidth, 0.f);

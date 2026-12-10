@@ -1,5 +1,18 @@
 // Draw whole clipmap cells intersecting the selected band, using the same
 // finest-level selection and transition nodes as unified GPIS intersections.
+bool showVoxelInBand(UnifiedFieldCell cell, float k)
+{
+    float lower = 3.402823466e38f, upper = -3.402823466e38f;
+    [unroll] for (int i = 0; i < 8; ++i)
+    {
+        float mu = cell.nodes[i].x;
+        float width = k * cell.nodes[i].y + 1.e-5f * abs(mu);
+        lower = min(lower, mu - width);
+        upper = max(upper, mu + width);
+    }
+    return lower <= 0.f && upper >= 0.f;
+}
+
 float2 voxelFaceUV(float3 p, int axis)
 {
     return axis == 0 ? p.yz : (axis == 1 ? p.xz : p.xy);
@@ -60,14 +73,31 @@ float3 clipmapVoxelView(float3 origin, float3 direction, float rayLength)
     float limit = span.y - span.x;
     ClipRayGrid grid = beginClipRayGrid(origin, direction, 0.f, limit);
     float t = 0.f;
+    float width = CB.gFieldBandSigma > 0.f ? CB.gFieldBandSigma : 2.f;
+    bool useOctree = CB.gFieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
+    float unknownEnd = 0.f;
     [loop] while (t < limit)
     {
+        if (useOctree && t >= unknownEnd)
+        {
+            float nodeEnd;
+            float side = unifiedOctreeRegion(grid, nodeEnd);
+            if (side != 0.f && nodeEnd > t)
+            {
+                t = nodeEnd;
+                if (t >= limit) break;
+                if (t >= grid.end) grid = beginClipRayGrid(origin, direction, t, limit);
+                else grid.cell = unifiedCellAfterJump(grid, t);
+                continue;
+            }
+            unknownEnd = nodeEnd;
+        }
         float3 edges = grid.nextFaces();
         float cellEnd = min(grid.end, min(edges.x, min(edges.y, edges.z)));
         if (cellEnd > t)
         {
             UnifiedFieldCell cell = loadUnifiedCell(grid);
-            if (cell.bandSide(CB.gFieldBandSigma > 0.f ? CB.gFieldBandSigma : 2.f) == 0.f)
+            if (showVoxelInBand(cell, width))
                 return shadeClipmapVoxel(grid, cell, t, cellEnd, span.x, direction, rayLength);
             t = cellEnd;
         }

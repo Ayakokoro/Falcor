@@ -1,4 +1,5 @@
 #include "MeshClipmap.h"
+#include "GPISOctree.h"
 #include "MeshDistanceField.h"
 #include "Utils/NumericRange.h"
 #include <slang-gfx.h>
@@ -7,6 +8,8 @@
 #include <execution>
 
 using namespace Falcor;
+
+MeshClipmap::~MeshClipmap() = default;
 
 namespace
 {
@@ -77,6 +80,11 @@ MeshClipmap::MeshClipmap(ref<Device> device, uint32_t resolution, uint32_t level
 
 void MeshClipmap::initialize(ref<Device> device, uint32_t levelCount, float coarseSpacing)
 {
+    if (mSampleFieldRow)
+    {
+        mpOctree = std::make_unique<GPISOctree>(mResolution, int(levelCount));
+        mOctreeOrigins.resize(levelCount);
+    }
     mLevels.resize(levelCount);
     mFirstLevel = levelCount;
     for (uint32_t i = 0; i < levelCount; ++i)
@@ -111,6 +119,12 @@ float MeshClipmap::getFinestActiveSpacing() const
     return mpPreview ? mpPreview->getFinestSpacing() : mLevels.back().spacing;
 }
 
+uint32_t MeshClipmap::getOctreeNodeCount() const
+{
+    if (mpPreview) return mpPreview->getOctreeNodeCount();
+    return mpOctree ? uint32_t(mpOctree->nodes().size()) : 0u;
+}
+
 bool MeshClipmap::FrameBudget::exhausted() const
 {
     using Milliseconds = std::chrono::duration<double, std::milli>;
@@ -132,7 +146,7 @@ bool MeshClipmap::childOrigin(const Level& parent, float3 cameraPosition, int3& 
     return true;
 }
 
-bool MeshClipmap::update(RenderContext* context, float3 cameraPosition, double budgetMs)
+bool MeshClipmap::update(RenderContext* context, float3 cameraPosition, double budgetMs, float fieldBandSigma)
 {
     FALCOR_CHECK(all(isfinite(cameraPosition)) && std::isfinite(budgetMs) && budgetMs >= 0.0,
                  "LatticeGPIS: expected a finite camera position and a finite nonnegative clipmap update budget.");
@@ -143,7 +157,7 @@ bool MeshClipmap::update(RenderContext* context, float3 cameraPosition, double b
     {
         // A 9^3 preview covers precisely the root bounds while the full root is being sampled.
         std::unique_ptr<MeshClipmap> preview(new MeshClipmap(context->getDevice(), *this));
-        preview->update(context, cameraPosition);
+        preview->update(context, cameraPosition, 0.0, fieldBandSigma);
         mUpdatedVoxels = preview->getUpdatedVoxelCount();
         mpPreview = std::move(preview);
         return true;
@@ -182,7 +196,43 @@ bool MeshClipmap::update(RenderContext* context, float3 cameraPosition, double b
         mFirstLevel = uint32_t(i);
     }
     if (mLevels.back().valid) mpPreview.reset();
+    if (mpPreview) mpPreview->publishOctree(context, fieldBandSigma);
+    else if (mpOctree) publishOctree(context, fieldBandSigma);
     return published || previousFirst != mFirstLevel;
+}
+
+void MeshClipmap::publishOctree(RenderContext* context, float fieldBandSigma)
+{
+    for (size_t i = mFirstLevel; i < mLevels.size(); ++i) mOctreeOrigins[i] = mLevels[i].origin;
+    mOctreeUploadPending |= mpOctree->update(mOctreeOrigins, int(mFirstLevel), fieldBandSigma);
+    if (!mOctreeUploadPending) return;
+    const auto& nodes = mpOctree->nodes();
+    FALCOR_CHECK(nodes.size() + 3 <= (std::numeric_limits<uint32_t>::max() >> 5), "GPIS octree exceeds packed entry range.");
+    if (!mpOctreeNodes || mpOctreeNodes->getElementCount() < nodes.size())
+        mpOctreeNodes = context->getDevice()->createStructuredBuffer(sizeof(uint32_t), uint32_t(nodes.size()),
+                                                                     ResourceBindFlags::ShaderResource);
+    context->updateBuffer(mpOctreeNodes.get(), nodes.data(), 0, nodes.size() * sizeof(uint32_t));
+    if (fieldBandSigma > 0.f)
+    {
+        // Each entry points into this same world tree, or directly to an enclosing
+        // uniform leaf. A ray can start its lookup close to the active cell size.
+        const uint32_t dim = uint32_t(mResolution - 1) / 4 + 1;
+        const uint32_t levels = uint32_t(mLevels.size());
+        if (!mpOctreeEntries)
+            mpOctreeEntries = context->getDevice()->createStructuredBuffer(sizeof(uint32_t), dim * dim * dim * levels,
+                ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess);
+        if (!mpBuildOctreeEntries)
+            mpBuildOctreeEntries = ComputePass::create(context->getDevice(), "RenderPasses/LatticeGPIS/BuildOctreeEntries.cs.slang", "main");
+        auto vars = mpBuildOctreeEntries->getRootVar();
+        vars["gNodes"] = mpOctreeNodes;
+        vars["gEntries"] = mpOctreeEntries;
+        vars["gResolution"] = uint32_t(mResolution);
+        vars["gLevelCount"] = levels;
+        vars["gFirstLevel"] = mFirstLevel;
+        for (size_t i = mFirstLevel; i < levels; ++i) vars["gOrigins"][i] = int4(mOctreeOrigins[i], 0);
+        mpBuildOctreeEntries->execute(context, uint3(dim, dim, dim * (levels - mFirstLevel)));
+    }
+    mOctreeUploadPending = false;
 }
 
 void MeshClipmap::beginUpdate(Level& level, int3 origin)
@@ -288,6 +338,17 @@ void MeshClipmap::sampleRows(int index, const Region& region, int firstRow, int 
         dst.z += index * mResolution;
         mRows[rowBase + row] = uint4(dst.x + mResolution * (dst.y + mResolution * dst.z), offset, size.x, 0);
     });
+    if (mpOctree)
+    {
+        // Include range reduction in this batch's CPU time budget. These static
+        // samples only become visible when the complete level and index are published.
+        for (int i = 0; i < rowCount; ++i)
+        {
+            const int logicalRow = firstRow + i;
+            const int3 node = level.origin + region.lower + int3(0, logicalRow % size.y, logicalRow / size.y);
+            mpOctree->recordRow(index, node, size.x, mFieldValues.data() + base + size_t(i) * size.x);
+        }
+    }
 }
 
 void MeshClipmap::upload(RenderContext* context)
@@ -334,5 +395,16 @@ void MeshClipmap::bind(const ShaderVar& var) const
         const Level& level = mLevels[i];
         levels[i] = float4(mBounds.minPoint + float3(level.origin) * level.spacing, level.spacing);
         offsets[i] = int4(level.ringOffset, 0);
+    }
+    if (mpOctree)
+    {
+        var["octreeNodes"] = mpOctreeNodes;
+        // A disabled tree consists of one unresolved root. It also supplies a
+        // valid descriptor for the unused entry table when starting in reference mode.
+        var["octreeEntries"] = mpOctreeEntries ? mpOctreeEntries : mpOctreeNodes;
+        var["octreeNodeCount"] = getOctreeNodeCount();
+        const auto origins = var["octreeClipOrigins"];
+        for (size_t i = mFirstLevel; i < mLevels.size(); ++i)
+            origins[i] = int4(mLevels[i].origin, 0);
     }
 }

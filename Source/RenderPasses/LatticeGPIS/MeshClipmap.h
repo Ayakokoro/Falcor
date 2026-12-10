@@ -5,11 +5,13 @@
 #include <functional>
 
 class MeshDistanceField;
+class GPISOctree;
 
 /** Nested, camera-following node grids. Level 0 is finest; the last level covers the entire mesh. */
 class MeshClipmap
 {
 public:
+    ~MeshClipmap();
     MeshClipmap(Falcor::ref<Falcor::Device> device, std::shared_ptr<const MeshDistanceField> mesh,
                 uint32_t resolution, uint32_t levelCount, float padding = 0.f);
     MeshClipmap(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path,
@@ -25,13 +27,14 @@ public:
                 const Falcor::AABB& worldBounds, FieldRowSampler sampler);
 
     // A positive sampling budget spreads spatial updates over frames. Returns true when the visible grid changes.
-    bool update(Falcor::RenderContext* context, Falcor::float3 cameraPosition, double budgetMs = 0.0);
+    bool update(Falcor::RenderContext* context, Falcor::float3 cameraPosition, double budgetMs = 0.0, float fieldBandSigma = 0.f);
     void bind(const Falcor::ShaderVar& var) const;
     Falcor::AABB getBounds() const { return mBounds; }
     Falcor::AABB getMeshBounds() const;
     float getFinestSpacing() const { return mLevels.front().spacing; }
     float getFinestActiveSpacing() const;
     uint64_t getUpdatedVoxelCount() const { return mUpdatedVoxels; }
+    uint32_t getOctreeNodeCount() const;
     uint32_t getActiveLevelCount() const { return uint32_t(mLevels.size()) - mFirstLevel; }
 
 private:
@@ -66,6 +69,7 @@ private:
     void initializeWorldGrid(Falcor::ref<Falcor::Device> device, uint32_t levelCount, const Falcor::AABB& bounds, float padding);
     void sampleRows(int levelIndex, const Region& region, int firstRow, int rowCount);
     void upload(Falcor::RenderContext* context);
+    void publishOctree(Falcor::RenderContext* context, float fieldBandSigma);
 
     std::shared_ptr<const MeshDistanceField> mpMesh;
     RowSampler mSampleRow;
@@ -78,6 +82,12 @@ private:
     std::vector<Falcor::uint4> mRows; ///< Destination linear texel, source offset, row length, padding.
     std::vector<Level> mLevels;
     std::unique_ptr<MeshClipmap> mpPreview;
+    std::unique_ptr<GPISOctree> mpOctree;
+    std::vector<Falcor::int3> mOctreeOrigins;
+    Falcor::ref<Falcor::Buffer> mpOctreeNodes;
+    Falcor::ref<Falcor::Buffer> mpOctreeEntries;
+    Falcor::ref<Falcor::ComputePass> mpBuildOctreeEntries;
+    bool mOctreeUploadPending = false;
     Falcor::AABB mBounds;
     int mResolution;
     uint32_t mFirstLevel = 0;
