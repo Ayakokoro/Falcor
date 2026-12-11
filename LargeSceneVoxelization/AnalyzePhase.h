@@ -37,6 +37,7 @@ struct AnalyzeContext
     std::vector<VisibilityMask::Data>* visibilityMasks = nullptr;
     bool detailedTimings = false;
     BakeProjectionFactory makeProjectionBatch;
+    bool mirrorNormalSpread = false;
 };
 
 inline void analyzeNode(
@@ -70,6 +71,7 @@ inline void analyzeNode(
     VoxelizationCore::AnalysisOptions options;
     options.sampleFrequency = ctx.sampleFrequency;
     options.visibilityBitmask = ctx.visibilityMasks != nullptr;
+    options.mirrorNormalSpread = ctx.mirrorNormalSpread;
     options.timings = timings;
     options.deferProjectionMaps = batch && batch->deferMaps(nodePolys.size());
     options.deferVisibleMaterial = options.deferProjectionMaps && batch->gpuVisible;

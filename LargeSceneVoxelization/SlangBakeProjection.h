@@ -89,6 +89,7 @@ public:
         for (size_t i = 0; i < numVisible; ++i) {
             const auto& dest = mVisibleDestinations[i];
             VisibleMaterialFile::validate(mMaterialResults[i]);
+            VisibleMaterialFile::applyMirrorWidths(mMaterialResults[i], dest.mirrorWidths);
             dest.material.set(mMaterialResults[i]);
             if (withMasks) {
                 VisibilityMaskFile::validate(mMaskResults[i]);
@@ -122,6 +123,7 @@ private:
         BakedMaterialStore::Destination material;
         VisibilityMask::Data* mask;
         BakeTiming::Worker* timings;
+        VisibleMaterialFile::MirrorWidths mirrorWidths;
     };
 
     void packVisible(const BakeVisibleNode& visible, const float3& center, int3 cell,
@@ -169,7 +171,7 @@ private:
             }
             node.directions[k][3] = normalAreas[k];
         }
-        mVisibleDestinations.push_back({visible.material, visible.mask, visible.timings});
+        mVisibleDestinations.push_back({visible.material, visible.mask, visible.timings, visible.mirrorWidths});
     }
 
     std::shared_ptr<Device> mDevice;

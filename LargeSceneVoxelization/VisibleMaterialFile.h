@@ -2,17 +2,23 @@
 #include "VisibilityMaskFile.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 // Math-library independent records shared by the baker, inspector and renderer.
 namespace VisibleMaterialFile {
 constexpr uint32_t LobeCount = 8;
+constexpr uint32_t MirrorNormalSpread = 1u;
 struct Lobe {
     float weight = 0;
     float normal[3]{};
     float rough = 0;
     float diffuse[3]{};
     float specular[3]{};
+    // Tagged VMT2: a negative value stores the effective perceptual mirror
+    // roughness. The underlying material roughness is exactly zero.
+    float materialRoughness() const { return std::max(rough, 0.0f); }
+    float specularRoughness() const { return std::abs(rough); }
 };
 struct Data {
     Lobe lobes[LobeCount];
@@ -30,6 +36,16 @@ struct Data {
 };
 static_assert(sizeof(Lobe) == 44 && sizeof(Data) == 360);
 static_assert(offsetof(Data, area) == 352 && std::is_trivially_copyable_v<Data>);
+
+using MirrorWidths = std::array<float, LobeCount>;
+
+inline void applyMirrorWidths(Data& material, const MirrorWidths& widths) {
+    for (uint32_t k = 0; k < LobeCount; ++k) {
+        auto& lobe = material.lobes[k];
+        if (lobe.weight > 0 && lobe.rough == 0 && widths[k] > 0.01f)
+            lobe.rough = -widths[k];
+    }
+}
 
 // VMT2 stores one directory entry per baked voxel and one pool entry per
 // positive-weight lobe. The pool follows the directory in ascending source-bit order.
@@ -88,8 +104,8 @@ inline bool finite(float value) {
     return (bits & 0x7f800000u) != 0x7f800000u;
 }
 
-inline void validate(const Lobe& l) {
-    if (!finite(l.weight) || l.weight < 0 || !finite(l.rough) || l.rough < 0 || l.rough > 1)
+inline void validate(const Lobe& l, bool mirrorSpread = false) {
+    if (!finite(l.weight) || l.weight < 0 || !finite(l.rough) || l.rough < (mirrorSpread ? -1.f : 0.f) || l.rough > 1)
         throw std::runtime_error("Invalid visible-material lobe.");
     for (uint32_t j = 0; j < 3; ++j)
         if (!finite(l.normal[j]) || !finite(l.diffuse[j]) || !finite(l.specular[j]))
@@ -99,16 +115,16 @@ inline void validate(const Lobe& l) {
         throw std::runtime_error("Visible-material normal is not normalized.");
 }
 
-inline void validate(const Data& record) {
+inline void validate(const Data& record, bool mirrorSpread = false) {
     if (record.baked > 1 || !finite(record.area) || record.area < 0)
         throw std::runtime_error("Invalid visible-material record.");
-    for (const auto& l : record.lobes) validate(l);
+    for (const auto& l : record.lobes) validate(l, mirrorSpread);
     if (!record.baked && (record.area != 0 || record.sourceLobes() != 0))
         throw std::runtime_error("Unbaked node contains visible material.");
 }
 
-inline void validateActive(const Lobe& lobe) {
-    validate(lobe);
+inline void validateActive(const Lobe& lobe, bool mirrorSpread = false) {
+    validate(lobe, mirrorSpread);
     if (lobe.weight == 0) throw std::runtime_error("Inactive lobe in VMT2 pool.");
 }
 
@@ -126,7 +142,7 @@ struct LobeView {
 template<typename GetRecord>
 inline uint64_t writePacked(const std::string& path, size_t count, GetRecord getRecord,
                             uint32_t maxDepth, uint32_t lodLevels, const Fingerprint& voxel,
-                            const Fingerprint* masks = nullptr) {
+                            const Fingerprint* masks = nullptr, bool mirrorSpread = false) {
     VisibilityMaskFile::requireLittleEndian();
     if (count > UINT32_MAX || lodLevels > maxDepth)
         throw std::runtime_error("Invalid visible-material dimensions.");
@@ -160,7 +176,8 @@ inline uint64_t writePacked(const std::string& path, size_t count, GetRecord get
             if (lobeCount > UINT32_MAX) throw std::runtime_error("Visible-material lobe pool exceeds 32-bit offsets.");
             directory.push_back(entry);
             for (uint32_t j = 0; j < active; ++j) {
-                validateActive(data.lobes[j]);
+                validateActive(data.lobes[j], mirrorSpread);
+                if (data.lobes[j].rough < 0.f) h.reserved[0] |= MirrorNormalSpread;
                 pool.push_back(data.lobes[j]);
             }
         }
@@ -172,6 +189,12 @@ inline uint64_t writePacked(const std::string& path, size_t count, GetRecord get
         }
         if (!out) throw std::runtime_error("Cannot write visible materials: " + path);
     }
+    // Feature bits describe the payload, so unmodified bakes retain the
+    // original bytes and can still be opened by an older reader.
+    if (h.reserved[0]) {
+        out.seekp(offsetof(Header, reserved));
+        out.write(reinterpret_cast<const char*>(&h.reserved[0]), sizeof(h.reserved[0]));
+    }
     out.close();
     if (!out) throw std::runtime_error("Cannot complete visible-material output: " + path);
     return lobeCount;
@@ -179,18 +202,18 @@ inline uint64_t writePacked(const std::string& path, size_t count, GetRecord get
 
 inline void write(const std::string& path, const std::vector<Data>& records,
                   uint32_t maxDepth, uint32_t lodLevels, const Fingerprint& voxel,
-                  const Fingerprint* masks = nullptr) {
+                  const Fingerprint* masks = nullptr, bool mirrorSpread = false) {
     std::vector<Lobe> active;
     active.reserve(LobeCount);
     writePacked(path, records.size(), [&](size_t i) {
         const auto& data = records[i];
-        validate(data);
+        validate(data, mirrorSpread);
         if (!data.baked) throw std::runtime_error("VMT2 requires baked visible material for every stored voxel.");
         const uint32_t mask = data.sourceLobes();
         active.clear();
         appendLobes(active, data, mask);
         return LobeView{mask, data.area, active.data()};
-    }, maxDepth, lodLevels, voxel, masks);
+    }, maxDepth, lodLevels, voxel, masks, mirrorSpread);
 }
 
 // Validate identity and layout before allocating. Chunks are read directly into
@@ -208,7 +231,7 @@ public:
         const bool packed = h.magic == 0x32544d56u && h.version == 2 && h.recordBytes == sizeof(PackedRecord);
         if ((!legacy && !packed) || h.headerBytes != sizeof(Header) || h.lobeCount != LobeCount ||
             h.maxDepth != depth || h.lodLevels > depth ||
-            h.reserved[0] || h.reserved[1] || h.reserved[2] || h.reserved[3])
+            (h.reserved[0] & ~(packed ? MirrorNormalSpread : 0u)) || h.reserved[1] || h.reserved[2] || h.reserved[3])
             throw std::runtime_error("Unsupported visible-material layout.");
         if (h.voxelBytes != voxel.bytes || h.voxelHash != voxel.hash)
             throw std::runtime_error("Visible material does not match the voxel file.");
@@ -270,7 +293,7 @@ public:
                 entry.firstLobe -= start;
             }
             out.lobes = readRange<Lobe>(poolStart + uint64_t(start) * sizeof(Lobe), size_t(end - start));
-            for (const auto& lobe : out.lobes) validateActive(lobe);
+            for (const auto& lobe : out.lobes) validateActive(lobe, (header.reserved[0] & MirrorNormalSpread) != 0);
         }
         return out;
     }

@@ -390,6 +390,105 @@ float3 samplePointNormal(const PreparedPolygon& prepared,
                          normal * tangentNormal.z);
 }
 
+// Additional bake-only fit shared by CPU and Slang material bakes. Use the
+// same projected first-owner test and assignment as the original fitting
+// pass. Point normals affect only the optional width, never the lobe axis.
+VisibleMaterialFile::MirrorWidths fitMirrorNormalWidths(
+    const std::vector<PreparedPolygon>& prepared, const std::vector<VisibleABSDFInput>& inputs,
+    const std::vector<Polygon>& polygons, const PolygonRange& range, const AnalysisContext& context)
+{
+    VisibleMaterialFile::MirrorWidths widths{};
+    if (std::none_of(inputs.begin(), inputs.end(), [](const auto& p) { return p.specular.g == 0.f; }))
+        return widths;
+
+    float3 principal[VISIBLE_LOBE_COUNT]{}, firstNormal[VISIBLE_LOBE_COUNT]{};
+    float areas[VISIBLE_LOBE_COUNT]{}, area = 0;
+    bool seen[VISIBLE_LOBE_COUNT]{}, mirror[VISIBLE_LOBE_COUNT]{}, varying[VISIBLE_LOBE_COUNT]{};
+    std::vector<uint32_t> pairs;
+    pairs.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& input = inputs[i];
+        const auto pair = accumulateVisibleView(input, principal, areas, area);
+        pairs.push_back(pair);
+        if (input.specular.g != 0.f) continue;
+        const auto& polygon = prepared[i];
+        const auto& normals = polygon.sourceTriangle.normals;
+        const bool mapped = polygon.materialId < context.textures.normalMap.size() &&
+                            context.textures.normalMap[polygon.materialId].width > 0;
+        for (uint32_t side = 0; side < 2; ++side) {
+            const uint32_t k = (pair >> (4 * side)) & 15;
+            const float3 n = side ? -normals[0] : normals[0];
+            mirror[k] = true;
+            varying[k] |= mapped || normals[0] != normals[1] || normals[0] != normals[2] ||
+                          (seen[k] && n != firstNormal[k]);
+            firstNormal[k] = n;
+            seen[k] = true;
+        }
+    }
+    // Constant-normal and non-mirror views never allocate or rasterize a map.
+    constexpr unsigned pixelCount = PROJ_RES * PROJ_RES;
+    thread_local std::array<float, pixelCount> depth;
+    thread_local std::array<uint32_t, pixelCount> owners;
+    thread_local std::vector<float3> normals;
+    thread_local std::vector<float2> slopes;
+    const float3 center = float3(range.cellInt) + float3(0.5f);
+    for (uint32_t k = 0; k < VISIBLE_LOBE_COUNT; ++k) {
+        if (!mirror[k] || !varying[k] || areas[k] <= 0.f) continue;
+        const float3 direction = safeNormalize(principal[k]);
+        const Basis2 view = orthonormal_basis(safeNormalize(direction));
+        depth.fill(std::numeric_limits<float>::max());
+        owners.fill(UINT32_MAX);
+        range.rasterizeDepth(polygons, direction, depth.data(), owners.data());
+
+        normals.clear();
+        float3 axisSum(0);
+        bool pureMirror = true;
+        for (uint32_t p = 0; p < pixelCount; ++p) {
+            const uint32_t i = owners[p];
+            if (i == UINT32_MAX) continue;
+            const bool front = k == (pairs[i] & 15);
+            if (!front && k != (pairs[i] >> 4)) continue;
+            if (inputs[i].specular.g != 0.f) { pureMirror = false; break; }
+            const float x = -1.f + (float(p % PROJ_RES) + 0.5f) * PROJ_PIXEL_SIZE;
+            const float y = -1.f + (float(p / PROJ_RES) + 0.5f) * PROJ_PIXEL_SIZE;
+            const float3 point = (center + x * view.u + y * view.w - depth[p] * direction) * range.nodeScale;
+            const auto& poly = prepared[i];
+            const auto& tri = poly.sourceTriangle;
+            const bool mapped = poly.materialId < context.textures.normalMap.size() &&
+                                context.textures.normalMap[poly.materialId].width > 0;
+            const float3 n = mapped ? samplePointNormal(poly, context, point, tri.lerpUV(point))
+                                    : tri.lerpNormal(point);
+            normals.push_back(front ? n : -n);
+            axisSum += front ? inputs[i].normal : -inputs[i].normal;
+        }
+        if (!pureMirror || normals.size() < 2 || dot(axisSum, axisSum) == 0.f) continue;
+        const float3 axis = safeNormalize(axisSum);
+        const Basis2 basis = orthonormal_basis(axis);
+        slopes.clear();
+        double sumX = 0., sumY = 0.;
+        for (const auto& n : normals) {
+            const float cosine = dot(n, axis);
+            // A single tangent slope chart only represents its front hemisphere.
+            if (cosine <= 0.f) break;
+            float2 s(dot(n, basis.u) / cosine, dot(n, basis.w) / cosine);
+            slopes.push_back(s);
+            sumX += s.x;
+            sumY += s.y;
+        }
+        if (slopes.size() != normals.size()) continue;
+        const double meanX = sumX / slopes.size(), meanY = sumY / slopes.size();
+        double radius = 0.;
+        for (const auto& s : slopes) {
+            const double x = s.x - meanX, y = s.y - meanY;
+            radius += std::sqrt(x * x + y * y);
+        }
+        // E[|s|] = pi*alpha/2 for the isotropic GGX slope density.
+        const double alpha = std::min(1., (2. / 3.14159265358979323846) * radius / slopes.size());
+        widths[k] = static_cast<float>(std::sqrt(alpha));
+    }
+    return widths;
+}
+
 uint32_t hash32(uint32_t value)
 {
     value = value * 747796405u + 2891336453u;
@@ -588,8 +687,9 @@ struct SurfaceBRDF
             out.bitangent = cross(out.normal, out.tangent);
             out.diffuse = float3(in.diffuse[0], in.diffuse[1], in.diffuse[2]);
             out.specular = float3(in.specular[0], in.specular[1], in.specular[2]);
-            out.roughness = std::max(in.rough, 0.01f);
-            out.alpha = out.roughness * out.roughness;
+            out.roughness = std::max(in.materialRoughness(), 0.01f);
+            const float specularRoughness = std::max(in.specularRoughness(), 0.01f);
+            out.alpha = specularRoughness * specularRoughness;
         }
     }
 
@@ -1298,6 +1398,8 @@ AnalysisResult analyzeNode(const NodeData& node,
     }
     timer.stop();
 
+    if (options.mirrorNormalSpread)
+        result.mirrorWidths = fitMirrorNormalWidths(preparedPolygons, visibleInputs, node.polygons, range, context);
     if (options.deferVisibleMaterial && result.geometricArea > 0)
         result.deferredMaterialInputs = std::move(visibleInputs);
     else
@@ -1306,6 +1408,8 @@ AnalysisResult analyzeNode(const NodeData& node,
         thread_local VisibilityMaskBake::ProjectionMaps scratch;
         result.visibleMaterial = bakeVisibleMaterial(visibleInputs, node.polygons, range,
             node.request.level, scratch, options.visibilityBitmask ? &result.visibilityMask : nullptr, timings);
+        if (options.mirrorNormalSpread)
+            VisibleMaterialFile::applyMirrorWidths(result.visibleMaterial, result.mirrorWidths);
     }
 
     if (result.geometricArea > 0)

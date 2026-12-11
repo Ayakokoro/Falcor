@@ -26,6 +26,7 @@ int main(int argc, char* argv[]) {
     bool useInMemory = false;
     bool useSpecGlossMaterials = false; // default matches Falcor FBX import
     bool visibilityBitmask = true;
+    bool mirrorNormalSpread = false;
     bool detailedTimings = false;
     bool useSlangProjection = false;
     bool useSlangClip = false;
@@ -99,6 +100,8 @@ int main(int argc, char* argv[]) {
             useInMemory = true;
         } else if (arg == "--timings") {
             detailedTimings = true;
+        } else if (arg == "--mirror-normal-spread") {
+            mirrorNormalSpread = true;
         } else if (arg == "--visible-material") {
             continue; // Compatibility with scripts that explicitly requested visible materials.
         } else if (arg == "--visibility-bitmask") {
@@ -120,6 +123,7 @@ int main(int argc, char* argv[]) {
     if (inputPath.empty()) {
         std::cout << "Usage: LargeSceneVoxelization <input.fbx> [options]\n\n"
                   << "Options:\n"
+                  << "  --mirror-normal-spread  Fit specular width from visible point normals in zero-roughness lobes\n"
                   << "  -o <path>         Output file (default: <input>_voxelized.bin)\n"
                   << "  -r <N>            Cubic grid resolution, rounded up to a power of two (default: 512)\n"
                   << "  --min-resolution <R>  Fit the scene using R or 2R cells per axis (R must be a power of two)\n"
@@ -153,6 +157,7 @@ int main(int argc, char* argv[]) {
     config.minResolution = minResolution;
     config.gridLayout = gridLayout;
     config.visibilityBitmask = visibilityBitmask;
+    config.mirrorNormalSpread = mirrorNormalSpread;
     config.sampleFrequency = sampleFrequency;
     config.useSpecGlossMaterials = useSpecGlossMaterials;
     config.lodLevels = lodLevels;

@@ -16,6 +16,7 @@ struct BakeVisibleNode {
     VisibilityMask::Data* mask;
     uint32_t level;
     BakeTiming::Worker* timings;
+    VisibleMaterialFile::MirrorWidths mirrorWidths{};
 };
 
 class BakeProjectionBatch {
@@ -53,7 +54,7 @@ inline void storeBakedNode(const VoxelizationCore::AnalysisResult& result, Voxel
         const bool deferMaterial = !result.deferredMaterialInputs.empty();
         deferredBatch->add(voxel, node.request.cell, node.polygons,
                            {result.deferredMaterialInputs, material,
-                            deferMaterial ? mask : nullptr, node.request.level, timings});
+                            deferMaterial ? mask : nullptr, node.request.level, timings, result.mirrorWidths});
     }
 }
 

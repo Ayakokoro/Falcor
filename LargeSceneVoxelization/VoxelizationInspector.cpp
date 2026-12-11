@@ -67,6 +67,7 @@ void printUsage()
         << "  --ndf-resolution <N>      NDF disk map resolution\n"
         << "  --threads <N>             Map worker threads; 0 = auto\n"
         << "  --no-visibility-bitmask   Skip baking the per-lobe visibility masks\n"
+        << "  --mirror-normal-spread    Fit mirror widths from visible point normals\n"
         << "  --internal-visibility bitmask|off (default bitmask)\n"
         << "  --dump-polygons           Write every clipped polygon to polygons.txt\n"
         << "  --out <path>              Output directory (default ./voxel_debug)\n"
@@ -175,6 +176,8 @@ Arguments parseArguments(int argc, char* argv[])
                 nextValue(i, argc, argv, "--threads"), "--threads");
         else if (option == "--visible-material")
             continue; // Compatibility with commands that opted in to visible materials.
+        else if (option == "--mirror-normal-spread")
+            args.analysis.mirrorNormalSpread = true;
         else if (option == "--visibility-bitmask")
             args.analysis.visibilityBitmask = true;
         else if (option == "--no-visibility-bitmask")
@@ -399,7 +402,9 @@ void writeSummary(const fs::path& outputDir,
         out << "visibleLobe[" << i << "].normal=" << l.normal[0] << ',' << l.normal[1] << ',' << l.normal[2] << '\n';
         out << "visibleLobe[" << i << "].diffuse=" << l.diffuse[0] << ',' << l.diffuse[1] << ',' << l.diffuse[2] << '\n';
         out << "visibleLobe[" << i << "].specular=" << l.specular[0] << ',' << l.specular[1] << ',' << l.specular[2] << '\n';
-        out << "visibleLobe[" << i << "].roughness=" << l.rough << '\n';
+        out << "visibleLobe[" << i << "].roughness=" << l.materialRoughness() << '\n';
+        if (options.mirrorNormalSpread)
+            out << "visibleLobe[" << i << "].specularRoughness=" << l.specularRoughness() << '\n';
     }
     if (options.visibilityBitmask) {
         out << "mask.metadata=" << result.visibilityMask.metadata << '\n';

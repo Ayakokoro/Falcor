@@ -105,11 +105,12 @@ PackedVisibleLobe convertVisibleLobe(const VisibleMaterialFile::Lobe& source)
     auto& lobe = result.brdf;
     lobe.n = float3(source.normal[0], source.normal[1], source.normal[2]);
     buildTBNHost(lobe.n, lobe.t, lobe.b);
-    const float rough = std::max(source.rough, 0.01f);
+    const float materialRoughness = std::max(source.materialRoughness(), 0.01f);
+    const float specularRoughness = std::max(source.specularRoughness(), 0.01f);
     lobe.frostBite.diffuse = float3(source.diffuse[0], source.diffuse[1], source.diffuse[2]);
-    lobe.frostBite.rough = rough;
+    lobe.frostBite.rough = materialRoughness;
     lobe.cookTorrence.specular = float3(source.specular[0], source.specular[1], source.specular[2]);
-    lobe.cookTorrence.alpha = rough * rough;
+    lobe.cookTorrence.alpha = specularRoughness * specularRoughness;
     const auto spec = lobe.cookTorrence.specular;
     lobe.specularWeight = saturate((20 * (spec.x + spec.y + spec.z) / 3 + 1) / 21.0f);
     return result;

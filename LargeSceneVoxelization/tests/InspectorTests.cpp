@@ -129,10 +129,11 @@ struct Fixture {
         node.polygons.push_back(polygon);
     }
 
-    AnalysisResult analyze() const {
+    AnalysisResult analyze(bool mirrorSpread = false) const {
         const TextureSet textures{empty, empty, empty, normalMaps};
         const AnalysisContext context{scene, grid, 0, textures};
         AnalysisOptions options;
+        options.mirrorNormalSpread = mirrorSpread;
         options.sampleFrequency = 8;
         options.samplesPerPolygon = 8;
         options.computeSplittingError = true;
@@ -179,6 +180,35 @@ void testReferenceNormalMap() {
         require(std::abs(a.splittingError.values[i].x - b.splittingError.values[i].x) < 2e-6f,
                 "Reference ignored or transformed the point normal map differently from the baker.");
 }
+
+void testMirrorNormalSpread() {
+    Fixture fixture;
+    fixture.scene.materials[0].specular.g = 0;
+    fixture.triangle(float3(.1f, .1f, .3f), float3(0, 0, 1));
+    auto& triangle = fixture.scene.meshes[0];
+    auto& polygon = fixture.node.polygons[0];
+    polygon.vertices[1].x = triangle.positions[1].x = .85f;
+    polygon.vertices[2].y = triangle.positions[2].y = .85f;
+    const auto flat = fixture.analyze(true).visibleMaterial;
+    require(flat.sourceLobes() != 0, "Empty mirror fixture.");
+    for (const auto& lobe : flat.lobes) require(lobe.rough == 0, "Flat mirror broadened.");
+
+    triangle.normals[1] = safeNormalize(float3(.06f, 0, 1));
+    const auto original = fixture.analyze().visibleMaterial;
+    auto broadened = fixture.analyze(true).visibleMaterial;
+    require(broadened.sourceLobes() == original.sourceLobes(), "Mirror source bins changed.");
+    for (auto& lobe : broadened.lobes) {
+        if (lobe.weight <= 0) continue;
+        require(lobe.materialRoughness() == 0 && lobe.specularRoughness() > .01f,
+                "One smooth triangle must produce measurable per-hit mirror spread.");
+        lobe.rough = 0;
+    }
+    require(std::memcmp(&original, &broadened, sizeof(original)) == 0, "Non-width fields changed.");
+    fixture.scene.materials[0].specular.g = .003f;
+    const auto rough = fixture.analyze(true).visibleMaterial;
+    const auto roughBaseline = fixture.analyze().visibleMaterial;
+    require(std::memcmp(&rough, &roughBaseline, sizeof(rough)) == 0, "Nonzero roughness triggered spread.");
+}
 } // namespace
 
 int main() {
@@ -187,6 +217,7 @@ int main() {
         testSurfaceModes();
         testReferenceDenominator();
         testReferenceNormalMap();
+        testMirrorNormalSpread();
         std::cout << "Inspector tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

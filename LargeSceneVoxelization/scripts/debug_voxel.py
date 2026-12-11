@@ -117,9 +117,12 @@ class VoxelFile:
         self.material = mmap.mmap(self._material_file.fileno(), 0, access=mmap.ACCESS_READ)
         if len(self.material) < VMAT_HEADER.size:
             raise RuntimeError("truncated visible-material header")
-        magic, fmt, header, stride, count, lobes, depth, lods, voxel_bytes, *_ = VMAT_HEADER.unpack_from(self.material)
+        fields = VMAT_HEADER.unpack_from(self.material)
+        magic, fmt, header, stride, count, lobes, depth, lods, voxel_bytes = fields[:9]
+        self.mirror_normal_spread = fmt == 2 and fields[12] == 1
         if ((magic, fmt, stride) not in ((0x31544d56, 1, 360), (0x32544d56, 2, VMAT_NODE.size))
                 or (header, lobes, depth) != (VMAT_HEADER.size, 8, self.max_depth)
+                or fields[12] != int(self.mirror_normal_spread) or any(fields[13:])
                 or lods > depth or voxel_bytes != len(self.raw)):
             raise RuntimeError("visible-material header does not match the voxel file")
         expected = self.solid_count if version == 2 else sum(self.level_counts[depth - lods:])
@@ -173,12 +176,15 @@ class VoxelFile:
                 offset += LOBE_SIZE
                 if self.material_format == 2 and not (values[0] > 0 and sum(n*n for n in values[1:4]) > 0):
                     raise RuntimeError(f"inactive lobe stored at material {index}, source {li}")
+                if not (-float(self.mirror_normal_spread) <= values[4] <= 1.0):
+                    raise RuntimeError(f"invalid lobe roughness at material {index}, source {li}")
             else:
                 values = (0.0,) * 11
             lobes.append({
                 "weight": values[0],
                 "normal": values[1:4],
-                "rough": values[4],
+                "rough": max(0.0, values[4]),
+                "specular_roughness": abs(values[4]),
                 "diffuse": values[5:8],
                 "specular": values[8:11],
             })
@@ -631,6 +637,7 @@ def print_voxel(vf: VoxelFile, cell: tuple[int, int, int], level: int | None, la
             print(
                 f"    lobe[{li}] weight={lobe['weight']:.9g} "
                 f"normal={fmt_vec(lobe['normal'])} rough={lobe['rough']:.9g} "
+                f"specularRough={lobe['specular_roughness']:.9g} "
                 f"diffuse={fmt_vec(lobe['diffuse'])} specular={fmt_vec(lobe['specular'])}"
             )
     print(f"  activeLobes={active}")
@@ -727,6 +734,7 @@ def compare_results(first: dict[str, Any] | None, second: dict[str, Any] | None)
             continue
         print(
             f"  lobe[{li}] rough {la['rough']:.9g} vs {lb['rough']:.9g}; "
+            f"specularRough {la['specular_roughness']:.9g} vs {lb['specular_roughness']:.9g}; "
             f"diffuse {fmt_vec(la['diffuse'])} vs {fmt_vec(lb['diffuse'])}; "
             f"specular {fmt_vec(la['specular'])} vs {fmt_vec(lb['specular'])}"
         )

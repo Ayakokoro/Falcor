@@ -311,6 +311,14 @@ void testPackedMaterials(const std::filesystem::path& dir) {
     for (auto& l : full.lobes) l = sparse.lobes[1];
     const std::vector<VM::Data> input{sparse, empty, sparse, full};
     VM::write(path, input, 6, 2, voxel);
+    {
+        const auto unchanged = (dir / "unchanged-enabled.vmat").string();
+        VM::write(unchanged, input, 6, 2, voxel, nullptr, true);
+        std::ifstream off(path, std::ios::binary), on(unchanged, std::ios::binary);
+        using Byte = std::istreambuf_iterator<char>;
+        require(off && on && std::equal(Byte(off), Byte(), Byte(on), Byte()),
+                "An unaffected scene changed bytes when mirror spread was enabled.");
+    }
     const uint64_t poolStart = sizeof(VM::Header) + input.size() * sizeof(VM::PackedRecord);
     require(std::filesystem::file_size(path) == poolStart + 12 * sizeof(VM::Lobe), "VMT2 retained unused lobe slots.");
     {
@@ -343,6 +351,18 @@ void testPackedMaterials(const std::filesystem::path& dir) {
     requireThrows([&]{ VM::Reader r(patched, 4, 6, voxel); }, "Invalid VMT2 source mask accepted.");
     patch(poolStart, 0);
     requireThrows([&]{ VM::Reader r(patched, 4, 6, voxel); r.readPacked(0, 1); }, "Zero-weight VMT2 pool lobe accepted.");
+    patch(poolStart + offsetof(VM::Lobe, rough), std::bit_cast<uint32_t>(-.25f));
+    requireThrows([&]{ VM::Reader r(patched, 4, 6, voxel); r.readPacked(0, 1); }, "Negative lobe roughness accepted without feature bit.");
+    auto mirror = sparse;
+    mirror.lobes[1].rough = -.25f;
+    const auto mirrorPath = (dir / "mirror.vmat").string();
+    VM::write(mirrorPath, {mirror}, 6, 0, voxel, nullptr, true);
+    {
+        VM::Reader reader(mirrorPath, 1, 6, voxel);
+        const auto lobe = reader.read(0, 1)[0].lobes[1];
+        require(reader.header.reserved[0] == VM::MirrorNormalSpread && lobe.specularRoughness() == .25f &&
+                lobe.materialRoughness() == 0, "Mirror width did not round trip.");
+    }
     std::filesystem::resize_file(patched, std::filesystem::file_size(patched) - sizeof(VM::Lobe));
     requireThrows([&]{ VM::Reader r(patched, 4, 6, voxel); }, "Missing VMT2 pool lobe accepted.");
     VM::write(path, {}, 6, 0, voxel);

@@ -85,6 +85,7 @@ struct AnalysisOptions
     BakeTiming::Worker* timings = nullptr; // Optional caller-owned, per-worker statistics.
     bool deferProjectionMaps = false;
     bool deferVisibleMaterial = false; // Return material inputs for batch fitting and optional mask baking.
+    bool mirrorNormalSpread = false;
 };
 
 struct ProjectionValidation
@@ -121,6 +122,7 @@ struct AnalysisResult
     VoxelData voxelData;
     float geometricArea = 0; // Available before a deferred GPU material fit completes.
     VisibleMaterialFile::Data visibleMaterial;
+    VisibleMaterialFile::MirrorWidths mirrorWidths{};
     VisibilityMask::Data visibilityMask;
     std::vector<VisibleABSDFInput> deferredMaterialInputs; // Filled only for solid nodes in a GPU batch.
     std::vector<ProjectionValidation> projectionValidation;

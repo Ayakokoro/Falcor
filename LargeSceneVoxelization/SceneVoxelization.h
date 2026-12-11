@@ -47,6 +47,7 @@ struct VoxelizationConfig {
 
     // 0 means unlimited. The default preserves the existing safety limit.
     uint maxPolygonsPerNode = SAFE_PER_NODE_POLYGON_LIMIT;
+    bool mirrorNormalSpread = false;
 };
 
 // Each requested LOD is fitted independently from clipped scene polygons.
@@ -170,6 +171,7 @@ public:
             VoxelizationCore::AnalysisOptions options;
             options.sampleFrequency = mConfig.sampleFrequency;
             options.visibilityBitmask = mConfig.visibilityBitmask;
+            options.mirrorNormalSpread = mConfig.mirrorNormalSpread;
             options.timings = timings;
             options.deferProjectionMaps = batch && batch->deferMaps(node.polygons.size());
             options.deferVisibleMaterial = options.deferProjectionMaps && batch->gpuVisible;
@@ -490,7 +492,7 @@ private:
         }
         const uint64_t activeLobes = VisibleMaterialFile::writePacked(outputPath + ".vmat", mVisibleMaterials.size(),
             [&](size_t i) { return mVisibleMaterials[i]; }, mMaxDepth, mGeneratedLodLevels,
-            voxel, mConfig.visibilityBitmask ? &masks : nullptr);
+            voxel, mConfig.visibilityBitmask ? &masks : nullptr, mConfig.mirrorNormalSpread);
         VoxelizationMetadata::Metadata metadata;
         metadata.version = VoxelizationMetadata::kCurrentVersion;
         metadata.maxDepth = mMaxDepth;
@@ -600,7 +602,7 @@ inline bool SceneVoxelization::processDisk(
         mBaseColorTextures, mSpecularTextures, mMetallicTextures, mNormalMapTextures,
         mVisibleMaterials,
         mVisibilityMasks.empty() ? nullptr : &mVisibilityMasks,
-        mConfig.detailedTimings, mMakeProjectionBatch
+        mConfig.detailedTimings, mMakeProjectionBatch, mConfig.mirrorNormalSpread
     };
     stage.next("Analyze leaves");
     AnalyzePhase::execute(mergeResult, actx, mNumThreads);
