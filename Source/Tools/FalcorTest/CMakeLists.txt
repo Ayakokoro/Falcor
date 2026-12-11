@@ -56,6 +56,8 @@ target_sources(FalcorTest PRIVATE
     Tests/Rendering/Materials/RGLAcquisitionTests.cpp
     Tests/Rendering/Materials/MicrofacetTests.cpp
     Tests/Rendering/Materials/MicrofacetTests.cs.slang
+    Tests/Rendering/MountainGPISTests.cpp
+    Tests/Rendering/MeshSDFBakeTests.cpp
 
     Tests/Sampling/AliasTableTests.cpp
     Tests/Sampling/AliasTableTests.cs.slang
@@ -178,7 +180,8 @@ target_sources(FalcorTest PRIVATE
 )
 
 
-target_link_libraries(FalcorTest PRIVATE args)
+target_link_libraries(FalcorTest PRIVATE args GPISDensityStorage)
+target_include_directories(FalcorTest PRIVATE ${PROJECT_SOURCE_DIR}/Source/RenderPasses/LatticeGPIS)
 
 target_copy_shaders(FalcorTest .)
 

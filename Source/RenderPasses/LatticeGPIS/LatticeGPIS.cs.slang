@@ -90,6 +90,10 @@ struct PassParameters
 #if GPIS_UNIFIED_FIELD
     float gFieldBandSigma;
 #endif
+#if GPIS_BAKED_MOUNTAIN
+    float gMountainLatticeSpacing;
+    uint gMountainPrimaryNormals;
+#endif
 #if GPIS_SECOND_FIELD
     uint gSurfaceEnabled, gCloudEnabled;
     float3 gCloudCenter, gCloudRadii;
@@ -170,7 +174,11 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
 
 #if GPIS_UNIFIED_FIELD
+#if GPIS_BAKED_MOUNTAIN
+    float spacing = CB.gMountainLatticeSpacing;
+#else
     float spacing = CB.gLatticeSpacingInEll * min(CB.gCorrelationLength, CB.gCloudCorrelationLength);
+#endif
 #else
     LatticeKernel kernel;
     kernel.nonstationary = CB.gKernelMode;
@@ -259,6 +267,15 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         previousWasCloud = cloudHit;
 #endif
 #endif
+#if GPIS_BAKED_MOUNTAIN
+        if (CB.gMountainPrimaryNormals != 0u)
+        {
+            float3 n = gradient * rsqrt(max(dot(gradient, gradient), 1.e-30f));
+            // Nonnegative world arclength denotes a hit; -1 keeps zero-distance hits distinct from misses.
+            gOutput[pixel] = hit ? float4(dot(n, direction) > 0.f ? -n : n, distance) : float4(0.f, 0.f, 0.f, -1.f);
+            return;
+        }
+#endif
         if (!hit)
         {
             radiance = throughput * light;
@@ -272,7 +289,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #if GPIS_TEXTURED_MESH
         pathLength += distance;
 #endif
-#if GPIS_SECOND_FIELD || (GPIS_UNIFIED_FIELD && !GPIS_TEXTURED_MESH)
+#if GPIS_SECOND_FIELD || (GPIS_UNIFIED_FIELD && !GPIS_TEXTURED_MESH && !GPIS_BAKED_MOUNTAIN)
 #if GPIS_UNIFIED_FIELD
         // Sample the diffuse/cloud and mirror/surface lobes in proportion to their weights.
         float chooseLobe = (float(latticeHash(flightSeed ^ 0x47a94e1bu) >> 9) + 0.5f) / 8388608.f;
@@ -288,7 +305,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
 #if GPIS_TEXTURED_MESH
         // Cosine sampling cancels Lambert's cosine / pi term in the path weight.
-#if GPIS_UNIFIED_FIELD
+#if GPIS_UNIFIED_FIELD && !GPIS_BAKED_MOUNTAIN
         float3 albedo = CB.gCloudColor;
         if (cloudWeight < 1.f)
             albedo = lerp(meshAlbedo(origin, direction, normal, pathLength * pixelAngle), CB.gCloudColor, cloudWeight);

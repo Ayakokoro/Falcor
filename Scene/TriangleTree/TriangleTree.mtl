@@ -1,0 +1,5 @@
+newmtl Tree
+Kd 1 1 1
+Ks 0.035 0.035 0.035
+Ns 12
+map_Kd TreePalette.png

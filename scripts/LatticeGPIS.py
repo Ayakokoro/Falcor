@@ -4,6 +4,9 @@ Run in Mogwai at 256 x 256 for the reference framing. Each frame contributes
 one sample to the linear HDR average before filmic tone mapping. The default
 field is the original knob formula baked at 0.01 world units on the GPU.
 For an external OpenVDB float grid, pass sdfFile and gridName to the factory.
+To bake a closed mesh offline, run MeshSDFBake input.obj output.vdb --resolution 512,
+then load it with render_graph_LatticeGPIS(sdfFile="output.vdb", gridName="sdf").
+The bake stores exactly N samples along each axis in mesh units, negative inside.
 
 For a closed static triangle mesh, open GPIS > Browse and choose an OBJ, PLY
 or glTF file. Alternatively set meshFile when creating the graph:
@@ -53,6 +56,12 @@ correlation length and cloud shading weight at each node. clipmapResolution
 and clipmapLevels control this shared layout. fieldBlendWidth is measured in
 world-distance units. The field transitions between the mesh and density
 parameters before the ray samples its first zero crossing.
+
+Open Scene/MountainCloud/RenderMountainLOD.py to compare fixed levels of
+the mountain alone. It bakes one OpenVDB asset and accepts "fine",
+"meanOnly", and "filtered" through set_mountain_lod() in the Mogwai console.
+Scene/MountainCloud/ValidateMountainLOD.py compares these levels against the
+fine reference with paired ray samples.
 
 All kernel modes accept latticeSpacingInEll (default 0.5) and
 kernelRadiusInEll (default 3.0). Spacing is measured in units of the

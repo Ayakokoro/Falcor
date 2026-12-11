@@ -1,3 +1,4 @@
 add_subdirectory(FalcorTest)
 add_subdirectory(ImageCompare)
+add_subdirectory(MeshSDFBake)
 add_subdirectory(RenderGraphEditor)

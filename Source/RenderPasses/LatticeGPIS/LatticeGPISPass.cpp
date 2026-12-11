@@ -1,5 +1,7 @@
 #include "LatticeGPISPass.h"
 #include "BakedGPISPass.h"
+#include "MeshSDFBake.h"
+#include "MountainGPISBake.h"
 #include "Core/AssetResolver.h"
 #include "RenderGraph/RenderPassStandardFlags.h"
 #include "Utils/Image/Bitmap.h"
@@ -15,9 +17,15 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
     registry.registerClass<RenderPass, LatticeGPISPass>();
     registry.registerClass<RenderPass, BakedGPISPass>();
     ScriptBindings::registerBinding([](pybind11::module& m) {
+        m.def("bake_mesh_sdf", &MeshSDF::bake, pybind11::arg("mesh"), pybind11::arg("output"), pybind11::arg("resolution"),
+              pybind11::arg("padding_fraction") = MeshSDF::kDefaultPaddingFraction,
+              "Bake N^3 signed world-distance samples of a closed mesh into the float grid 'sdf'. Returns the voxel spacing.");
         m.def("bake_gpis_density", &DensityClipmap::bakeGPIS, pybind11::arg("source"), pybind11::arg("grid"),
               pybind11::arg("output"), pybind11::arg("ell"), pybind11::arg("sigma"),
               pybind11::arg("extinction_scale"), pybind11::arg("world_scale"), pybind11::arg("samples_per_voxel") = 1);
+        m.def("bake_mountain_gpis", &MountainGPIS::bake, pybind11::arg("mesh"), pybind11::arg("output"),
+              pybind11::arg("fine_voxel_size"), pybind11::arg("sigma"), pybind11::arg("ell"),
+              pybind11::arg("lattice_spacing_in_ell") = 0.5f, pybind11::arg("kernel_radius_in_ell") = 3.f);
     });
 }
 
@@ -41,6 +49,9 @@ void LatticeGPISPass::setProperties(const Properties& props)
     Options options = mOptions;
     props.getTo("sdfFile", options.sdfFile);
     props.getTo("meshFile", options.meshFile);
+    props.getTo("mountainGPISFile", options.mountainGPISFile);
+    props.getTo("mountainLOD", options.mountainLOD);
+    props.getTo("mountainPrimaryNormals", options.mountainPrimaryNormals);
     props.getTo("clipmapResolution", options.clipmapResolution);
     props.getTo("clipmapLevels", options.clipmapLevels);
     props.getTo("clipmapUpdateBudgetMs", options.clipmapUpdateBudgetMs);
@@ -48,6 +59,8 @@ void LatticeGPISPass::setProperties(const Properties& props)
                  "Choose a single geometry source, either meshFile or sdfFile.");
     if (props.has("sdfFile") && !options.sdfFile.empty()) options.meshFile.clear();
     if (props.has("meshFile") && !options.meshFile.empty()) options.sdfFile.clear();
+    if (props.has("mountainGPISFile") && options.usesBakedMountain()) options.sdfFile.clear();
+    else if (props.has("sdfFile") && !options.sdfFile.empty()) options.mountainGPISFile.clear();
     if (options.meshFile != mOptions.meshFile) options.baseColorTexture.clear();
     props.getTo("baseColorTexture", options.baseColorTexture);
     FALCOR_CHECK(options.baseColorTexture.empty() || !options.meshFile.empty(), "A base-color texture requires a mesh file.");
@@ -96,14 +109,20 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
 
     const bool useMesh = !options.meshFile.empty();
     const bool unified = options.usesUnifiedField();
-    FALCOR_CHECK(!unified || (useMesh && !options.cloudDensityFile.empty()),
-                 "The spatial kernel samples meshFile and cloudDensityFile on a shared world-space clipmap. Both files are required.");
-    const bool modeChanged = useMesh != bool(mpClipmap) || unified != mOptions.usesUnifiedField();
+    const bool baked = options.usesBakedMountain();
+    FALCOR_CHECK(!unified || baked || (useMesh && !options.cloudDensityFile.empty()),
+                 "The spatial kernel requires a baked mountain or a mesh and cloud density grid.");
+    FALCOR_CHECK(!baked || (!options.cloudEnabled && options.surfaceEnabled),
+                 "A baked mountain represents the surface alone. Enable surfaceEnabled and disable cloudEnabled.");
+    const bool modeChanged = useMesh != bool(mpMesh) || unified != mOptions.usesUnifiedField() || baked != bool(mpMountain);
     auto mesh = mpMesh;
     auto texture = mpBaseColor;
     auto surfaceUV = mSurfaceUV;
     std::unique_ptr<MeshClipmap> newClipmap;
     std::unique_ptr<SdfField> newField;
+    std::unique_ptr<MountainGPISVolume> newMountain;
+    if (baked && (!mpMountain || props.has("mountainGPISFile") || options.mountainLOD != mOptions.mountainLOD))
+        newMountain = std::make_unique<MountainGPISVolume>(mpDevice, resolve(options.mountainGPISFile), options.mountainLOD);
     if (useMesh)
     {
         const bool explicitTexture = !options.baseColorTexture.empty();
@@ -138,7 +157,7 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         }
         const bool layoutChanged = reloadMesh || modeChanged || options.clipmapResolution != mOptions.clipmapResolution ||
                                    options.clipmapLevels != mOptions.clipmapLevels;
-        if (unified)
+        if (!baked && unified)
         {
             auto parameters = options.unifiedParameters();
             if (layoutChanged || props.has("cloudDensityFile") || options.cloudDensityGrid != mOptions.cloudDensityGrid ||
@@ -146,11 +165,11 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
                 newClipmap = UnifiedGPISField::create(mpDevice, mesh, resolve(options.cloudDensityFile), options.cloudDensityGrid,
                                                       options.clipmapResolution, options.clipmapLevels, parameters);
         }
-        else if (layoutChanged)
+        else if (!baked && layoutChanged)
             newClipmap = std::make_unique<MeshClipmap>(mpDevice, mesh, options.clipmapResolution, options.clipmapLevels);
     }
-    else if (!mpField || (!options.sdfFile.empty() && props.has("sdfFile")) ||
-             options.sdfFile != mOptions.sdfFile || options.gridName != mOptions.gridName)
+    else if (!baked && (!mpField || (!options.sdfFile.empty() && props.has("sdfFile")) ||
+             options.sdfFile != mOptions.sdfFile || options.gridName != mOptions.gridName))
     {
         auto path = options.sdfFile.empty() ? std::filesystem::path() : resolve(options.sdfFile);
         newField = std::make_unique<SdfField>(mpDevice, path, options.gridName);
@@ -164,7 +183,8 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         newDensity = std::make_unique<DensityClipmap>(mpDevice, resolve(options.cloudDensityFile), options.cloudDensityGrid,
                                                        options.densityClipmapResolution, options.densityClipmapLevels, options.densityUseClipmap);
     const bool frameDensity = newDensity && options.cloudEnabled && (!mpDensityClipmap || props.has("cloudDensityFile"));
-    const auto bounds = newClipmap ? newClipmap->getBounds() : (newField ? newField->getBounds() : getFieldBounds());
+    const auto bounds = newMountain ? newMountain->bounds() : newClipmap ? newClipmap->getBounds() :
+                        newField ? newField->getBounds() : getFieldBounds();
     options.validate(bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr);
     if (!unified) updateStationaryWeights(options);
     if (modeChanged || options.showsClipmapVoxels() != mOptions.showsClipmapVoxels() ||
@@ -179,19 +199,15 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     if (!useMesh) { texture = nullptr; surfaceUV = {}; }
     mpBaseColor = std::move(texture);
     mSurfaceUV = std::move(surfaceUV);
-    if (useMesh)
-    {
-        mpField.reset();
-        mpMesh = std::move(mesh);
-        if (newClipmap) mpClipmap = std::move(newClipmap);
-    }
-    else
-    {
-        mpClipmap.reset();
-        mpMesh.reset();
-        if (newField) mpField = std::move(newField);
-    }
-    if (!mpScene && (frameDensity || (useMesh && (modeChanged || props.has("meshFile"))))) frameField();
+    mpMesh = useMesh ? std::move(mesh) : nullptr;
+    if (newMountain) mpMountain = std::move(newMountain);
+    if (!baked) mpMountain.reset();
+    if (newClipmap) mpClipmap = std::move(newClipmap);
+    if (!useMesh || baked) mpClipmap.reset();
+    if (newField) mpField = std::move(newField);
+    if (useMesh || baked) mpField.reset();
+    if (!mpScene && (frameDensity || (useMesh && (modeChanged || props.has("meshFile"))) ||
+                     (baked && (modeChanged || props.has("mountainGPISFile"))))) frameField();
     mFileInput = (useMesh ? mOptions.meshFile : mOptions.sdfFile).string();
     mGridInput = mOptions.gridName;
     mTextureInput = mOptions.baseColorTexture.string();
@@ -227,6 +243,8 @@ void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap
 {
     FALCOR_CHECK(russianRouletteStartBounce >= 1 && russianRouletteStartBounce <= 20,
                  "Russian roulette start bounce must be in [1, 20].");
+    // Fixed mountain assets validate their bounds, sampled parameters and world-space knot precision on load.
+    if (usesBakedMountain()) return;
     FALCOR_CHECK(std::isfinite(clipmapUpdateBudgetMs) && clipmapUpdateBudgetMs >= 0.f,
                  "Clipmap update budget must be finite and nonnegative.");
     FALCOR_CHECK(std::isfinite(fieldBandSigma) && fieldBandSigma >= 0.f, "Field band width in sigma must be finite and nonnegative.");
@@ -347,6 +365,9 @@ Properties LatticeGPISPass::getProperties() const
     Properties props;
     props["sdfFile"] = mOptions.sdfFile;
     props["meshFile"] = mOptions.meshFile;
+    props["mountainGPISFile"] = mOptions.mountainGPISFile;
+    props["mountainLOD"] = mOptions.mountainLOD;
+    props["mountainPrimaryNormals"] = mOptions.mountainPrimaryNormals;
     props["baseColorTexture"] = mOptions.baseColorTexture;
     props["clipmapResolution"] = mOptions.clipmapResolution;
     props["clipmapLevels"] = mOptions.clipmapLevels;
@@ -420,6 +441,7 @@ bool LatticeGPISPass::onKeyEvent(const KeyboardEvent& event)
 
 AABB LatticeGPISPass::getFieldBounds() const
 {
+    if (mpMountain) return mpMountain->bounds();
     return mpClipmap ? mpClipmap->getBounds() : mpField->getBounds();
 }
 
@@ -449,7 +471,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         {
             mSpeedSamplePosition = mpCamera->getPosition();
             const float distance = std::abs(mpMesh->signedDistance(mSpeedSamplePosition));
-            mController.setCameraSpeed(std::max(2.f * mpClipmap->getFinestSpacing(), distance));
+            const float width = mpMountain ? mpMountain->voxelSize() : mpClipmap->getFinestSpacing();
+            mController.setCameraSpeed(std::max(2.f * width, distance));
         }
         else if (!mpMesh)
             mController.setCameraSpeed(1.f);
@@ -468,7 +491,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (!mpTrace)
     {
         DefineList defines;
-        if (mpClipmap) defines.add("GPIS_MESH_CLIPMAP", "1");
+        if (mpClipmap || mpMountain) defines.add("GPIS_MESH_CLIPMAP", "1");
+        if (mpMountain) defines.add("GPIS_BAKED_MOUNTAIN", "1");
         if (mOptions.usesUnifiedField()) defines.add("GPIS_UNIFIED_FIELD", "1");
         if (mOptions.showsClipmapVoxels()) defines.add("GPIS_VISUALIZE_CLIPMAP", "1");
         else if (mpBaseColor) defines.add("GPIS_TEXTURED_MESH", "1");
@@ -505,7 +529,12 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gAmplitudeEnd"] = mOptions.amplitudeEnd;
     cb["gHeightRange"] = mOptions.heightRange;
     cb["gLatticeSpacingInEll"] = mOptions.latticeSpacingInEll;
-    cb["gKernelRadiusInEll"] = mOptions.kernelRadiusInEll;
+    cb["gKernelRadiusInEll"] = mpMountain ? mpMountain->kernelRadiusInEll() : mOptions.kernelRadiusInEll;
+    if (mpMountain)
+    {
+        cb["gMountainLatticeSpacing"] = mpMountain->latticeSpacing();
+        cb["gMountainPrimaryNormals"] = uint32_t(mOptions.mountainPrimaryNormals);
+    }
     if (mOptions.usesUnifiedField()) cb["gFieldBandSigma"] = mOptions.fieldBandSigma;
     cb["gStationaryRadius"] = mStationaryRadius;
     cb["gStationaryInvVariance"] = mStationaryInvVariance;
@@ -531,9 +560,10 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         mpDensityClipmap->bind(root["gDensity"]);
     }
     if (!mOptions.usesUnifiedField()) root["gStationaryWeights"] = mpStationaryWeights;
-    if (mpClipmap) mpClipmap->bind(root["gField"]);
+    if (mpMountain) mpMountain->bind(root["gField"]);
+    else if (mpClipmap) mpClipmap->bind(root["gField"]);
     else mpField->bind(root["gField"]);
-    if (mOptions.usesUnifiedField())
+    if (mpClipmap && mOptions.usesUnifiedField())
         root["gField"]["octreeMaxLength"] = std::max(mOptions.correlationLength, mOptions.cloudCorrelationLength);
     if (mpBaseColor && !mOptions.showsClipmapVoxels())
     {
@@ -548,6 +578,23 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
 
 void LatticeGPISPass::renderUI(Gui::Widgets& widget)
 {
+    if (mpMountain)
+    {
+        widget.text(mOptions.mountainGPISFile.filename().string());
+        auto options = mOptions;
+        bool changed = widget.dropdown("Mountain LOD", options.mountainLOD);
+        changed |= widget.checkbox("Primary hit normals and depth", options.mountainPrimaryNormals);
+        widget.tooltip("RGB stores the unit world normal facing the incoming ray. Alpha stores the hit distance in world units, or -1 for a miss.");
+        changed |= widget.var("Seed", options.seed);
+        if (changed)
+        {
+            try { setOptions(std::move(options), {}); }
+            catch (const std::exception& e) { mError = e.what(); }
+        }
+        widget.text(fmt::format("Voxel width: {:.5g}, noise spacing: {:.5g}", mpMountain->voxelSize(), mpMountain->latticeSpacing()));
+        if (!mError.empty()) widget.textWrapped(mError);
+        return;
+    }
     widget.textbox("Geometry file", mFileInput);
     widget.tooltip("Choose a closed triangle mesh or an OpenVDB field. Leave empty for the reference shaderball.");
     bool load = widget.button("Browse...");

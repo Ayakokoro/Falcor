@@ -54,7 +54,7 @@ struct UnifiedFieldCell
 
 UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
 {
-    bool transition = grid.level < gField.clipCount - 1 &&
+    bool transition = GPIS_BAKED_MOUNTAIN == 0 && grid.level < gField.clipCount - 1 &&
                       (any(grid.cell == 0) || any(grid.cell == gField.clipResolution - 2));
     int3 parentOffset = 0;
     if (transition)
@@ -263,7 +263,7 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
     bool positiveOnLeft = !conditioned;
     float orientation = 1.f;
     float t = 0.f;
-    bool useOctree = fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
+    bool useOctree = GPIS_BAKED_MOUNTAIN == 0 && fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
     float unknownEnd = 0.f;
     float birthEnd = conditioned ? 0.f : -1.f;
     float cachedT = -1.f;

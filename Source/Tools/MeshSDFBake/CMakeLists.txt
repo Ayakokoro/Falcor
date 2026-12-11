@@ -1,0 +1,5 @@
+add_falcor_executable(MeshSDFBake)
+target_sources(MeshSDFBake PRIVATE MeshSDFBakeMain.cpp)
+target_include_directories(MeshSDFBake PRIVATE ${PROJECT_SOURCE_DIR}/Source/RenderPasses/LatticeGPIS)
+target_link_libraries(MeshSDFBake PRIVATE args GPISDensityStorage)
+target_source_group(MeshSDFBake "Tools")

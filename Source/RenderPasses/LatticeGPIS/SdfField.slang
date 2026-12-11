@@ -4,6 +4,9 @@
 #ifndef GPIS_UNIFIED_FIELD
 #define GPIS_UNIFIED_FIELD 0
 #endif
+#ifndef GPIS_BAKED_MOUNTAIN
+#define GPIS_BAKED_MOUNTAIN 0
+#endif
 
 #if GPIS_UNIFIED_FIELD
 typedef float4 ClipNodeValue; // mean, amplitude, correlation length, cloud weight
@@ -43,6 +46,12 @@ struct SdfField
     // Each level occupies N consecutive Z slices in the atlas. Its local
     // (0,0,0) maps to the ring offset, so moving a window reuses old nodes.
     Texture3D<ClipNodeValue> clipValues;
+#if GPIS_BAKED_MOUNTAIN
+    int3 mountainCells;
+    Texture3D<float> mountainMean, mountainSigma, mountainEll;
+    float2 mountainParameters;
+    uint mountainFitted;
+#endif
     int clipCount;
     int clipFirstLevel;
     int clipResolution;
@@ -82,12 +91,28 @@ struct SdfField
 // per-invocation storage for each inlined texture read on the SPIR-V target.
 ParameterBlock<SdfField> gField;
 
+int3 clipCellCount()
+{
+#if GPIS_BAKED_MOUNTAIN
+    return gField.mountainCells;
+#else
+    return int3(gField.clipResolution - 1);
+#endif
+}
+
 ClipNodeValue clipNode(int level, int3 node)
 {
+#if GPIS_BAKED_MOUNTAIN
+    float2 parameters = gField.mountainParameters;
+    if (gField.mountainFitted != 0u)
+        parameters = float2(gField.mountainSigma.Load(int4(node, 0)), gField.mountainEll.Load(int4(node, 0)));
+    return float4(gField.mountainMean.Load(int4(node, 0)), parameters, 0.f);
+#else
     int3 address = node + gField.clipOffsets[level].xyz;
     address -= int3(address >= gField.clipResolution) * gField.clipResolution;
     address.z += level * gField.clipResolution;
     return gField.clipValues.Load(int4(address, 0));
+#endif
 }
 
 #if !GPIS_UNIFIED_FIELD

@@ -304,7 +304,7 @@ struct ClipRayGrid
         // The slab interval determines the exact switch time. The same
         // outer face evaluated via local DDA arithmetic may differ by one ULP.
         [unroll] for (int k = 0; k < 3; ++k)
-            if (cell[k] + step[k] < 0 || cell[k] + step[k] >= gField.clipResolution - 1)
+            if (cell[k] + step[k] < 0 || cell[k] + step[k] >= clipCellCount()[k])
                 edges[k] = end;
         return edges;
     }
@@ -317,7 +317,7 @@ ClipRayGrid beginClipRayGrid(float3 origin, float3 direction, float t, float lim
     grid.begin = t;
     float4 layout = gField.clipLevels[grid.level];
     grid.voxelWidth = layout.w;
-    grid.p = clamp(((origin - layout.xyz) + t * direction) / layout.w, float3(0.f), float3(gField.clipResolution - 1));
+    grid.p = clamp(((origin - layout.xyz) + t * direction) / layout.w, float3(0.f), float3(clipCellCount()));
     grid.indexDir = direction / layout.w;
     grid.step = int3(sign(direction));
     grid.invD = float3(direction.x != 0.f ? layout.w / direction.x : 0.f,
@@ -326,7 +326,7 @@ ClipRayGrid beginClipRayGrid(float3 origin, float3 direction, float t, float lim
     grid.cell = int3(floor(grid.p));
     [unroll] for (int k = 0; k < 3; ++k)
         if (grid.step[k] < 0 && grid.p[k] == float(grid.cell[k])) --grid.cell[k];
-    grid.cell = clamp(grid.cell, int3(0), int3(gField.clipResolution - 2));
+    grid.cell = clamp(grid.cell, int3(0), clipCellCount() - 1);
     return grid;
 }
 #endif

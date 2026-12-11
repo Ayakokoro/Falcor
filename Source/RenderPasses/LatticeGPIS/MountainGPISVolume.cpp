@@ -1,0 +1,95 @@
+#include "MountainGPISVolume.h"
+#include "DensityGridUtils.h"
+#include <slang-gfx.h>
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4146 4244 4267 4275 4456 4996)
+#endif
+#include <openvdb/tools/Dense.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+using namespace Falcor;
+
+MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem::path& path, MountainLOD lod)
+{
+    openvdb::initialize();
+    openvdb::io::File file(path.string());
+    file.open();
+    const auto meta = file.readGridMetadata("mean_L0");
+    FALCOR_CHECK(meta && meta->metaValue<int32_t>("mountain.version") == 1, "Unsupported mountain GP bake '{}'.", path);
+    mFineParameters = float2(meta->metaValue<float>("mountain.sigma"), meta->metaValue<float>("mountain.ell"));
+    mLatticeSpacing = meta->metaValue<float>("mountain.latticeSpacing");
+    mKernelRadiusInEll = meta->metaValue<float>("mountain.kernelRadiusInEll");
+    mMaxEll = meta->metaValue<float>("mountain.maxEll");
+    const float minEll = meta->metaValue<float>("mountain.minEll");
+    FALCOR_CHECK(all(isfinite(mFineParameters)) && mFineParameters.x >= 0.f && std::isfinite(mMaxEll) &&
+                 minEll > 0.f && minEll <= mFineParameters.y && mFineParameters.y <= mMaxEll &&
+                 std::isfinite(mLatticeSpacing) && mLatticeSpacing > 0.f &&
+                 std::isfinite(mKernelRadiusInEll) && mKernelRadiusInEll > 0.f, "Invalid mountain GP kernel metadata in '{}'.", path);
+
+    const auto mean = openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid(lod == MountainLOD::Fine ? "mean_L0" : "mean_L1"));
+    FALCOR_CHECK(mean && mean->transform().isLinear(), "Expected a native float mean grid in '{}'.", path);
+    const auto box = mean->evalActiveVoxelBoundingBox();
+    const auto size = box.dim();
+    const auto& transform = mean->transform();
+    const auto origin = transform.indexToWorld(box.min());
+    mVoxelSize = float(transform.voxelSize().x());
+    FALCOR_CHECK(mVoxelSize > 0.f && std::isfinite(mVoxelSize), "Invalid mountain GP voxel width in '{}'.", path);
+    const auto maxDim = device->getGfxDevice()->getDeviceInfo().limits.maxTextureDimension3D;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        openvdb::Vec3d basis(0.0);
+        basis[axis] = 1.0;
+        const auto step = transform.baseMap()->applyJacobian(basis);
+        FALCOR_CHECK((step - basis * double(mVoxelSize)).length() < 1.e-5 * mVoxelSize &&
+                     box.min()[axis] == 0 && size[axis] >= 2 && uint32_t(size[axis]) <= maxDim,
+                     "Mountain grid must be axis-aligned, isotropic and fit a 3D texture (axis {}, dimension {}).", axis, size[axis]);
+        mCells[axis] = size[axis] - 1;
+        mBounds.minPoint[axis] = float(origin[axis]);
+    }
+    mBounds.maxPoint = mBounds.minPoint + float3(mCells) * mVoxelSize;
+    const auto extent = mBounds.extent();
+    const double longestFlight = std::hypot(double(extent.x), double(extent.y), double(extent.z));
+    FALCOR_CHECK(all(isfinite(mBounds.minPoint)) && all(isfinite(mBounds.maxPoint)) &&
+                 (longestFlight + double(mKernelRadiusInEll) * mMaxEll) / mLatticeSpacing < 8388608.,
+                 "Mountain GP bounds exceed float lattice precision in '{}'.", path);
+
+    auto upload = [&](const openvdb::FloatGrid::Ptr& grid, float minValue, float maxValue) {
+        FALCOR_CHECK(grid && grid->transform() == transform && grid->evalActiveVoxelBoundingBox() == box &&
+                     grid->activeVoxelCount() == box.volume(), "Baked mountain parameter grids must cover the same full node domain.");
+        openvdb::tools::Dense<float, openvdb::tools::LayoutXYZ> dense(box);
+        openvdb::tools::copyToDense(*grid, dense);
+        const float* data = dense.data();
+        FALCOR_CHECK(std::all_of(data, data + box.volume(), [=](float v) { return v >= minValue && v <= maxValue; }),
+                     "Invalid samples in baked mountain grid '{}'.", grid->getName());
+        return device->createTexture3D(size.x(), size.y(), size.z(), ResourceFormat::R32Float, 1, data,
+                                       ResourceBindFlags::ShaderResource);
+    };
+    const float maxFloat = std::numeric_limits<float>::max();
+    mpMean = upload(mean, -maxFloat, maxFloat);
+    if (lod == MountainLOD::Filtered)
+    {
+        mpSigma = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("sigma_L1")), 0.f, maxFloat);
+        mpEll = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("ell_L1")), minEll, mMaxEll);
+    }
+}
+
+void MountainGPISVolume::bind(const ShaderVar& field) const
+{
+    field["boundsMin"] = mBounds.minPoint;
+    field["boundsMax"] = mBounds.maxPoint;
+    field["clipLevels"][0] = float4(mBounds.minPoint, mVoxelSize);
+    field["mountainCells"] = mCells;
+    field["mountainParameters"] = mFineParameters;
+    field["mountainMean"] = mpMean;
+    field["mountainFitted"] = uint32_t(bool(mpSigma));
+    field["mountainSigma"] = mpSigma ? mpSigma : mpMean;
+    field["mountainEll"] = mpEll ? mpEll : mpMean;
+    field["clipCount"] = 1;
+    field["clipFirstLevel"] = 0;
+    field["octreeNodeCount"] = 0u;
+    field["octreeMaxLength"] = mMaxEll;
+}

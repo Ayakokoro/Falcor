@@ -1,0 +1,23 @@
+sceneBuilder.importScene("TriangleTree.obj")
+
+sky = EnvMap("Daylight.png")
+sky.intensity = 0.75
+sceneBuilder.envMap = sky
+
+sun = DirectionalLight("Sun")
+sun.direction = float3(0.52, -0.77, -0.37)
+sun.intensity = float3(3.7, 3.4, 2.8)
+sceneBuilder.addLight(sun)
+
+ground = StandardMaterial("Ground")
+ground.baseColor = float4(0.38, 0.37, 0.31, 1.0)
+ground.roughness = 1.0
+sceneBuilder.addMeshInstance(sceneBuilder.addNode("Ground", Transform(translation=float3(0, -0.003, 0))),
+                             sceneBuilder.addTriangleMesh(TriangleMesh.createQuad(float2(180, 180)), ground))
+
+camera = Camera()
+camera.position = float3(6.6, 4.0, 9.5)
+camera.target = float3(0, 2.80, 0)
+camera.up = float3(0, 1, 0)
+camera.focalLength = 43.0
+sceneBuilder.addCamera(camera)

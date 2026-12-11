@@ -11,6 +11,14 @@ add_library(GPISDensityStorage STATIC
     BuildOctreeEntries.cs.slang
     MeshDistanceField.h
     MeshDistanceField.cpp
+    MeshSDFBake.cpp
+    MeshSDFBake.h
+    VDBAssetWriter.h
+    MountainGPISBake.h
+    MountainGPISBake.cpp
+    MountainGPISFit.h
+    MountainGPISVolume.h
+    MountainGPISVolume.cpp
     UnifiedGPISField.cpp
     UnifiedGPISField.h
     SdfField.slang

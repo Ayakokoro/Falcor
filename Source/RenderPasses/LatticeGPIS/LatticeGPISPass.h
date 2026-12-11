@@ -5,6 +5,7 @@
 #include "DensityClipmap.h"
 #include "MeshClipmap.h"
 #include "MeshDistanceField.h"
+#include "MountainGPISVolume.h"
 #include "SdfField.h"
 #include "UnifiedGPISField.h"
 
@@ -40,6 +41,9 @@ private:
     {
         std::filesystem::path sdfFile;
         std::filesystem::path meshFile;
+        std::filesystem::path mountainGPISFile;
+        MountainLOD mountainLOD = MountainLOD::Fine;
+        bool mountainPrimaryNormals = false;
         std::filesystem::path baseColorTexture;
         uint32_t clipmapResolution = 33;
         uint32_t clipmapLevels = 8;
@@ -75,8 +79,9 @@ private:
         bool useRussianRoulette = false;
         uint32_t russianRouletteStartBounce = 3;
         uint32_t seed = 0;
-        bool usesUnifiedField() const { return kernelMode == KernelMode::Spatial; }
-        bool showsClipmapVoxels() const { return usesUnifiedField() && visualizeClipmap; }
+        bool usesBakedMountain() const { return !mountainGPISFile.empty(); }
+        bool usesUnifiedField() const { return usesBakedMountain() || kernelMode == KernelMode::Spatial; }
+        bool showsClipmapVoxels() const { return !usesBakedMountain() && usesUnifiedField() && visualizeClipmap; }
         bool usesDualFieldShader() const { return !usesUnifiedField() && (cloudEnabled || !surfaceEnabled); }
         bool usesDensityShader() const { return !usesUnifiedField() && cloudEnabled && !cloudDensityFile.empty(); }
         UnifiedGPISParameters unifiedParameters() const;
@@ -100,6 +105,7 @@ private:
     ref<Texture> mpBaseColor;
     ref<Sampler> mpMeshSampler;
     std::unique_ptr<MeshClipmap> mpClipmap;
+    std::unique_ptr<MountainGPISVolume> mpMountain;
     std::unique_ptr<DensityClipmap> mpDensityClipmap;
     ref<ComputePass> mpTrace;
     ref<Buffer> mpStationaryWeights;
