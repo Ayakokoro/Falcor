@@ -1,0 +1,14 @@
+sceneBuilder.importScene("PerforatedLayers.obj")
+
+key = DirectionalLight("Key")
+key.direction = float3(0.36, -0.32, -0.88)
+key.intensity = float3(3.0, 3.0, 3.0)
+sceneBuilder.addLight(key)
+
+camera = Camera()
+camera.position = float3(0, 0, 100)
+camera.target = float3(0, 0, 0)
+camera.up = float3(0, 1, 0)
+camera.focalLength = 1000.0
+camera.frameHeight = 24.0
+sceneBuilder.addCamera(camera)

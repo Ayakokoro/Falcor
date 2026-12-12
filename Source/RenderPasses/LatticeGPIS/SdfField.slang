@@ -7,6 +7,13 @@
 #ifndef GPIS_BAKED_MOUNTAIN
 #define GPIS_BAKED_MOUNTAIN 0
 #endif
+#ifndef GPIS_BAKED_MATERIAL
+#define GPIS_BAKED_MATERIAL 0
+#endif
+#ifndef GPIS_SDF_LOD
+#define GPIS_SDF_LOD 0
+#endif
+#define GPIS_NATIVE_GRID ((GPIS_BAKED_MOUNTAIN != 0) || (GPIS_SDF_LOD != 0))
 
 #if GPIS_UNIFIED_FIELD
 typedef float4 ClipNodeValue; // mean, amplitude, correlation length, cloud weight
@@ -46,7 +53,7 @@ struct SdfField
     // Each level occupies N consecutive Z slices in the atlas. Its local
     // (0,0,0) maps to the ring offset, so moving a window reuses old nodes.
     Texture3D<ClipNodeValue> clipValues;
-#if GPIS_BAKED_MOUNTAIN
+#if GPIS_NATIVE_GRID
     int3 mountainCells;
     Texture3D<float> mountainMean, mountainSigma, mountainEll;
     float2 mountainParameters;
@@ -93,7 +100,7 @@ ParameterBlock<SdfField> gField;
 
 int3 clipCellCount()
 {
-#if GPIS_BAKED_MOUNTAIN
+#if GPIS_NATIVE_GRID
     return gField.mountainCells;
 #else
     return int3(gField.clipResolution - 1);
@@ -102,7 +109,7 @@ int3 clipCellCount()
 
 ClipNodeValue clipNode(int level, int3 node)
 {
-#if GPIS_BAKED_MOUNTAIN
+#if GPIS_NATIVE_GRID
     float2 parameters = gField.mountainParameters;
     if (gField.mountainFitted != 0u)
         parameters = float2(gField.mountainSigma.Load(int4(node, 0)), gField.mountainEll.Load(int4(node, 0)));
@@ -162,4 +169,92 @@ SdfCell loadClipCell(int level, int3 i)
 #endif
 #else
 uniform SdfField gField;
+#endif
+
+#if GPIS_BAKED_MATERIAL
+struct SdfMaterialHit
+{
+    float3 indexPoint;
+    float mean;
+    float3 meanGradient; // World derivative before normalization, in the actual intersected trilinear cell.
+    float3 residualGradient;
+};
+
+struct SdfMaterialRecord
+{
+    float4 mean, intercept, layer;
+    float4 red, green, blue; // (c, bx, by, bz) per linear RGB channel in logit space.
+};
+
+struct SdfMaterial
+{
+    StructuredBuffer<uint4> entries;
+    StructuredBuffer<SdfMaterialRecord> records;
+    uint hashMask;
+    int resolution, layerAxis;
+};
+ParameterBlock<SdfMaterial> gSdfMaterial;
+
+uint sdfMaterialRecordAt(int3 cell)
+{
+    uint3 p = uint3(cell);
+    uint slot = ((p.x * 73856093u) ^ (p.y * 19349663u) ^ (p.z * 83492791u)) & gSdfMaterial.hashMask;
+    [loop] for (;;)
+    {
+        uint4 entry = gSdfMaterial.entries[slot];
+        if (entry.w == 0 || all(entry.xyz == p)) return entry.w;
+        slot = (slot + 1u) & gSdfMaterial.hashMask;
+    }
+    return 0;
+}
+
+float3 sdfHitAlbedo(SdfMaterialHit hit, bool coupled)
+{
+#if GPIS_SDF_LOD
+    float3 nodeToCell = float(gSdfMaterial.resolution) / float3(gField.mountainCells);
+#else
+    float3 nodeToCell = float(gSdfMaterial.resolution) / float3(gField.indexMax);
+#endif
+    float3 p = hit.indexPoint * nodeToCell;
+    int upper = gSdfMaterial.resolution - 1;
+    int3 cell = clamp(int3(floor(p)), 0, upper);
+    uint record = sdfMaterialRecordAt(cell);
+    if (record == 0)
+    {
+        // Random zero crossings can leave the sampled surface cells. Search near the projection on the coarse mean.
+        float n2 = dot(hit.meanGradient, hit.meanGradient);
+        float3 projected = p;
+        if (n2 > 1.e-12f)
+        {
+            float3 step = (-hit.mean / n2) * hit.meanGradient;
+#if GPIS_SDF_LOD
+            projected += nodeToCell * (step / gField.clipLevels[0].w);
+#else
+            projected += nodeToCell * gField.worldToIndexDir(step);
+#endif
+        }
+        projected = clamp(projected, 0.f, float(gSdfMaterial.resolution));
+        int3 center = clamp(int3(floor(projected)), 0, upper);
+        float bestDistance2 = 1.e30f;
+        int3 lo = max(center - 1, 0), hi = min(center + 1, upper);
+        [loop] for (int z = lo.z; z <= hi.z; ++z)
+        [loop] for (int y = lo.y; y <= hi.y; ++y)
+        [loop] for (int x = lo.x; x <= hi.x; ++x)
+        {
+            int3 candidate = int3(x, y, z);
+            float3 offset = (float3(candidate) + 0.5f) - projected;
+            float d2 = dot(offset, offset);
+            if (d2 >= bestDistance2) continue;
+            uint i = sdfMaterialRecordAt(candidate);
+            if (i != 0) { record = i; cell = candidate; bestDistance2 = d2; }
+        }
+    }
+    SdfMaterialRecord m = gSdfMaterial.records[record];
+    if (!coupled || record == 0) return m.mean.rgb;
+    float4 feature = float4(-hit.mean, hit.residualGradient);
+    float3 u = m.intercept.rgb + float3(dot(m.red, feature), dot(m.green, feature), dot(m.blue, feature));
+    int axis = gSdfMaterial.layerAxis;
+    if (axis >= 0) u += m.layer.rgb * (p[axis] - (float(cell[axis]) + 0.5f));
+    return 1.f / (1.f + exp(-clamp(u, -80.f, 80.f)));
+}
 #endif

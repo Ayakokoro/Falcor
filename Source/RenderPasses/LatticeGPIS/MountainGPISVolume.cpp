@@ -13,24 +13,29 @@
 
 using namespace Falcor;
 
-MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem::path& path, MountainLOD lod)
+MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem::path& path, MountainLOD lod, Format format)
 {
     openvdb::initialize();
     openvdb::io::File file(path.string());
     file.open();
-    const auto meta = file.readGridMetadata("mean_L0");
-    FALCOR_CHECK(meta && meta->metaValue<int32_t>("mountain.version") == 1, "Unsupported mountain GP bake '{}'.", path);
-    mFineParameters = float2(meta->metaValue<float>("mountain.sigma"), meta->metaValue<float>("mountain.ell"));
-    mLatticeSpacing = meta->metaValue<float>("mountain.latticeSpacing");
-    mKernelRadiusInEll = meta->metaValue<float>("mountain.kernelRadiusInEll");
-    mMaxEll = meta->metaValue<float>("mountain.maxEll");
-    const float minEll = meta->metaValue<float>("mountain.minEll");
+    const bool meshSdf = format == Format::MeshSdf;
+    const char* fineName = meshSdf ? "sdf" : "mean_L0";
+    const auto meta = file.readGridMetadata(fineName);
+    FALCOR_CHECK(meta && meta->metaValue<int32_t>(meshSdf ? "gpis.lodVersion" : "mountain.version") == 1,
+                 "Unsupported baked GPIS version in '{}'.", path);
+    const std::string prefix = meshSdf ? "gpis." : "mountain.";
+    mFineParameters = float2(meta->metaValue<float>(prefix + (meshSdf ? "fineSigma" : "sigma")),
+                             meta->metaValue<float>(prefix + (meshSdf ? "fineEll" : "ell")));
+    mLatticeSpacing = meta->metaValue<float>(prefix + "latticeSpacing");
+    mKernelRadiusInEll = meta->metaValue<float>(prefix + "kernelRadiusInEll");
+    mMaxEll = meta->metaValue<float>(prefix + "maxEll");
+    const float minEll = meta->metaValue<float>(prefix + "minEll");
     FALCOR_CHECK(all(isfinite(mFineParameters)) && mFineParameters.x >= 0.f && std::isfinite(mMaxEll) &&
                  minEll > 0.f && minEll <= mFineParameters.y && mFineParameters.y <= mMaxEll &&
                  std::isfinite(mLatticeSpacing) && mLatticeSpacing > 0.f &&
                  std::isfinite(mKernelRadiusInEll) && mKernelRadiusInEll > 0.f, "Invalid mountain GP kernel metadata in '{}'.", path);
 
-    const auto mean = openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid(lod == MountainLOD::Fine ? "mean_L0" : "mean_L1"));
+    const auto mean = openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid(lod == MountainLOD::Fine ? fineName : "mean_L1"));
     FALCOR_CHECK(mean && mean->transform().isLinear(), "Expected a native float mean grid in '{}'.", path);
     const auto box = mean->evalActiveVoxelBoundingBox();
     const auto size = box.dim();
@@ -77,15 +82,15 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
     }
 }
 
-void MountainGPISVolume::bind(const ShaderVar& field) const
+void MountainGPISVolume::bind(const ShaderVar& field, bool suppressNoise) const
 {
     field["boundsMin"] = mBounds.minPoint;
     field["boundsMax"] = mBounds.maxPoint;
     field["clipLevels"][0] = float4(mBounds.minPoint, mVoxelSize);
     field["mountainCells"] = mCells;
-    field["mountainParameters"] = mFineParameters;
+    field["mountainParameters"] = suppressNoise ? float2(0.f, mFineParameters.y) : mFineParameters;
     field["mountainMean"] = mpMean;
-    field["mountainFitted"] = uint32_t(bool(mpSigma));
+    field["mountainFitted"] = uint32_t(mpSigma && !suppressNoise);
     field["mountainSigma"] = mpSigma ? mpSigma : mpMean;
     field["mountainEll"] = mpEll ? mpEll : mpMean;
     field["clipCount"] = 1;

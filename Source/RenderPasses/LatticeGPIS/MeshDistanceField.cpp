@@ -122,7 +122,7 @@ double MeshDistanceField::Triangle::distanceSquared(float3 p) const
     return height * height / dot(normal, normal);
 }
 
-bool MeshDistanceField::Triangle::intersectX(float y, float z, double& x) const
+bool MeshDistanceField::Triangle::intersectX(double y, double z, double& x) const
 {
     double ay = double(a.y) - y, az = double(a.z) - z;
     double by = double(b.y) - y, bz = double(b.z) - z;
@@ -218,6 +218,47 @@ MeshDistanceField::MeshDistanceField(const std::filesystem::path& path, bool ret
     FALCOR_CHECK(!mTriangles.empty(), "LatticeGPIS: no nondegenerate triangles in '{}'.", path);
     importer.FreeScene();
     buildNode(0, uint32_t(mTriangles.size()));
+}
+
+MeshDistanceField::TexturedTriangle MeshDistanceField::texturedTriangle(size_t index) const
+{
+    const auto& tri = mTriangles.at(index);
+    const auto& uv = mTexCoords.at(tri.uvIndex);
+    const Vec3d ab = Vec3d(tri.b) - Vec3d(tri.a), ac = Vec3d(tri.c) - Vec3d(tri.a);
+    Vec3d normal = normalize(cross(ab, ac));
+    const Vec3d center = Vec3d(tri.a) + (ab + ac) / 3.;
+    // The positive axis side is exterior if the number of crossings beyond the
+    // face is even. Skip the face itself so thin walls need no probe distance.
+    int axis = 0;
+    for (int i = 1; i < 3; ++i)
+        if (std::abs(normal[i]) > std::abs(normal[axis])) axis = i;
+    const int y = (axis + 1) % 3, z = (axis + 2) % 3;
+    auto permute = [&](float3 p) { return float3(p[axis], p[y], p[z]); };
+    bool positiveSideInside = false;
+    auto countCrossings = [&](const auto& self, uint32_t id) -> void {
+        const auto& node = mNodes[id];
+        if (center[axis] >= node.bounds.maxPoint[axis] ||
+            center[y] < node.bounds.minPoint[y] || center[y] > node.bounds.maxPoint[y] ||
+            center[z] < node.bounds.minPoint[z] || center[z] > node.bounds.maxPoint[z]) return;
+        if (node.count == 0)
+        {
+            self(self, id + 1);
+            self(self, node.first);
+            return;
+        }
+        for (uint32_t i = node.first; i < node.first + node.count; ++i)
+        {
+            if (i == index) continue;
+            const auto& q = mTriangles[i];
+            const Triangle rotated{permute(q.a), permute(q.b), permute(q.c)};
+            double hit;
+            if (rotated.intersectX(center[y], center[z], hit) && hit > center[axis])
+                positiveSideInside = !positiveSideInside;
+        }
+    };
+    countCrossings(countCrossings, 0);
+    if ((normal[axis] > 0.) == positiveSideInside) normal = -normal;
+    return {{tri.a, tri.b, tri.c}, {uv.a, uv.b, uv.c}, float3(normal)};
 }
 
 MeshDistanceField::SurfaceUVBuffers MeshDistanceField::createSurfaceUVBuffers(ref<Device> device) const

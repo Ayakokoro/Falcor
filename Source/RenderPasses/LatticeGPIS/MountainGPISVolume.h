@@ -9,9 +9,12 @@ FALCOR_ENUM_REGISTER(MountainLOD);
 class MountainGPISVolume
 {
 public:
-    MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, MountainLOD lod);
-    void bind(const Falcor::ShaderVar& field) const;
+    enum class Format { Mountain, MeshSdf };
+    MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, MountainLOD lod,
+                       Format format = Format::Mountain);
+    void bind(const Falcor::ShaderVar& field, bool suppressNoise = false) const;
     const Falcor::AABB& bounds() const { return mBounds; }
+    Falcor::int3 cells() const { return mCells; }
     float voxelSize() const { return mVoxelSize; }
     float latticeSpacing() const { return mLatticeSpacing; }
     float kernelRadiusInEll() const { return mKernelRadiusInEll; }

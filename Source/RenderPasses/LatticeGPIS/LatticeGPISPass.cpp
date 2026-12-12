@@ -17,9 +17,40 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
     registry.registerClass<RenderPass, LatticeGPISPass>();
     registry.registerClass<RenderPass, BakedGPISPass>();
     ScriptBindings::registerBinding([](pybind11::module& m) {
-        m.def("bake_mesh_sdf", &MeshSDF::bake, pybind11::arg("mesh"), pybind11::arg("output"), pybind11::arg("resolution"),
-              pybind11::arg("padding_fraction") = MeshSDF::kDefaultPaddingFraction,
-              "Bake N^3 signed world-distance samples of a closed mesh into the float grid 'sdf'. Returns the voxel spacing.");
+        m.def("bake_mesh_sdf", [](const std::filesystem::path& mesh, const std::filesystem::path& output, int resolution,
+                                  double padding, bool material, std::optional<int> materialResolution,
+                                  std::optional<int> samples, std::optional<std::filesystem::path> albedo, const std::string& axis,
+                                  bool fitLod, std::optional<float> fineAmplitude, std::optional<float> fineLength,
+                                  std::optional<int> coarseResolution, std::optional<int> coarseMaterialResolution) {
+            MeshSDF::BakeOptions options;
+            if (material)
+            {
+                auto& mat = options.material.emplace();
+                mat.resolution = materialResolution;
+                mat.samplesPerCell = samples.value_or(mat.samplesPerCell);
+                if (albedo) mat.albedo = *albedo;
+                mat.layerAxis = axis;
+            }
+            else FALCOR_CHECK(!materialResolution && !samples && !albedo && axis == "none", "Enable material=True to bake albedo.");
+            if (fitLod)
+            {
+                auto& lod = options.lod.emplace();
+                lod.fineAmplitude = fineAmplitude.value_or(lod.fineAmplitude);
+                lod.fineCorrelationLength = fineLength;
+                lod.coarseResolution = coarseResolution;
+                lod.coarseMaterialResolution = coarseMaterialResolution;
+            }
+            else FALCOR_CHECK(!fineAmplitude && !fineLength && !coarseResolution && !coarseMaterialResolution,
+                              "Enable fit_lod=True to set the coarse grid or the fine GP prior.");
+            return MeshSDF::bake(mesh, output, resolution, padding, options);
+        }, pybind11::arg("mesh"), pybind11::arg("output"), pybind11::arg("resolution"),
+           pybind11::arg("padding_fraction") = MeshSDF::kDefaultPaddingFraction, pybind11::kw_only(),
+           pybind11::arg("material") = false, pybind11::arg("material_resolution") = pybind11::none(),
+           pybind11::arg("samples_per_cell") = pybind11::none(), pybind11::arg("albedo") = pybind11::none(),
+           pybind11::arg("material_layer_axis") = "none", pybind11::arg("fit_lod") = false,
+           pybind11::arg("fine_amplitude") = pybind11::none(), pybind11::arg("fine_correlation_length") = pybind11::none(),
+           pybind11::arg("coarse_resolution") = pybind11::none(), pybind11::arg("coarse_material_resolution") = pybind11::none(),
+           "Bake an SDF with optional surface material and a fitted coarse GP level. Returns the fine voxel spacing.");
         m.def("bake_gpis_density", &DensityClipmap::bakeGPIS, pybind11::arg("source"), pybind11::arg("grid"),
               pybind11::arg("output"), pybind11::arg("ell"), pybind11::arg("sigma"),
               pybind11::arg("extinction_scale"), pybind11::arg("world_scale"), pybind11::arg("samples_per_voxel") = 1);
@@ -48,6 +79,10 @@ void LatticeGPISPass::setProperties(const Properties& props)
 
     Options options = mOptions;
     props.getTo("sdfFile", options.sdfFile);
+    props.getTo("sdfLOD", options.sdfLOD);
+    props.getTo("sdfMaterialMode", options.sdfMaterialMode);
+    props.getTo("sdfPrimaryAlbedo", options.sdfPrimaryAlbedo);
+    props.getTo("sdfPrimaryDistance", options.sdfPrimaryDistance);
     props.getTo("meshFile", options.meshFile);
     props.getTo("mountainGPISFile", options.mountainGPISFile);
     props.getTo("mountainLOD", options.mountainLOD);
@@ -121,6 +156,7 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     std::unique_ptr<MeshClipmap> newClipmap;
     std::unique_ptr<SdfField> newField;
     std::unique_ptr<MountainGPISVolume> newMountain;
+    const bool wantCoarse = options.sdfLOD == SdfLOD::Filtered || options.sdfLOD == SdfLOD::MeanOnly;
     if (baked && (!mpMountain || props.has("mountainGPISFile") || options.mountainLOD != mOptions.mountainLOD))
         newMountain = std::make_unique<MountainGPISVolume>(mpDevice, resolve(options.mountainGPISFile), options.mountainLOD);
     if (useMesh)
@@ -172,8 +208,15 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
              options.sdfFile != mOptions.sdfFile || options.gridName != mOptions.gridName))
     {
         auto path = options.sdfFile.empty() ? std::filesystem::path() : resolve(options.sdfFile);
-        newField = std::make_unique<SdfField>(mpDevice, path, options.gridName);
+        newField = std::make_unique<SdfField>(mpDevice, path, options.gridName, wantCoarse);
     }
+    auto* field = useMesh || baked ? nullptr : (newField ? newField.get() : mpField.get());
+    const bool hasLevels = field && field->hasLevels();
+    FALCOR_CHECK(!field || options.kernelMode != KernelMode::Spatial || hasLevels,
+                 "A spatial SDF kernel requires an SDF asset baked with fitted LODs.");
+    const bool coarse = hasLevels && (wantCoarse || (options.sdfLOD == SdfLOD::Auto && !newField && mCoarseSdf));
+    const auto* sdfLevel = field ? field->level(mpDevice, coarse) : nullptr;
+    auto material = field && options.sdfMaterialMode != SdfMaterialMode::Legacy ? field->material(mpDevice, coarse) : nullptr;
     const bool useDensity = !unified && !options.cloudDensityFile.empty();
     std::unique_ptr<DensityClipmap> newDensity;
     if (useDensity && (!mpDensityClipmap || props.has("cloudDensityFile") || options.cloudDensityGrid != mOptions.cloudDensityGrid ||
@@ -185,9 +228,9 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     const bool frameDensity = newDensity && options.cloudEnabled && (!mpDensityClipmap || props.has("cloudDensityFile"));
     const auto bounds = newMountain ? newMountain->bounds() : newClipmap ? newClipmap->getBounds() :
                         newField ? newField->getBounds() : getFieldBounds();
-    options.validate(bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr);
-    if (!unified) updateStationaryWeights(options);
-    if (modeChanged || options.showsClipmapVoxels() != mOptions.showsClipmapVoxels() ||
+    options.validate(bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr, hasLevels);
+    if (!unified && !sdfLevel) updateStationaryWeights(options);
+    if (modeChanged || bool(sdfLevel) != bool(mpSdfLevel) || bool(material) != bool(mpSdfMaterial) || options.showsClipmapVoxels() != mOptions.showsClipmapVoxels() ||
         options.usesDualFieldShader() != mOptions.usesDualFieldShader() ||
         options.usesDensityShader() != mOptions.usesDensityShader() || bool(texture) != bool(mpBaseColor))
         mpTrace = nullptr;
@@ -205,6 +248,9 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     if (newClipmap) mpClipmap = std::move(newClipmap);
     if (!useMesh || baked) mpClipmap.reset();
     if (newField) mpField = std::move(newField);
+    mpSdfLevel = sdfLevel;
+    mCoarseSdf = coarse;
+    mpSdfMaterial = std::move(material);
     if (useMesh || baked) mpField.reset();
     if (!mpScene && (frameDensity || (useMesh && (modeChanged || props.has("meshFile"))) ||
                      (baked && (modeChanged || props.has("mountainGPISFile"))))) frameField();
@@ -239,7 +285,7 @@ AABB LatticeGPISPass::Options::cloudBounds(const DensityClipmap* density) const
     return AABB(b.minPoint * cloudDensityWorldScale + cloudDensityTranslation, b.maxPoint * cloudDensityWorldScale + cloudDensityTranslation);
 }
 
-void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap* density) const
+void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap* density, bool bakedSdf) const
 {
     FALCOR_CHECK(russianRouletteStartBounce >= 1 && russianRouletteStartBounce <= 20,
                  "Russian roulette start bounce must be in [1, 20].");
@@ -284,6 +330,7 @@ void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap
     FALCOR_CHECK(std::isfinite(float(cloudDiameter)) &&
                  (cloudAmplitude == 0.f || (cloudSpacing > 0.f && cloudDiameter / cloudSpacing + 6.0 < 8388608.0)),
                  "The cloud diameter must be finite and its lattice knots representable at this correlation length.");
+    if (bakedSdf) return; // The SDF volume validates its own per-level kernel and lattice spacing.
     FALCOR_CHECK(
         std::isfinite(correlationLength) && correlationLength > 0.f && std::isfinite(correlationLengthEnd) && correlationLengthEnd > 0.f,
         "LatticeGPISPass requires finite, positive correlation lengths."
@@ -364,6 +411,10 @@ Properties LatticeGPISPass::getProperties() const
 {
     Properties props;
     props["sdfFile"] = mOptions.sdfFile;
+    props["sdfLOD"] = mOptions.sdfLOD;
+    props["sdfMaterialMode"] = mOptions.sdfMaterialMode;
+    props["sdfPrimaryAlbedo"] = mOptions.sdfPrimaryAlbedo;
+    props["sdfPrimaryDistance"] = mOptions.sdfPrimaryDistance;
     props["meshFile"] = mOptions.meshFile;
     props["mountainGPISFile"] = mOptions.mountainGPISFile;
     props["mountainLOD"] = mOptions.mountainLOD;
@@ -479,6 +530,27 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         mReset |= mController.update();
     }
     const auto& camera = (mpScene ? mpScene->getCamera() : mpCamera)->getData();
+    auto output = renderData.getTexture("color");
+    uint2 dims(output->getWidth(), output->getHeight());
+    if (mpSdfLevel && mOptions.sdfLOD == SdfLOD::Auto)
+    {
+        // Bound the front-facing pixel footprint at the nearest depth of the whole asset.
+        const AABB bounds = mpField->getBounds();
+        const float3 forward = normalize(camera.cameraW);
+        const float nearDepth = dot(bounds.center() - camera.posW, forward) - 0.5f * dot(bounds.extent(), abs(forward));
+        const float pixelWidth = std::max(0.f, nearDepth) * 2.f / length(camera.cameraW) *
+            std::min(length(camera.cameraU) / dims.x, length(camera.cameraV) / dims.y);
+        const bool coarse = pixelWidth >= mpField->coarseSpacing();
+        if (coarse != mCoarseSdf)
+        {
+            const auto* next = mpField->level(mpDevice, coarse);
+            auto material = mOptions.sdfMaterialMode == SdfMaterialMode::Legacy ? nullptr : mpField->material(mpDevice, coarse);
+            mpSdfLevel = next;
+            mpSdfMaterial = std::move(material);
+            mCoarseSdf = coarse;
+            mReset = true;
+        }
+    }
     if (mpClipmap && (mOptions.surfaceEnabled || mOptions.usesUnifiedField()))
     {
         const bool unified = mOptions.usesUnifiedField();
@@ -491,9 +563,11 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (!mpTrace)
     {
         DefineList defines;
-        if (mpClipmap || mpMountain) defines.add("GPIS_MESH_CLIPMAP", "1");
+        if (mpClipmap || mpMountain || mpSdfLevel) defines.add("GPIS_MESH_CLIPMAP", "1");
         if (mpMountain) defines.add("GPIS_BAKED_MOUNTAIN", "1");
-        if (mOptions.usesUnifiedField()) defines.add("GPIS_UNIFIED_FIELD", "1");
+        if (mpSdfLevel) defines.add("GPIS_SDF_LOD", "1");
+        if (mpSdfMaterial) defines.add("GPIS_BAKED_MATERIAL", "1");
+        if (mOptions.usesUnifiedField() || mpSdfLevel) defines.add("GPIS_UNIFIED_FIELD", "1");
         if (mOptions.showsClipmapVoxels()) defines.add("GPIS_VISUALIZE_CLIPMAP", "1");
         else if (mpBaseColor) defines.add("GPIS_TEXTURED_MESH", "1");
         if (mOptions.usesDualFieldShader()) defines.add("GPIS_SECOND_FIELD", "1");
@@ -509,8 +583,6 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         mReset = false;
     }
 
-    auto output = renderData.getTexture("color");
-    uint2 dims(output->getWidth(), output->getHeight());
     auto root = mpTrace->getRootVar();
     auto cb = root["CB"];
     cb["gCameraPosition"] = camera.posW;
@@ -522,6 +594,13 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gSeed"] = mOptions.seed + mFrameIndex;
     cb["gUseRussianRoulette"] = uint32_t(mOptions.useRussianRoulette);
     cb["gRussianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
+    cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryDistance);
+    cb["gSdfPrimaryDistance"] = uint32_t(mOptions.sdfPrimaryDistance);
+    if (mpSdfMaterial)
+    {
+        cb["gSdfCoupled"] = uint32_t(mOptions.sdfMaterialMode != SdfMaterialMode::Mean);
+        mpSdfMaterial->bind(root["gSdfMaterial"]);
+    }
     cb["gKernelMode"] = uint32_t(mOptions.kernelMode);
     cb["gCorrelationLength"] = mOptions.correlationLength;
     cb["gCorrelationLengthEnd"] = mOptions.correlationLengthEnd;
@@ -529,13 +608,11 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gAmplitudeEnd"] = mOptions.amplitudeEnd;
     cb["gHeightRange"] = mOptions.heightRange;
     cb["gLatticeSpacingInEll"] = mOptions.latticeSpacingInEll;
-    cb["gKernelRadiusInEll"] = mpMountain ? mpMountain->kernelRadiusInEll() : mOptions.kernelRadiusInEll;
-    if (mpMountain)
-    {
-        cb["gMountainLatticeSpacing"] = mpMountain->latticeSpacing();
-        cb["gMountainPrimaryNormals"] = uint32_t(mOptions.mountainPrimaryNormals);
-    }
-    if (mOptions.usesUnifiedField()) cb["gFieldBandSigma"] = mOptions.fieldBandSigma;
+    const auto* native = mpSdfLevel ? mpSdfLevel : mpMountain.get();
+    cb["gKernelRadiusInEll"] = native ? native->kernelRadiusInEll() : mOptions.kernelRadiusInEll;
+    if (native) cb["gBakedLatticeSpacing"] = native->latticeSpacing();
+    if (mpMountain) cb["gMountainPrimaryNormals"] = uint32_t(mOptions.mountainPrimaryNormals);
+    if (mOptions.usesUnifiedField() || mpSdfLevel) cb["gFieldBandSigma"] = mpSdfLevel ? 0.f : mOptions.fieldBandSigma;
     cb["gStationaryRadius"] = mStationaryRadius;
     cb["gStationaryInvVariance"] = mStationaryInvVariance;
     if (mOptions.usesDualFieldShader())
@@ -559,8 +636,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         cb["gDensityWorldScale"] = mOptions.cloudDensityWorldScale;
         mpDensityClipmap->bind(root["gDensity"]);
     }
-    if (!mOptions.usesUnifiedField()) root["gStationaryWeights"] = mpStationaryWeights;
-    if (mpMountain) mpMountain->bind(root["gField"]);
+    if (!mOptions.usesUnifiedField() && !mpSdfLevel) root["gStationaryWeights"] = mpStationaryWeights;
+    if (native) native->bind(root["gField"], mpSdfLevel && mOptions.sdfLOD == SdfLOD::MeanOnly);
     else if (mpClipmap) mpClipmap->bind(root["gField"]);
     else mpField->bind(root["gField"]);
     if (mpClipmap && mOptions.usesUnifiedField())
@@ -683,6 +760,14 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     if (mOptions.cloudEnabled) renderDensitySourceUI(widget);
     Options options = mOptions;
     bool changed = widget.checkbox("Render surface", options.surfaceEnabled);
+    if (mpSdfLevel)
+    {
+        changed |= widget.dropdown("Baked SDF LOD", options.sdfLOD);
+        const char* selected = !mCoarseSdf ? "fine" : (mOptions.sdfLOD == SdfLOD::MeanOnly ? "mean only" : "filtered");
+        widget.text(fmt::format("Active LOD: {}, voxel width: {:.5g}", selected, mpSdfLevel->voxelSize()));
+    }
+    if (mpField && mpField->hasMaterial()) changed |= widget.dropdown("Baked SDF albedo", options.sdfMaterialMode);
+    changed |= widget.checkbox("Show primary albedo", options.sdfPrimaryAlbedo);
     changed |= widget.checkbox("Render cloudlike GPIS", options.cloudEnabled);
     if (options.cloudEnabled)
     {
@@ -707,32 +792,35 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
             changed |= cloud.rgbColor("Albedo", options.cloudColor);
         }
     }
-    changed |= widget.dropdown("Kernel", options.kernelMode);
-    if (options.usesUnifiedField())
+    if (!mpSdfLevel)
     {
-        changed |= widget.var("Clipmap update budget (ms)", options.clipmapUpdateBudgetMs, 0.f, std::numeric_limits<float>::max(), 0.1f);
-        widget.tooltip("Target CPU time per frame for sampling the shared clipmap. Use 0 to finish all pending updates in one frame.");
-        changed |= widget.var("Octree band (sigma)", options.fieldBandSigma, 0.f, std::numeric_limits<float>::max(), 0.1f);
-        widget.tooltip("Skip whole octree regions whose local field bands stay on one side of zero. Smaller widths can miss more crossings. Set 0 to disable octree skipping.");
-        changed |= widget.checkbox("Show clipmap voxels", options.visualizeClipmap);
-        widget.tooltip("Show cells in the selected field band, colored by cloud weight. With the band disabled, this view uses two sigma.");
-        changed |= widget.var("Mountain/cloud blend width", options.fieldBlendWidth, 0.f);
-        widget.tooltip("World-space width of the transition between the mountain and cloud means on the shared clipmap.");
+        changed |= widget.dropdown("Kernel", options.kernelMode);
+        if (options.usesUnifiedField())
+        {
+            changed |= widget.var("Clipmap update budget (ms)", options.clipmapUpdateBudgetMs, 0.f, std::numeric_limits<float>::max(), 0.1f);
+            widget.tooltip("Target CPU time per frame for sampling the shared clipmap. Use 0 to finish all pending updates in one frame.");
+            changed |= widget.var("Octree band (sigma)", options.fieldBandSigma, 0.f, std::numeric_limits<float>::max(), 0.1f);
+            widget.tooltip("Skip whole octree regions whose local field bands stay on one side of zero. Smaller widths can miss more crossings. Set 0 to disable octree skipping.");
+            changed |= widget.checkbox("Show clipmap voxels", options.visualizeClipmap);
+            widget.tooltip("Show cells in the selected field band, colored by cloud weight. With the band disabled, this view uses two sigma.");
+            changed |= widget.var("Mountain/cloud blend width", options.fieldBlendWidth, 0.f);
+            widget.tooltip("World-space width of the transition between the mountain and cloud means on the shared clipmap.");
+        }
+        changed |= widget.var("Correlation length", options.correlationLength, 0.f);
+        changed |= widget.var("Amplitude", options.amplitude, 0.f);
+        if (options.kernelMode == KernelMode::Linear)
+        {
+            changed |= widget.var("End correlation length", options.correlationLengthEnd, 0.f);
+            changed |= widget.var("End amplitude", options.amplitudeEnd, 0.f);
+            changed |= widget.var("Height range (Y)", options.heightRange);
+        }
+        changed |= widget.var("Lattice spacing (in ell)", options.latticeSpacingInEll, 0.f, std::numeric_limits<float>::max(), 0.01f);
+        widget.tooltip("Spacing between noise knots, in units of the smallest correlation length.");
+        changed |= widget.var("Kernel support radius (in ell)", options.kernelRadiusInEll, 0.f, std::numeric_limits<float>::max(), 0.05f);
+        widget.tooltip(
+            "One-sided radius in local correlation lengths. The stationary kernel rounds its radius up to a whole number of intervals."
+        );
     }
-    changed |= widget.var("Correlation length", options.correlationLength, 0.f);
-    changed |= widget.var("Amplitude", options.amplitude, 0.f);
-    if (options.kernelMode == KernelMode::Linear)
-    {
-        changed |= widget.var("End correlation length", options.correlationLengthEnd, 0.f);
-        changed |= widget.var("End amplitude", options.amplitudeEnd, 0.f);
-        changed |= widget.var("Height range (Y)", options.heightRange);
-    }
-    changed |= widget.var("Lattice spacing (in ell)", options.latticeSpacingInEll, 0.f, std::numeric_limits<float>::max(), 0.01f);
-    widget.tooltip("Spacing between noise knots, in units of the smallest correlation length.");
-    changed |= widget.var("Kernel support radius (in ell)", options.kernelRadiusInEll, 0.f, std::numeric_limits<float>::max(), 0.05f);
-    widget.tooltip(
-        "One-sided radius in local correlation lengths. The stationary kernel rounds its radius up to a whole number of intervals."
-    );
     if (!options.showsClipmapVoxels())
     {
         changed |= widget.checkbox("Russian roulette", options.useRussianRoulette);
@@ -758,6 +846,11 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     if (!mError.empty())
         widget.textWrapped(mError);
 
+    if (mpSdfLevel)
+    {
+        widget.text(fmt::format("Baked world lattice spacing: {:.5g}", mpSdfLevel->latticeSpacing()));
+        return;
+    }
     const bool varying = mOptions.usesUnifiedField() || mOptions.hasVaryingKernel();
     const float endLength = mOptions.usesUnifiedField() ? mOptions.cloudCorrelationLength : mOptions.correlationLengthEnd;
     const float ellMin = varying ? std::min(mOptions.correlationLength, endLength) : mOptions.correlationLength;

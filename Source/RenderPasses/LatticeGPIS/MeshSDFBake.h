@@ -1,13 +1,41 @@
 #pragma once
 #include <filesystem>
+#include <optional>
+#include <string>
 
 namespace MeshSDF
 {
 inline constexpr double kDefaultPaddingFraction = 0.02;
+
+struct MaterialOptions
+{
+    std::optional<int> resolution; // Cells per axis. Default: one material cell per SDF cell (N-1).
+    int samplesPerCell = 32;
+    std::filesystem::path albedo;  // Optional override for the mesh's shared UV base-color texture.
+    std::string layerAxis = "none"; // Optional linear position term in the cell along x, y or z.
+};
+
+struct LODOptions
+{
+    float fineAmplitude = 0.f; // A deterministic input mesh has zero prior variance.
+    std::optional<float> fineCorrelationLength; // Defaults to two fine SDF spacings.
+    std::optional<int> coarseResolution; // SDF nodes per axis in the same world-space domain.
+    std::optional<int> coarseMaterialResolution; // Optional independent material cell count.
+};
+
+struct BakeOptions
+{
+    std::optional<MaterialOptions> material;
+    std::optional<LODOptions> lod;
+};
 
 /** Bake a closed mesh as N^3 signed world-distance samples in an OpenVDB float grid named "sdf".
     The cubic domain is centered on the mesh AABB. Padding on each side is a fraction of its longest side.
     The first and last sample lie on the domain bounds. Returns the world-space distance between samples. */
 float bake(const std::filesystem::path& mesh, const std::filesystem::path& output, int resolution,
            double paddingFraction = kDefaultPaddingFraction);
+float bake(const std::filesystem::path& mesh, const std::filesystem::path& output, int resolution,
+           double paddingFraction, const MaterialOptions& material);
+float bake(const std::filesystem::path& mesh, const std::filesystem::path& output, int resolution,
+           double paddingFraction, const BakeOptions& options);
 }

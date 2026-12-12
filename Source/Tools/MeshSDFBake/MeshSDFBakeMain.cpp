@@ -2,6 +2,7 @@
 #include <args.hxx>
 #include <chrono>
 #include <iostream>
+#include <stdexcept>
 
 int main(int argc, char** argv)
 {
@@ -12,12 +13,43 @@ int main(int argc, char** argv)
     args::ValueFlag<int> resolution(parser, "N", "Number of grid samples per axis, e.g. 256 or 512.", {'r', "resolution"}, 0, args::Options::Required);
     args::ValueFlag<double> padding(parser, "fraction", "Padding on each side as a fraction of the longest mesh dimension (default 0.02).",
                                     {"padding-fraction"}, MeshSDF::kDefaultPaddingFraction);
+    args::Flag material(parser, "", "Also bake surface-area average albedo and geometry-conditioned RGB material.", {"material"});
+    args::ValueFlag<int> materialResolution(parser, "M", "Material cells per axis (default N-1).", {"material-resolution"});
+    args::ValueFlag<int> samples(parser, "count", "Target uniform surface samples per occupied cell (default 32).", {"samples-per-cell"});
+    args::ValueFlag<std::string> albedo(parser, "texture", "Override the shared UV base-color map.", {"albedo"});
+    args::ValueFlag<std::string> layerAxis(parser, "axis", "Add a local position term along x, y or z (default none).", {"material-layer-axis"});
+    args::Flag fitLod(parser, "", "Also fit a coarse GP mean, amplitude and length and refit its surface material.", {"fit-lod"});
+    args::ValueFlag<int> coarseResolution(parser, "K", "Project the fine SDF directly onto K nodes per axis (default floor(N/2)+1).", {"coarse-resolution"});
+    args::ValueFlag<int> coarseMaterialResolution(parser, "M1", "Material cells per coarse axis (default scales with geometry).", {"coarse-material-resolution"});
+    args::ValueFlag<float> fineAmplitude(parser, "sigma", "Fine GP prior amplitude, in mesh units (default 0).", {"fine-amplitude"});
+    args::ValueFlag<float> fineLength(parser, "ell", "Fine GP correlation length, in mesh units (default two fine grid spacings).", {"fine-correlation-length"});
     try
     {
         parser.ParseCLI(argc, argv);
         const int n = args::get(resolution);
         const auto start = std::chrono::steady_clock::now();
-        const float spacing = MeshSDF::bake(args::get(mesh), args::get(output), n, args::get(padding));
+        MeshSDF::BakeOptions options;
+        if (material)
+        {
+            auto& mat = options.material.emplace();
+            if (materialResolution) mat.resolution = args::get(materialResolution);
+            if (samples) mat.samplesPerCell = args::get(samples);
+            if (albedo) mat.albedo = args::get(albedo);
+            if (layerAxis) mat.layerAxis = args::get(layerAxis);
+        }
+        else if (materialResolution || samples || albedo || layerAxis)
+            throw std::invalid_argument("Enable --material to use material bake options.");
+        if (fitLod)
+        {
+            auto& lod = options.lod.emplace();
+            if (coarseResolution) lod.coarseResolution = args::get(coarseResolution);
+            if (coarseMaterialResolution) lod.coarseMaterialResolution = args::get(coarseMaterialResolution);
+            if (fineAmplitude) lod.fineAmplitude = args::get(fineAmplitude);
+            if (fineLength) lod.fineCorrelationLength = args::get(fineLength);
+        }
+        else if (fineAmplitude || fineLength || coarseResolution || coarseMaterialResolution)
+            throw std::invalid_argument("Enable --fit-lod to set the coarse grid or the fine GP prior.");
+        const float spacing = MeshSDF::bake(args::get(mesh), args::get(output), n, args::get(padding), options);
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
         std::cout << args::get(output) << " (" << n << " x " << n << " x " << n << ", voxel spacing " << spacing
                   << ", " << elapsed.count() << " s)\n";

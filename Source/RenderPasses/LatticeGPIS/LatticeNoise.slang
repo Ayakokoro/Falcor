@@ -319,12 +319,18 @@ VaryingLatticeSample varyingSample(float t, float spacing, float radiusInEll, fl
     return finishVaryingSample(sum, variance, directionY, profile);
 }
 
-float3 latticeSurfaceGradient(float3 axis, float3 meanGradient, float axialSlope, float responseY, float transverseSD, uint seed)
+float3 latticeRawSurfaceGradient(float3 axis, float3 meanGradient, float axialSlope, float responseY, float transverseSD, uint seed)
 {
     float3 tangent = normalize(cross(axis, abs(axis.z) < 0.9f ? float3(0, 0, 1) : float3(0, 1, 0)));
     float3 bitangent = cross(axis, tangent);
     float2 z = latticeGaussianPair(0, latticeHash(seed ^ 0x7c8a3579u));
     float3 gradient = meanGradient + float3(0.f, responseY, 0.f);
     gradient += (axialSlope - dot(gradient, axis)) * axis + transverseSD * (tangent * z.x + bitangent * z.y);
+    return gradient;
+}
+
+float3 latticeSurfaceGradient(float3 axis, float3 meanGradient, float axialSlope, float responseY, float transverseSD, uint seed)
+{
+    float3 gradient = latticeRawSurfaceGradient(axis, meanGradient, axialSlope, responseY, transverseSD, seed);
     return dot(gradient, gradient) > 0.f ? gradient : -axis;
 }

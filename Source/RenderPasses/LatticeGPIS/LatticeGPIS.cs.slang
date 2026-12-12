@@ -27,7 +27,7 @@ static const uint kGPISGroupWidth = 8;
 #include "DensityGPIS.slang"
 #endif
 #endif
-#if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD
+#if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD || GPIS_BAKED_MATERIAL
 import Utils.Math.MathHelpers;
 #endif
 #if GPIS_TEXTURED_MESH
@@ -52,7 +52,7 @@ float3 meshAlbedo(float3 hit, float3 ray, float3 normal, float pixelWidth)
 }
 #endif
 
-#if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD
+#if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD || GPIS_BAKED_MATERIAL
 float3 sampleGPISDiffuse(float3 normal, uint key)
 {
     uint2 bits = uint2(latticeHash(key), latticeHash(key ^ 0x27d4eb2fu));
@@ -85,13 +85,20 @@ struct PassParameters
     float gKernelRadiusInEll;
     uint gUseRussianRoulette;
     uint gRussianRouletteStartBounce;
+    uint gSdfPrimaryAlbedo;
+    uint gSdfPrimaryDistance;
+#if GPIS_BAKED_MATERIAL
+    uint gSdfCoupled;
+#endif
     int gStationaryRadius;
     float2 gStationaryInvVariance;
 #if GPIS_UNIFIED_FIELD
     float gFieldBandSigma;
 #endif
+#if GPIS_NATIVE_GRID
+    float gBakedLatticeSpacing;
+#endif
 #if GPIS_BAKED_MOUNTAIN
-    float gMountainLatticeSpacing;
     uint gMountainPrimaryNormals;
 #endif
 #if GPIS_SECOND_FIELD
@@ -128,7 +135,7 @@ bool clipBox(float3 origin, float3 direction, float3 lower, float3 upper, inout 
 
 float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
 {
-#if GPIS_MESH_CLIPMAP
+#if GPIS_MESH_CLIPMAP && !GPIS_SDF_LOD
     // A distant light and sky preserve their angular size at every mesh scale.
     lightDistance = 1.e30f;
     float sky = saturate(0.5f + 0.5f * direction.y);
@@ -174,8 +181,8 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
 
 #if GPIS_UNIFIED_FIELD
-#if GPIS_BAKED_MOUNTAIN
-    float spacing = CB.gMountainLatticeSpacing;
+#if GPIS_NATIVE_GRID
+    float spacing = CB.gBakedLatticeSpacing;
 #else
     float spacing = CB.gLatticeSpacingInEll * min(CB.gCorrelationLength, CB.gCloudCorrelationLength);
 #endif
@@ -214,28 +221,40 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         }
         float lightDistance;
         float3 light = incidentLight(origin, direction, lightDistance);
+        if (CB.gSdfPrimaryAlbedo != 0u) lightDistance = 1.e30f;
         float2 span = float2(0.f, lightDistance);
         bool hit = false;
         float distance = 0.f;
         float3 birthGradient = gradient;
-#if GPIS_UNIFIED_FIELD
-        float cloudWeight = 0.f;
-        if (clipBox(origin, direction, gField.boundsMin, gField.boundsMax, span))
-        {
-            hit = unifiedGPISIntersect(origin, direction, span.x, span.y, flightSeed, spacing, CB.gKernelRadiusInEll,
-                                       CB.gFieldBandSigma, bounce != 0, birthGradient, groupIndex, distance, gradient, cloudWeight);
-        }
-#else
         bool traceSurface = true;
         bool conditionSurface = bounce != 0;
+#if GPIS_UNIFIED_FIELD
+        float cloudWeight = 0.f;
+#endif
+#if GPIS_BAKED_MATERIAL
+        SdfMaterialHit materialHit = {};
+#endif
 #if GPIS_SECOND_FIELD
         traceSurface = CB.gSurfaceEnabled != 0u;
         conditionSurface = conditionSurface && !previousWasCloud;
 #endif
         if (traceSurface && clipBox(origin, direction, gField.boundsMin, gField.boundsMax, span))
         {
+#if GPIS_UNIFIED_FIELD
+            hit = unifiedGPISIntersect(origin, direction, span.x, span.y, flightSeed, spacing, CB.gKernelRadiusInEll,
+                                       CB.gFieldBandSigma, conditionSurface, birthGradient, groupIndex, distance, gradient, cloudWeight
+#if GPIS_BAKED_MATERIAL
+                                       , materialHit
+#endif
+                                       );
+#else
             hit = latticeIntersect(origin, direction, span.x, span.y, flightSeed, kernel, conditionSurface,
-                                   birthGradient, distance, gradient);
+                                   birthGradient, distance, gradient
+#if GPIS_BAKED_MATERIAL
+                                   , materialHit
+#endif
+                                   );
+#endif
         }
 #if GPIS_SECOND_FIELD
         // The two GPIS flights have independent random coefficients. Only the
@@ -266,7 +285,6 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         }
         previousWasCloud = cloudHit;
 #endif
-#endif
 #if GPIS_BAKED_MOUNTAIN
         if (CB.gMountainPrimaryNormals != 0u)
         {
@@ -278,19 +296,21 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
         if (!hit)
         {
+            if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.f, 0.f, 0.f, CB.gSdfPrimaryDistance != 0u ? -1.f : 0.f); return; }
             radiance = throughput * light;
             break;
         }
         origin += distance * direction;
         float n2 = dot(gradient, gradient);
-        if (!(n2 > 0.f)) break;
-        float3 normal = gradient * rsqrt(n2);
+        if (!(n2 > 0.f) && CB.gSdfPrimaryAlbedo == 0u) break;
+        float3 normal = n2 > 0.f ? gradient * rsqrt(n2) : -direction;
         if (dot(normal, direction) > 0.f) normal = -normal;
 #if GPIS_TEXTURED_MESH
         pathLength += distance;
 #endif
-#if GPIS_SECOND_FIELD || (GPIS_UNIFIED_FIELD && !GPIS_TEXTURED_MESH && !GPIS_BAKED_MOUNTAIN)
-#if GPIS_UNIFIED_FIELD
+        float hitAlpha = CB.gSdfPrimaryDistance != 0u ? distance : 1.f;
+#if GPIS_SECOND_FIELD || (GPIS_UNIFIED_FIELD && !GPIS_TEXTURED_MESH && !GPIS_NATIVE_GRID)
+#if GPIS_UNIFIED_FIELD && !GPIS_SDF_LOD
         // Sample the diffuse/cloud and mirror/surface lobes in proportion to their weights.
         float chooseLobe = (float(latticeHash(flightSeed ^ 0x47a94e1bu) >> 9) + 0.5f) / 8388608.f;
         if (chooseLobe < cloudWeight)
@@ -298,23 +318,28 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         if (cloudHit)
 #endif
         {
+            if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(CB.gCloudColor, hitAlpha); return; }
             throughput *= CB.gCloudColor;
             direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0xc2b2ae35u));
             continue;
         }
 #endif
-#if GPIS_TEXTURED_MESH
+#if GPIS_TEXTURED_MESH || GPIS_BAKED_MATERIAL
         // Cosine sampling cancels Lambert's cosine / pi term in the path weight.
-#if GPIS_UNIFIED_FIELD && !GPIS_BAKED_MOUNTAIN
+#if GPIS_BAKED_MATERIAL
+        float3 albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u);
+#elif GPIS_UNIFIED_FIELD && !GPIS_BAKED_MOUNTAIN
         float3 albedo = CB.gCloudColor;
         if (cloudWeight < 1.f)
             albedo = lerp(meshAlbedo(origin, direction, normal, pathLength * pixelAngle), CB.gCloudColor, cloudWeight);
 #else
         float3 albedo = meshAlbedo(origin, direction, normal, pathLength * pixelAngle);
 #endif
+        if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(albedo, hitAlpha); return; }
         throughput *= albedo;
         direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0x165667b1u));
 #else
+        if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.15f, 0.8f, 0.5f, hitAlpha); return; }
         direction = normalize(reflect(direction, normal));
         throughput *= float3(0.15f, 0.8f, 0.5f);
 #endif

@@ -35,11 +35,20 @@ public:
         Spatial
     };
     FALCOR_ENUM_INFO(KernelMode, {{KernelMode::Stationary, "stationary"}, {KernelMode::Linear, "linear"}, {KernelMode::Spatial, "spatial"}});
+    enum class SdfMaterialMode : uint32_t { Auto, Legacy, Mean, Coupled };
+    FALCOR_ENUM_INFO(SdfMaterialMode, {{SdfMaterialMode::Auto, "auto"}, {SdfMaterialMode::Legacy, "legacy"},
+                                      {SdfMaterialMode::Mean, "mean"}, {SdfMaterialMode::Coupled, "coupled"}});
+    enum class SdfLOD : uint32_t { Auto, Fine, MeanOnly, Filtered };
+    FALCOR_ENUM_INFO(SdfLOD, {{SdfLOD::Auto, "auto"}, {SdfLOD::Fine, "fine"}, {SdfLOD::MeanOnly, "meanOnly"}, {SdfLOD::Filtered, "filtered"}});
 
 private:
     struct Options
     {
         std::filesystem::path sdfFile;
+        SdfLOD sdfLOD = SdfLOD::Auto;
+        SdfMaterialMode sdfMaterialMode = SdfMaterialMode::Auto;
+        bool sdfPrimaryAlbedo = false;
+        bool sdfPrimaryDistance = false;
         std::filesystem::path meshFile;
         std::filesystem::path mountainGPISFile;
         MountainLOD mountainLOD = MountainLOD::Fine;
@@ -80,7 +89,7 @@ private:
         uint32_t russianRouletteStartBounce = 3;
         uint32_t seed = 0;
         bool usesBakedMountain() const { return !mountainGPISFile.empty(); }
-        bool usesUnifiedField() const { return usesBakedMountain() || kernelMode == KernelMode::Spatial; }
+        bool usesUnifiedField() const { return usesBakedMountain() || (sdfFile.empty() && kernelMode == KernelMode::Spatial); }
         bool showsClipmapVoxels() const { return !usesBakedMountain() && usesUnifiedField() && visualizeClipmap; }
         bool usesDualFieldShader() const { return !usesUnifiedField() && (cloudEnabled || !surfaceEnabled); }
         bool usesDensityShader() const { return !usesUnifiedField() && cloudEnabled && !cloudDensityFile.empty(); }
@@ -90,7 +99,7 @@ private:
             return kernelMode == KernelMode::Linear && (correlationLength != correlationLengthEnd || amplitude != amplitudeEnd);
         }
         AABB cloudBounds(const DensityClipmap* density) const;
-        void validate(const AABB& bounds, const DensityClipmap* density) const;
+        void validate(const AABB& bounds, const DensityClipmap* density, bool bakedSdf) const;
     };
 
     void setOptions(Options options, const Properties& props);
@@ -100,6 +109,9 @@ private:
     void frameField();
     Options mOptions;
     std::unique_ptr<SdfField> mpField;
+    const MountainGPISVolume* mpSdfLevel = nullptr; // Resident levels are owned by mpField.
+    bool mCoarseSdf = false;
+    std::shared_ptr<SdfField::Material> mpSdfMaterial;
     std::shared_ptr<const MeshDistanceField> mpMesh;
     MeshDistanceField::SurfaceUVBuffers mSurfaceUV;
     ref<Texture> mpBaseColor;
@@ -123,3 +135,5 @@ private:
 };
 
 FALCOR_ENUM_REGISTER(LatticeGPISPass::KernelMode);
+FALCOR_ENUM_REGISTER(LatticeGPISPass::SdfMaterialMode);
+FALCOR_ENUM_REGISTER(LatticeGPISPass::SdfLOD);

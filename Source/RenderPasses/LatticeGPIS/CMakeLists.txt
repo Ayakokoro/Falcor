@@ -13,6 +13,9 @@ add_library(GPISDensityStorage STATIC
     MeshDistanceField.cpp
     MeshSDFBake.cpp
     MeshSDFBake.h
+    MeshGPISLOD.h
+    MeshMaterialBake.h
+    MeshMaterialBake.cpp
     VDBAssetWriter.h
     MountainGPISBake.h
     MountainGPISBake.cpp

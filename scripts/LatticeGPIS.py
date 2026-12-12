@@ -8,6 +8,48 @@ To bake a closed mesh offline, run MeshSDFBake input.obj output.vdb --resolution
 then load it with render_graph_LatticeGPIS(sdfFile="output.vdb", gridName="sdf").
 The bake stores exactly N samples along each axis in mesh units, negative inside.
 
+To bake a UV albedo atlas into the same VDB, add --material. For example:
+    MeshSDFBake Scene/PerforatedLayers/PerforatedLayers.obj layers.vdb --resolution 65 --material --material-resolution 16 --samples-per-cell 64
+N counts SDF nodes; the independent material resolution M counts cells over the
+same domain (default N-1). Only cells touched by the mesh store coefficients.
+The baker clips triangles to cells and samples their area, decodes the 8-bit
+sRGB texture to linear RGB, and fits each channel in logit space. Override
+the shared base-color map with --albedo. For overlapping layers, optionally add
+--material-layer-axis z to fit a linear base-material variation along local Z.
+In Python, falcor.bake_mesh_sdf accepts material=True, material_resolution=M,
+samples_per_cell=64, albedo=path, and material_layer_axis="z".
+
+Load layers.vdb with sdfFile as above. sdfMaterialMode="auto" uses the fitted
+material when present. Choose "mean" for the surface-area average, "coupled"
+for geometry-conditioned albedo, or "legacy" for the original shading.
+sdfPrimaryAlbedo=True outputs linear first-hit RGB and hit coverage in alpha.
+Open Scene/PerforatedLayers/RenderGPIS.py for the two-layer example.
+
+Add --fit-lod to produce two geometry levels in one bake. The fine level uses
+N SDF nodes per axis. The coarse level defaults to floor(N/2)+1 over the same
+bounds. Set --coarse-resolution K to project N directly to K nodes (2 <= K < N).
+Its mean is a least-squares projection of the fine grid. Local residual
+covariances and the fine GP prior determine the spatial amplitude and length.
+--fine-amplitude defaults to zero for a deterministic mesh. The optional
+--fine-correlation-length sets the world-space prior length (default twice
+the fine SDF spacing). The corresponding Python arguments are fit_lod,
+fine_amplitude, fine_correlation_length and coarse_resolution.
+
+With --material, the baker samples the mesh and fits material coefficients
+against each level's own mean and gradient. Material density scales with the
+geometry by default. To control it independently, set --coarse-material-resolution
+(Python coarse_material_resolution). To reproduce the subpixel-hole comparison,
+run python Scene/PerforatedLayers/ValidateSubpixel.py --api D3D12 (or Vulkan)
+in the Falcor Python environment. It bakes the fields, renders both at 12 x 12
+and writes comparison.svg and metrics.json to build/perforated-subpixel.
+Select sdfLOD="fine", "meanOnly" (coarse geometry with zero noise), or
+"filtered" (coarse geometry with the fitted spatial kernel). The default
+"auto" selects one geometry and material level for the SDF asset from its
+nearest view depth and the output pixel size. It switches to filtered when a
+pixel footprint spans a coarse cell. sdfMaterialMode independently controls
+the albedo within that level. In the primary albedo view, sdfPrimaryDistance=True
+writes the first-hit distance in alpha, with -1 on a miss.
+
 For a closed static triangle mesh, open GPIS > Browse and choose an OBJ, PLY
 or glTF file. Alternatively set meshFile when creating the graph:
     graph = render_graph_LatticeGPIS(meshFile=r"D:/models/relief.obj",

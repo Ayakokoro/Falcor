@@ -14,6 +14,14 @@ public:
     /** UVs are retained for a common base-color map, or when explicitly requested for a texture override. */
     bool hasTexCoords() const { return !mTexCoords.empty(); }
     const std::filesystem::path& getBaseColorTexturePath() const { return mBaseColorTexturePath; }
+    struct TexturedTriangle
+    {
+        Falcor::float3 positions[3];
+        Falcor::float2 texCoords[3];
+        Falcor::float3 sdfGradient; // Outward unit normal on the interior of the fine triangle.
+    };
+    size_t triangleCount() const { return mTriangles.size(); }
+    TexturedTriangle texturedTriangle(size_t index) const;
 
     struct SurfaceUVBuffers
     {
@@ -31,7 +39,7 @@ private:
         Falcor::float3 a, b, c;
         uint32_t uvIndex = 0; // Keeps per-corner UVs associated with this face through BVH reordering.
         double distanceSquared(Falcor::float3 p) const;
-        bool intersectX(float y, float z, double& x) const;
+        bool intersectX(double y, double z, double& x) const;
     };
     struct Node
     {

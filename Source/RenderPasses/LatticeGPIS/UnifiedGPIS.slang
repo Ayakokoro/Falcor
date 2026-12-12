@@ -54,7 +54,7 @@ struct UnifiedFieldCell
 
 UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
 {
-    bool transition = GPIS_BAKED_MOUNTAIN == 0 && grid.level < gField.clipCount - 1 &&
+    bool transition = !GPIS_NATIVE_GRID && grid.level < gField.clipCount - 1 &&
                       (any(grid.cell == 0) || any(grid.cell == gField.clipResolution - 2));
     int3 parentOffset = 0;
     if (transition)
@@ -245,8 +245,15 @@ int3 unifiedCellAfterJump(ClipRayGrid grid, float t)
 
 bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tFar, uint seed,
                           float spacing, float radiusInEll, float fieldBandSigma, bool conditioned, float3 birthGradient,
-                          uint groupIndex, out float hitDistance, out float3 hitGradient, out float cloudWeight)
+                          uint groupIndex, out float hitDistance, out float3 hitGradient, out float cloudWeight
+#if GPIS_BAKED_MATERIAL
+                          , out SdfMaterialHit materialHit
+#endif
+                          )
 {
+#if GPIS_BAKED_MATERIAL
+    materialHit = {};
+#endif
     hitDistance = cloudWeight = 0.f;
     hitGradient = 0.f;
     float limit = tFar - tNear;
@@ -263,7 +270,7 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
     bool positiveOnLeft = !conditioned;
     float orientation = 1.f;
     float t = 0.f;
-    bool useOctree = GPIS_BAKED_MOUNTAIN == 0 && fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
+    bool useOctree = !GPIS_NATIVE_GRID && fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
     float unknownEnd = 0.f;
     float birthEnd = conditioned ? 0.f : -1.f;
     float cachedT = -1.f;
@@ -355,7 +362,15 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                     float4 response = float4(1.f, n.parameterResponse, 0.f);
                     float3 grad = float3(dot(h.dx, response), dot(h.dy, response), dot(h.dz, response)) / grid.voxelWidth;
                     float axial = latticePolynomialJet(poly, u).y / width;
-                    hitGradient = latticeSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.variance) / h.value.z, seed);
+                    float3 raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.variance) / h.value.z, seed);
+                    hitGradient = dot(raw, raw) > 0.f ? raw : -direction;
+#if GPIS_BAKED_MATERIAL
+                    // Reconstruct from the root's ray distance in grid coordinates for the material lookup.
+                    materialHit.indexPoint = grid.p + (at - grid.begin) * grid.indexDir;
+                    materialHit.mean = h.value.x;
+                    materialHit.meanGradient = float3(h.dx.x, h.dy.x, h.dz.x) / grid.voxelWidth;
+                    materialHit.residualGradient = raw - materialHit.meanGradient;
+#endif
                     hitDistance = tNear + at;
                     cloudWeight = saturate(h.value.w);
                     return true;

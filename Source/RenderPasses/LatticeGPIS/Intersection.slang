@@ -333,10 +333,17 @@ ClipRayGrid beginClipRayGrid(float3 origin, float3 direction, float t, float lim
 
 #if !GPIS_UNIFIED_FIELD
 bool latticeIntersect(float3 origin, float3 direction, float tNear, float tFar, uint seed, LatticeKernel kernel,
-                      bool conditioned, float3 birthGradient, out float hitDistance, out float3 hitGradient)
+                      bool conditioned, float3 birthGradient, out float hitDistance, out float3 hitGradient
+#if GPIS_BAKED_MATERIAL
+                      , out SdfMaterialHit materialHit
+#endif
+                      )
 {
     hitDistance = 0.f;
     hitGradient = 0.f;
+#if GPIS_BAKED_MATERIAL
+    materialHit = {};
+#endif
 #if GPIS_MESH_CLIPMAP
     conditioned = conditioned && tNear == 0.f;
     origin += tNear * direction;
@@ -460,7 +467,13 @@ bool latticeIntersect(float3 origin, float3 direction, float tNear, float tFar, 
                     return true;
                 }
 #else
-                float3 meanGradient = gField.worldGradient(sdf.gradient(lerp(a, b, u)));
+                float3 localHit = lerp(a, b, u);
+                float3 meanGradient = gField.worldGradient(sdf.gradient(localHit));
+#if GPIS_BAKED_MATERIAL
+                materialHit.indexPoint = float3(cell) + localHit;
+                materialHit.mean = sdf.value(localHit);
+                materialHit.meanGradient = meanGradient;
+#endif
 #endif
                 float axial = latticePolynomialJet(polynomial, u).y / width;
                 float responseY = 0.f;
@@ -474,7 +487,13 @@ bool latticeIntersect(float3 origin, float3 direction, float tNear, float tFar, 
                 }
                 else sd = stationaryTransverseSD((hit - noise.start) / noiseWidth, kernel.amplitude.x / kernel.lengthScale.x, kernel);
                 hitDistance = tNear + hit;
+#if GPIS_BAKED_MATERIAL
+                float3 raw = latticeRawSurfaceGradient(direction, meanGradient, axial, responseY, sd, seed);
+                materialHit.residualGradient = raw - meanGradient;
+                hitGradient = dot(raw, raw) > 0.f ? raw : -direction;
+#else
                 hitGradient = latticeSurfaceGradient(direction, meanGradient, axial, responseY, sd, seed);
+#endif
                 return true;
             }
             t = end;

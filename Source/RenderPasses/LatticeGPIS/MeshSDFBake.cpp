@@ -1,5 +1,7 @@
 #include "MeshSDFBake.h"
 #include "MeshDistanceField.h"
+#include "MeshGPISLOD.h"
+#include "MeshMaterialBake.h"
 #include "VDBAssetWriter.h"
 #include "Core/Error.h"
 #include "Core/Platform/OS.h"
@@ -19,9 +21,37 @@
 
 namespace MeshSDF
 {
-float bake(const std::filesystem::path& meshPath, const std::filesystem::path& output, int n, double paddingFraction)
+namespace
 {
+void appendMaterial(openvdb::GridPtrVec& grids, const MeshDistanceField& mesh, const openvdb::FloatGrid& mean,
+                    const MaterialOptions& material, int resolution, int layerAxis, const std::string& suffix)
+{
+    auto coefficients = MeshMaterial::bake(mesh, mean, resolution, material.samplesPerCell, material.albedo, layerAxis);
+    for (auto& grid : coefficients)
+    {
+        if (!suffix.empty()) grid->setName(grid->getName() + suffix);
+        grids.push_back(std::move(grid));
+    }
+}
+}
+
+float bake(const std::filesystem::path& meshPath, const std::filesystem::path& output, int n, double paddingFraction,
+           const BakeOptions& options)
+{
+    const auto& material = options.material;
     FALCOR_CHECK(n >= 2, "SDF resolution must be at least 2 samples per axis.");
+    if (options.lod)
+    {
+        FALCOR_CHECK(n >= 3, "Fitting two distinct SDF levels requires at least three fine nodes per axis.");
+        if (auto target = options.lod->coarseResolution)
+            FALCOR_CHECK(*target >= 2 && *target < n, "Coarse SDF resolution must be in [2, fine resolution).");
+        if (auto target = options.lod->coarseMaterialResolution)
+            FALCOR_CHECK(material && *target > 0, "A coarse material resolution requires material baking and a positive cell count.");
+        FALCOR_CHECK(std::isfinite(options.lod->fineAmplitude) && options.lod->fineAmplitude >= 0.f,
+                     "Fine GP amplitude must be finite and nonnegative.");
+        if (auto ell = options.lod->fineCorrelationLength)
+            FALCOR_CHECK(std::isfinite(*ell) && *ell > 0.f, "Fine GP correlation length must be positive and finite.");
+    }
     const uint64_t plane = uint64_t(n) * n;
     FALCOR_CHECK(plane <= std::numeric_limits<size_t>::max() / sizeof(float) / n, "SDF sample count exceeds addressable memory.");
     FALCOR_CHECK(std::isfinite(paddingFraction) && paddingFraction >= 0., "SDF padding must be finite and nonnegative.");
@@ -30,7 +60,25 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
                  (std::filesystem::is_regular_file(output) && !std::filesystem::equivalent(meshPath, output)),
                  "SDF output must be a file separate from the input mesh.");
 
-    const MeshDistanceField mesh(meshPath);
+    int materialResolution = n - 1;
+    int layerAxis = -1;
+    if (material)
+    {
+        materialResolution = material->resolution.value_or(n - 1);
+        FALCOR_CHECK(materialResolution > 0 && material->samplesPerCell > 0, "Material resolution and sample count must be positive.");
+        if (material->layerAxis == "x") layerAxis = 0;
+        else if (material->layerAxis == "y") layerAxis = 1;
+        else if (material->layerAxis == "z") layerAxis = 2;
+        else FALCOR_CHECK(material->layerAxis == "none", "Expected material layer axis x, y, z or none.");
+    }
+    const MeshDistanceField mesh(meshPath, material.has_value());
+    if (material)
+    {
+        FALCOR_CHECK(mesh.hasTexCoords(), "Baking albedo requires UV coordinates on every triangle.");
+        const auto& texture = material->albedo.empty() ? mesh.getBaseColorTexturePath() : material->albedo;
+        FALCOR_CHECK(!texture.empty() && std::filesystem::is_regular_file(texture),
+                     "Baking albedo requires one shared texture. Specify the mesh's base-color map or an albedo override.");
+    }
     const auto bounds = mesh.getBounds();
     const openvdb::Vec3d lower(bounds.minPoint.x, bounds.minPoint.y, bounds.minPoint.z);
     const openvdb::Vec3d upper(bounds.maxPoint.x, bounds.maxPoint.y, bounds.maxPoint.z);
@@ -73,7 +121,52 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
         });
         openvdb::tools::copyFromDense(slab, *grid, 0.f);
     }
-    GPIS::writeVDBAsset(output, {grid});
+    openvdb::GridPtrVec grids{grid};
+    if (material)
+        appendMaterial(grids, mesh, *grid, *material, materialResolution, layerAxis, "");
+    if (options.lod)
+    {
+        const float sigma = options.lod->fineAmplitude;
+        const float ell = options.lod->fineCorrelationLength.value_or(2.f * h);
+        constexpr float spacingInEll = .5f, radiusInEll = 3.f;
+        const int coarseNodes = options.lod->coarseResolution.value_or(n / 2 + 1);
+        auto coarse = MeshGPISLOD::fit(*grid, sigma, ell, spacingInEll, radiusInEll, options.lod->coarseResolution.value_or(0));
+        float minEll = ell, maxEll = ell;
+        for (auto it = coarse.ell->cbeginValueOn(); it; ++it)
+        {
+            minEll = std::min(minEll, *it);
+            maxEll = std::max(maxEll, *it);
+        }
+        grid->insertMeta("gpis.lodVersion", openvdb::Int32Metadata(1));
+        grid->insertMeta("gpis.fineSigma", openvdb::FloatMetadata(sigma));
+        grid->insertMeta("gpis.fineEll", openvdb::FloatMetadata(ell));
+        grid->insertMeta("gpis.latticeSpacing", openvdb::FloatMetadata(spacingInEll * ell));
+        grid->insertMeta("gpis.kernelRadiusInEll", openvdb::FloatMetadata(radiusInEll));
+        grid->insertMeta("gpis.minEll", openvdb::FloatMetadata(minEll));
+        grid->insertMeta("gpis.maxEll", openvdb::FloatMetadata(maxEll));
+        grids.insert(grids.end(), {coarse.mean, coarse.sigma, coarse.ell});
+        if (material)
+        {
+            // Fit to the coarse mean itself: both value and gradient residuals change with LOD.
+            // Preserve the original two-level material layout for the usual half-resolution bake.
+            const int scaled = coarseNodes == n / 2 + 1 ? (materialResolution - 1) / 2 + 1 :
+                std::max(1, int(std::lround(double(materialResolution) * (coarseNodes - 1) / (n - 1))));
+            const int coarseMaterialResolution = options.lod->coarseMaterialResolution.value_or(scaled);
+            appendMaterial(grids, mesh, *coarse.mean, *material, coarseMaterialResolution, layerAxis, "_L1");
+        }
+    }
+    GPIS::writeVDBAsset(output, grids);
     return h;
+}
+
+float bake(const std::filesystem::path& mesh, const std::filesystem::path& output, int n, double paddingFraction)
+{
+    return bake(mesh, output, n, paddingFraction, BakeOptions{});
+}
+
+float bake(const std::filesystem::path& mesh, const std::filesystem::path& output, int n, double paddingFraction,
+           const MaterialOptions& material)
+{
+    return bake(mesh, output, n, paddingFraction, BakeOptions{material, std::nullopt});
 }
 }

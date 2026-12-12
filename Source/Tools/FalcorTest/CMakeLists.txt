@@ -58,6 +58,8 @@ target_sources(FalcorTest PRIVATE
     Tests/Rendering/Materials/MicrofacetTests.cs.slang
     Tests/Rendering/MountainGPISTests.cpp
     Tests/Rendering/MeshSDFBakeTests.cpp
+    Tests/Rendering/MeshMaterialBakeTests.cpp
+    Tests/Rendering/MeshGPISLODTests.cpp
 
     Tests/Sampling/AliasTableTests.cpp
     Tests/Sampling/AliasTableTests.cs.slang
