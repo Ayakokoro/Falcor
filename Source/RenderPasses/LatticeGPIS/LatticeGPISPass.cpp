@@ -151,6 +151,8 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("amplitudeEnd", options.amplitudeEnd);
     props.getTo("heightRange", options.heightRange);
     props.getTo("latticeSpacingInEll", options.latticeSpacingInEll);
+    props.getTo("latticeMode", options.latticeMode);
+    props.getTo("latticeBaseEll", options.latticeBaseEll);
     props.getTo("latticePairCapacity", options.latticePairCapacity);
     props.getTo("kernelRadiusInEll", options.kernelRadiusInEll);
     props.getTo("fieldBlendWidth", options.fieldBlendWidth);
@@ -266,7 +268,14 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     auto* field = useMesh || baked ? nullptr : (newField ? newField.get() : mpField.get());
     const bool hasLevels = field && field->hasLevels();
     const bool tabulated = field && field->tabulated();
-    if (tabulated) field->tabulated()->validateLattice(options.latticeSpacingInEll, options.kernelRadiusInEll);
+    if (!tabulated && !props.has("latticeMode")) options.latticeMode = 0;
+    FALCOR_CHECK(options.latticeMode <= 2 && (tabulated || !options.latticeMode),
+                 "latticeMode must be 0 (single), 1 (two-level) or 2 (gradient matched). Modes 1 and 2 require a .gpis field.");
+    FALCOR_CHECK(all(isfinite(options.latticeBaseEll)) && all(options.latticeBaseEll >= 0.f),
+                 "latticeBaseEll must contain two finite nonnegative lengths. Zero selects the object's minimum.");
+    if (tabulated)
+        field->tabulated()->validateLattice(options.latticeSpacingInEll, options.kernelRadiusInEll, options.latticeMode != 0,
+                                           options.latticeBaseEll);
     FALCOR_CHECK(!tabulated || (options.surfaceEnabled && !options.cloudEnabled), "A tabulated GPIS scene contains its own objects.");
     FALCOR_CHECK(!field || options.kernelMode != KernelMode::Spatial || hasLevels || tabulated,
                  "A spatial SDF kernel requires an SDF asset baked with fitted LODs.");
@@ -296,12 +305,12 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         FALCOR_CHECK(reach / spacing < 8388608., "Cloud lattice spacing exceeds float index precision.");
     }
     if (tabulated && options.tabulatedOctree) field->tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma);
-    if (!unified && !sdfLevel && !tabulated) updateStationaryWeights(options);
+    if ((!unified && !sdfLevel && !tabulated) || options.latticeMode) updateStationaryWeights(options);
     const bool spatialChanged = (sdfLevel && sdfLevel->hasSpatialFit()) != (mpSdfLevel && mpSdfLevel->hasSpatialFit()) ||
                                 (sdfLevel && sdfLevel->hasGradientMoments()) != (mpSdfLevel && mpSdfLevel->hasGradientMoments()) ||
                                 (newVolume && mpFixedVolume && newVolume->hasSpatialFit() != mpFixedVolume->hasSpatialFit());
     if (modeChanged || spatialChanged || tabulated != bool(mpField && mpField->tabulated()) ||
-        options.latticePairCapacity != mOptions.latticePairCapacity ||
+        options.latticeMode != mOptions.latticeMode || options.latticePairCapacity != mOptions.latticePairCapacity ||
         options.sdfSkyLighting != mOptions.sdfSkyLighting || options.sdfSunEnabled != mOptions.sdfSunEnabled ||
         options.sdfGroundEnabled != mOptions.sdfGroundEnabled ||
         options.sunriseSky != mOptions.sunriseSky || options.randomLatticePhase != mOptions.randomLatticePhase ||
@@ -467,10 +476,11 @@ void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap
 void LatticeGPISPass::updateStationaryWeights(const Options& options)
 {
     // Both modes share the shader layout. Keep a valid binding even when the first field has a varying kernel.
-    if (options.hasVaryingKernel() && mpStationaryWeights)
+    const bool placeholder = !options.latticeMode && options.hasVaryingKernel();
+    if (placeholder && mpStationaryWeights)
         return;
     const Options defaults;
-    const auto& kernel = options.hasVaryingKernel() ? defaults : options;
+    const auto& kernel = placeholder ? defaults : options;
     const float h = kernel.latticeSpacingInEll;
     const int radius = int(std::ceil(kernel.kernelRadiusInEll / h));
     if (h == mStationarySpacingInEll && radius == mStationaryRadius)
@@ -547,6 +557,8 @@ Properties LatticeGPISPass::getProperties() const
     props["amplitudeEnd"] = mOptions.amplitudeEnd;
     props["heightRange"] = mOptions.heightRange;
     props["latticeSpacingInEll"] = mOptions.latticeSpacingInEll;
+    props["latticeMode"] = mOptions.latticeMode;
+    props["latticeBaseEll"] = mOptions.latticeBaseEll;
     props["latticePairCapacity"] = mOptions.latticePairCapacity;
     props["kernelRadiusInEll"] = mOptions.kernelRadiusInEll;
     props["fieldBlendWidth"] = mOptions.fieldBlendWidth;
@@ -702,7 +714,11 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     {
         DefineList defines;
         if (mpClipmap || native || tabulated) defines.add("GPIS_MESH_CLIPMAP", "1");
-        if (tabulated) defines.add("GPIS_TABULATED", "1");
+        if (tabulated)
+        {
+            defines.add("GPIS_TABULATED", "1");
+            defines.add("GPIS_LATTICE_MODE", std::to_string(mOptions.latticeMode));
+        }
         if (mOptions.usesBakedMountain()) defines.add("GPIS_BAKED_MOUNTAIN", "1");
         if (bakedCloud) defines.add("GPIS_BAKED_CLOUD", "1");
         if (mpSdfLevel || tabulated) defines.add("GPIS_SDF_LOD", "1");
@@ -822,7 +838,9 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         cb["gDensityWorldScale"] = mOptions.cloudDensityWorldScale;
         mpDensityClipmap->bind(root["gDensity"]);
     }
-    if (!mOptions.usesUnifiedField() && !mpSdfLevel && !tabulated) root["gStationaryWeights"] = mpStationaryWeights;
+    if (mOptions.latticeMode) cb["gLatticeBaseEll"] = mOptions.latticeBaseEll;
+    if ((!mOptions.usesUnifiedField() && !mpSdfLevel && !tabulated) || mOptions.latticeMode)
+        root["gStationaryWeights"] = mpStationaryWeights;
     if (native) native->bind(root["gField"], mpSdfLevel && mOptions.sdfLOD == SdfLOD::MeanOnly, bakedCloud || mOptions.sdfDirectionalKernel);
     else if (mpClipmap) mpClipmap->bind(root["gField"]);
     else mpField->bind(root["gField"]);
@@ -1001,8 +1019,16 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         }
         changed |= widget.checkbox("Show primary albedo", options.sdfPrimaryAlbedo);
         changed |= widget.checkbox("Primary distance", options.sdfPrimaryDistance);
+        static const Gui::DropdownList modes = {{0, "Single level"}, {1, "Two levels (Tungsten)"}, {2, "Two levels (gradient matched)"}};
+        changed |= widget.dropdown("Lattice mode", modes, options.latticeMode);
+        widget.tooltip("Two independent stationary lattices per ray segment. Gradient matching targets local slope variance.");
         changed |= widget.var("Lattice spacing (in ell)", options.latticeSpacingInEll, .1f, 2.f, .05f);
-        changed |= editPairCapacity(options);
+        if (options.latticeMode)
+        {
+            changed |= widget.var("Base ell per object", options.latticeBaseEll, 0.f, std::numeric_limits<float>::max(), .001f);
+            widget.tooltip("Reference lengths for the 2.5x scale ladder. Zero uses the object's minimum ell.");
+        }
+        else changed |= editPairCapacity(options);
         changed |= widget.checkbox("Russian roulette", options.useRussianRoulette);
         if (changed)
         {

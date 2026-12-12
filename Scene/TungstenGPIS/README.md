@@ -30,7 +30,49 @@ python -B Scene/TungstenGPIS/Validate.py
 
 输出位于 `build/TungstenGPIS`。PNG 使用 Filmic，NumPy 文件保留线性 RGBA。添加 `--primary` 可以查看首碰颜色，Alpha 是覆盖率。验证脚本检查首碰覆盖率、黑白棋子的颜色、蒸汽和两座雕像的命中情况。
 
-## 每个场景的格点缓存
+## 格点模式
+
+四个场景均从单层模式启动。双层模式只适用于 `.gpis` 资产。在 Mogwai 的 GPIS 面板中选择 `Lattice mode`，或在加载对应的 `RenderGPIS.py` 后调用 `set_lattice_mode(1)`。把参数改为 2 可试用梯度方差匹配，改为 0 可回到单层。三个模式共用原始参数网格与八叉树，每段都用三次 Hermite 求交。
+
+| `latticeMode` | Mogwai 选项 | 格距与权重 |
+|---|---|---|
+| 0 | Single level | 每个物体用一个格距，默认为该物体最短相关长度的 0.5 倍。卷积核随局部相关长度变化。 |
+| 1 | Two levels (Tungsten) | 选取包围局部相关长度的两个独立平稳格点层，按长度线性插值，再将两个权重的平方和归一为 1。 |
+| 2 | Two levels (gradient matched) | 使用与模式 1 相同的两层，调整权重以近似匹配局部平稳核的梯度方差。 |
+
+双层模式的物理相关长度为 \(L_j=b\,2.5^j\)，层号 \(j\) 可取负数。每层的格距为 \(0.5L_j\)。两种双层模式沿用 Falcor 的默认 `kernelRadiusInEll=3`，每层支撑半径为 \(3L_j\)。模式 1 沿用 Tungsten 的混合权重，原项目双层模式的默认支撑半径与此不同。
+
+模式 2 以 \(w_0^2+w_1^2=1\) 和 \(w_0^2/L_j^2+w_1^2/L_{j+1}^2=1/\ell^2\) 为目标，其中 \(\ell\) 为采样位置的相关长度。靠近层边界时会平滑较小的权重，避免导数发散。格点离散、插值和空间变化的权重导数仍会影响实际梯度统计。
+
+场景脚本的 `LATTICE_BASE_ELL` 取自 Tungsten 的 `gaussian_process.covariance.cov.lengthScale`。它通过 `latticeBaseEll` 传给渲染器，两个分量按烘焙文件中的物体顺序分别指定 \(b\)。可以用 `Base ell per object` 调整，填 0 时使用该物体的最短相关长度。单物体场景只使用第一个分量。
+
+| 场景 | 第一个物体 | 第二个物体 |
+|---|---|---|
+| ChessSet | 黑棋 0.2 | 白棋 0.02 |
+| CoffeeMug | 杯子、碟子和蒸汽共用 0.025 | — |
+| DragonGPIS | 龙 1 | — |
+| Statue | Rhino 1 | Bressant 1 |
+
+在命令行可将同一视角的三档结果分别保存。默认输出名在模式 1、2 下会添加 `-lattice1`、`-lattice2`，使用 `--output` 时按指定文件名保存。
+
+```powershell
+python -B Scene/DragonGPIS/RenderGPIS.py --width 320 --samples 80 --lattice-mode 0
+python -B Scene/DragonGPIS/RenderGPIS.py --width 320 --samples 80 --lattice-mode 1
+python -B Scene/DragonGPIS/RenderGPIS.py --width 320 --samples 80 --lattice-mode 2
+```
+
+### 数值检查和性能对比
+
+```powershell
+python -B Scene/TungstenGPIS/ValidateTwoLevelBlend.py --gpu
+python -B Scene/TungstenGPIS/ValidateTwoLevel.py --width 320 --samples 10 --frames 8 --check-octree
+```
+
+第一条命令先用 CPU 检查权重、导数和局部平稳分量的梯度方差。加上 `--gpu` 会直接调用渲染器的 Slang 函数，检查反弹起点的条件场值与斜率、跨层连续性、非单调相关长度的首次跨层位置和常量边界。每条射线的两层共用一对起点观测量。沿射线经过任一层的格点、体素面或尺度分界时，都从该处重新拟合三次段。
+
+第二条命令在相同相机和种子下比较首碰覆盖率、光照和 GPIS 通道 GPU 耗时，结果写入 `build/TungstenGPIS/two-level/*.json`。测试重复切回单层并检查逐像素一致性。不同模式使用不同的随机场，应对比统计量。三种模式的核形状和首碰分布可能不同。增加 `--scene ChessSet` 可只测棋子场景。
+
+## 单层格点缓存
 
 各场景的 `RenderGPIS.py` 用 `PAIR_CAPACITY` 指定每条射线可复用的高斯系数对数。同一场景的多个物体共用容量设置，每条射线独立缓存系数。直接创建 `LatticeGPISPass` 时，属性 `latticePairCapacity` 默认是 16。
 
@@ -41,7 +83,7 @@ python -B Scene/TungstenGPIS/Validate.py
 | DragonGPIS | 64 | 32 KiB |
 | Statue | 32 | 16 KiB |
 
-Mogwai 中的 `Lattice cache (pairs)` 可选 16、32、64 对。第一次切换可能需要编译着色器，切换后重新累积图像。网格和八叉树可以继续复用。
+Mogwai 中的 `Lattice cache (pairs)` 可选 16、32、64 对。第一次切换可能需要编译着色器，切换后重新累积图像。网格和八叉树可以继续复用。双层模式无需调整 `latticePairCapacity`。
 
 格距和核支撑范围保持不变。当某个采样位置的核支撑超过容量时，该次求值重新生成全部所需系数。较大的缓存可以减少重复生成，也会占用更多共享内存。可用以下命令临时覆盖场景设置或测量三种容量。
 
@@ -71,9 +113,10 @@ python -B Scene/TungstenGPIS/ValidatePairCache.py --scene ChessSet --width 320 -
 python -B Scene/DragonGPIS/RenderGPIS.py --width 128 --samples 6 --no-octree --output build/TungstenGPIS/dragon-full.png
 python -B Scene/DragonGPIS/RenderGPIS.py --width 128 --samples 6 --octree-sigma 3 --output build/TungstenGPIS/dragon-tree.png
 python -B Scene/TungstenGPIS/ValidateOctree.py --width 128 --samples 6 --frames 9
+python -B Scene/TungstenGPIS/ValidateOctree.py --scene DragonGPIS --width 128 --samples 6 --frames 9 --lattice-mode 2
 ```
 
-`ValidateOctree.py` 对相同相机和随机种子逐帧比较命中遮罩、首碰距离、反照率和光照 RGB。它正序和反序各测一轮，报告 GPIS 通道的 GPU 耗时中位数，排除加载、建树、着色器编译和读回。结果在 `build/TungstenGPIS/octree/*.json`。可用 `--scene DragonGPIS` 单独测试。
+`ValidateOctree.py` 在指定的格点模式内切换八叉树，对相同相机和随机种子逐帧比较命中遮罩、首碰距离、反照率和光照 RGB。它正序和反序各测一轮，报告 GPIS 通道的 GPU 耗时中位数，排除加载、建树、着色器编译和读回。结果在 `build/TungstenGPIS/octree/*.json`。双层报告同样带有 `-lattice1` 或 `-lattice2` 后缀。
 
 ## 重新烘焙
 
@@ -93,5 +136,5 @@ python -B Scene/TungstenGPIS/Bake.py
 - 杯体均值源网格为 225 × 171 × 225，振幅源网格为 81 × 80 × 81。先分别按两份变换求值，再按 0.05 阈值缩放振幅和相关长度。保留覆盖蒸汽的完整介质包围盒。节点间三线性插值会平滑阈值边界。
 - Dragon 使用 `dragon.vdb` 中的活动细节和 `dragon-sdf.vdb` 的宽带数据。采样范围包含细节区及周围的宽带，裁掉较远的背景。采样间距处在细网格 0.001 和宽带网格 0.002 之间。
 - 每个对象的均值采用 FP16，振幅和相关长度采用 FP32。只沿一个轴变化的参数只存这一轴的节点，另外两轴在读取时广播。咖啡杯保存完整三维参数。每个节点装配后使用相同的三线性插值和空间导数。文件按连续 8 个 Z 切片分块压缩及上传，格式见 `Source/RenderPasses/LatticeGPIS/TabulatedGPISFormat.h`。
-- 每个独立介质使用自己的单层一维噪声序列，格距默认是该介质最短相关长度的 0.5 倍。射线在各自的包围盒内求交，返回最近的命中。每段保持三次 Hermite 求交。没有复现 Tungsten 的全局三维 realization 或双层噪声混合。
+- 每个独立介质沿射线生成自己的一维噪声序列。射线在各自的包围盒内求交，返回最近的命中。不同射线之间不共享全局三维随机场。
 - GPIS 使用原始相机的针孔近似、原环境贴图、近似方向光与简化地面，漫反射地面使用过滤后的环境光。材质采用 GGX 及近似金属反射率，雕像使用移植的砂岩和锈迹程序颜色。GPIS 通道不追踪 `.pyscene` 中的任意网格和局部光源。明亮小光源在有限样本数下仍有噪声。

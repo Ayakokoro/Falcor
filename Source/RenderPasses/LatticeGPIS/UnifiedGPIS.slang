@@ -1,4 +1,4 @@
-// One trilinear parameter field and one Gaussian coefficient sequence per flight.
+// One trilinear parameter field with an optional pair of stationary noise levels.
 // Decoded channels are mean, amplitude, correlation length (all world units), and cloud weight.
 struct UnifiedFieldSample
 {
@@ -103,6 +103,9 @@ UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
     return cell;
 }
 
+#if GPIS_LATTICE_MODE
+#include "TwoLevelLattice.slang"
+#else
 // Each thread owns a column in these rings. Specialize the allocation per pass
 // so smaller windows leave more group memory for concurrent workgroups.
 #ifndef GPIS_LATTICE_PAIR_CAPACITY
@@ -241,6 +244,8 @@ struct UnifiedFlight
     }
 };
 
+#endif
+
 // Find the leaf containing the current DDA cell, in integer units of the
 // active level. Its exit is capped at the next LOD boundary.
 float unifiedOctreeRegion(ClipRayGrid grid, out float regionEnd)
@@ -333,6 +338,15 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     if (!(limit > 0.f)) return false;
     origin += tNear * direction;
     conditioned = conditioned && tNear == 0.f;
+#if GPIS_LATTICE_MODE
+    TwoLevelFlight flight = {};
+    flight.level = -1000;
+    flight.seed = seed;
+    float anchor = CB.gLatticeBaseEll[objectIndex];
+    flight.baseEll = anchor > 0.f ? anchor : gField.objectParams[objectIndex].x;
+    int3 axes = gField.ellMask[objectIndex].xyz;
+    bool linearEll = axes.x + axes.y + axes.z >= -1;
+#else
     UnifiedFlight flight = {};
     flight.groupIndex = groupIndex;
     flight.cachedPairs = int2(0, -1);
@@ -344,6 +358,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     // octree jumps and level changes, including the partial piece at birth.
     flight.phase = (float(latticeHash(seed ^ 0xb5297a4du) >> 9) + 0.5f) / 8388608.f;
 #endif
+#endif
     ClipRayGrid grid = beginClipRayGrid(origin, direction, 0.f, limit, objectIndex);
     bool positiveOnLeft = !conditioned;
     float orientation = 1.f;
@@ -351,9 +366,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     bool useOctree = (GPIS_TABULATED != 0 || !GPIS_NATIVE_GRID) && fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
     float unknownEnd = 0.f;
     float birthEnd = conditioned ? 0.f : -1.f;
+#if !GPIS_LATTICE_MODE
     float cachedT = -1.f;
     float2 cachedParameters = 0.f;
     float4 cachedKernel = 0.f;
+#endif
     [loop] while (t < limit)
     {
         if (useOctree && t >= unknownEnd && t > birthEnd)
@@ -381,7 +398,15 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
         UnifiedFieldCell cell = loadUnifiedCell(grid);
         float nearest = min(edges.x, min(edges.y, edges.z));
         float cellEnd = min(nearest, grid.end);
+#if GPIS_LATTICE_MODE
+        // The varying-kernel bound does not apply to a mixture. Outside the
+        // octree only skip provably deterministic, same-sign cells.
+        float4 lo, hi;
+        cell.channelRange(lo, hi);
+        float side = hi.y > 0.f || (t == 0.f && conditioned) ? 0.f : (lo.x > 0.f ? 1.f : (hi.x < 0.f ? -1.f : 0.f));
+#else
         float side = (t == 0.f && conditioned) ? 0.f : flight.cellSign(cell, t, cellEnd);
+#endif
         if (side != 0.f)
         {
             if (t == 0.f) orientation = side;
@@ -394,6 +419,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
             float3 f = saturate(base + (t - grid.begin) * grid.indexDir);
             UnifiedFieldSample p = cell.evaluate(f);
             float2 left;
+#if !GPIS_LATTICE_MODE
             if (t == 0.f && conditioned)
             {
                 float outgoingSlope = dot(birthGradient, direction);
@@ -426,8 +452,57 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
 #ifdef GPIS_REFINE_DENSITY_ROOTS
             float subEnd = cellEnd;
 #endif
+#endif
             [loop] while (t < cellEnd)
             {
+#if GPIS_LATTICE_MODE
+                LatticeProfile a = p.rayProfile(grid.indexDir);
+                float ellSide = a.gradientY.y;
+                if (!linearEll && ellSide == 0.f && lo.z != hi.z)
+                {
+                    // At a stationary point on a level boundary, choose the
+                    // outgoing interval using the first nonzero Taylor term.
+                    float3 exitF = saturate(base + (cellEnd - grid.begin) * grid.indexDir);
+                    UnifiedFieldSample exitPoint = cell.evaluate(exitF);
+                    float delta = exitPoint.value.z - a.ell;
+                    float quadratic = 3.f * delta - (cellEnd - t) * exitPoint.rayDerivative(grid.indexDir).z;
+                    ellSide = quadratic != 0.f ? quadratic : delta;
+                }
+                TwoLevelBlend blend = twoLevelBlend(a.ell, flight.baseEll, ellSide);
+                float4 d = p.rayDerivative(grid.indexDir);
+                if (t == 0.f && conditioned)
+                {
+                    float slope = dot(birthGradient, direction);
+                    birthEnd = flight.condition(blend, a, float2(-p.value.x, slope - d.x));
+                    left = float2(0.f, slope);
+                    orientation = slope < 0.f ? -1.f : 1.f;
+                }
+                float end = min(cellEnd, flight.prepare(t, blend));
+                if (!(end > t)) return false;
+                if (t != 0.f || !conditioned)
+                {
+                    VaryingLatticeSample n = flight.noiseAt(t, a, blend);
+                    left = float2(p.value.x + n.value, d.x + n.slope);
+                    if (t == 0.f) orientation = left.x < 0.f ? -1.f : 1.f;
+                }
+                float3 g = saturate(base + (end - grid.begin) * grid.indexDir);
+                UnifiedFieldSample q = cell.evaluate(g);
+                float2 cut = float2(1.f, q.value.z);
+                if (lo.z < blend.ell.x || hi.z > blend.ell.y)
+                    cut = twoLevelScaleCut(a, q.rayProfile(grid.indexDir), end - t, blend.ell, linearEll);
+                if (cut.x < 1.f)
+                {
+                    // Snap ell at the cut so the next piece takes the outgoing
+                    // derivative. At sub-ULP cuts advance to the next float.
+                    float nextTime = asfloat(max(asuint(t) + 1u, 0x00800000u));
+                    end = min(end, max(nextTime, t + cut.x * (end - t)));
+                    g = saturate(base + (end - grid.begin) * grid.indexDir);
+                    q = cell.evaluate(g);
+                    q.value.z = cut.y;
+                }
+                TwoLevelBlend rb = twoLevelWeights(q.value.z, blend.level, blend.ell);
+                VaryingLatticeSample rightNoise = flight.noiseAt(end, q.rayProfile(grid.indexDir), rb);
+#else
                 float knotEnd = flight.knotTime(nextKnot);
                 float end = min(knotEnd, cellEnd);
 #ifdef GPIS_REFINE_DENSITY_ROOTS
@@ -439,6 +514,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                 float3 g = saturate(base + (end - grid.begin) * grid.indexDir);
                 UnifiedFieldSample q = cell.evaluate(g);
                 VaryingLatticeSample rightNoise = flight.noiseAt(end, q, grid.indexDir);
+#endif
                 float2 right = float2(q.value.x + rightNoise.value, q.rayDerivative(grid.indexDir).x + rightNoise.slope);
                 float width = end - t;
                 // Spatially varying kernel weights are nonlinear. Hermite interpolation
@@ -450,7 +526,12 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     float at = t + u * width;
                     float3 hitLocal = lerp(f, g, u);
                     UnifiedFieldSample h = cell.evaluate(hitLocal);
+#if GPIS_LATTICE_MODE
+                    TwoLevelBlend hb = twoLevelWeights(h.value.z, blend.level, blend.ell);
+                    VaryingLatticeSample n = flight.noiseAt(at, h.rayProfile(grid.indexDir), hb);
+#else
                     VaryingLatticeSample n = flight.noiseAt(at, h, grid.indexDir);
+#endif
 #ifdef GPIS_REFINE_DENSITY_ROOTS
                     // A steep vacuum fade can create a spurious crossing of the
                     // Hermite approximant. Check the actual sample on this same
@@ -481,7 +562,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     }
                     else
 #endif
+#if GPIS_LATTICE_MODE
+                        raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, flight.transverseSD(at, h.value.y, hb), seed);
+#else
                         raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.variance) / h.value.z, seed);
+#endif
                     hitGradient = dot(raw, raw) > 0.f ? raw : -direction;
 #if GPIS_BAKED_MATERIAL
                     // Reconstruct from the root's ray distance in grid coordinates for the material lookup.
@@ -498,6 +583,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     cloudWeight = saturate(h.value.w);
                     return true;
                 }
+#if GPIS_LATTICE_MODE
+                t = end;
+                f = g;
+                p = q;
+#else
                 if (end == cellEnd)
                 {
                     cachedT = end;
@@ -508,6 +598,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                 f = g;
                 left = right;
                 if (end == knotEnd) ++nextKnot;
+#endif
             }
         }
         if (t >= limit) break;

@@ -202,6 +202,17 @@ the mountain alone. It bakes one OpenVDB asset and accepts "fine",
 Scene/MountainCloud/ValidateMountainLOD.py compares these levels against the
 fine reference with paired ray samples.
 
+For tabulated .gpis fields, open RenderGPIS.py from Scene/ChessSet,
+Scene/CoffeeMug, Scene/DragonGPIS or Scene/Statue. In Mogwai use
+set_lattice_mode(0) for the default single lattice, set_lattice_mode(1)
+for Tungsten's two-level blend or set_lattice_mode(2) to target the local
+gradient variance. The same choices are available through --lattice-mode.
+The scene scripts supply latticeBaseEll from the original stationary length
+for each object. A zero component uses that object's minimum length. Both
+two-level modes use independent lattices at lengths L = base * 2.5^j,
+with default spacing 0.5 L and support radius 3 L per level. See
+Scene/TungstenGPIS/README.md for object order and validation commands.
+
 Live kernels default to latticeSpacingInEll=0.5 and kernelRadiusInEll=3.0.
 Native LOD assets default to a common spacing of 0.5 times the minimum
 correlation length across levels and axes. For cloudLODFile only, adjust

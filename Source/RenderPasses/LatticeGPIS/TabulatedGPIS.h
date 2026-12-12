@@ -11,7 +11,7 @@ public:
     void bind(const Falcor::ShaderVar& field) const;
     void prepareOctree(Falcor::ref<Falcor::Device> device, float band);
     uint32_t octreeNodeCount() const { return mpNodes ? mpNodes->getElementCount() : 0; }
-    void validateLattice(float spacingInEll, float radiusInEll) const;
+    void validateLattice(float spacingInEll, float radiusInEll, bool twoLevel, Falcor::float2 baseEll) const;
 
 private:
     struct Object

@@ -4,14 +4,11 @@ import argparse
 from pathlib import Path
 from runpy import run_path
 
-import falcor as f
-
-
 ROOT = Path(__file__).resolve().parents[2]
-make_graph = run_path(str(ROOT / "scripts" / "LatticeGPIS.py"))["render_graph_LatticeGPIS"]
 
 
-def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_albedo, ground_half_extent, pair_capacity=16):
+def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_albedo, ground_half_extent,
+           pair_capacity=16, lattice_base_ell=(0., 0.)):
     name = folder.name
     scene = folder / (name + ".pyscene")
     asset = folder / (name + ".gpis")
@@ -22,11 +19,14 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     def setup(graph, primary=False, **traversal):
         if not asset.is_file():
             raise FileNotFoundError(f"Missing {asset}. Run python Scene/TungstenGPIS/Bake.py --scene {name} from the Falcor root.")
+        make_graph = run_path(str(ROOT / "scripts" / "LatticeGPIS.py"))["render_graph_LatticeGPIS"]
         traversal.setdefault("latticePairCapacity", pair_capacity)
+        traversal.setdefault("latticeMode", 0)
         # GPIS traces the fields from the binary. The .pyscene supplies the camera
         # and HDR environment. Approximate the local emitters by one distant key.
         return make_graph(
             graph=graph, sdfFile=str(asset.resolve(strict=True)), sdfBSDF="ggx",
+            latticeBaseEll=lattice_base_ell, latticeSpacingInEll=0.5, kernelRadiusInEll=3.0,
             sdfUseSceneEnvMap=True, sdfSkyLighting=True, sdfSunEnabled=True,
             sdfSunDirection=f.float3(*sun_direction), sdfSunIrradiance=f.float3(*sun_irradiance),
             sdfSunSkyScale=1.0, sdfGroundEnabled=not primary,
@@ -36,14 +36,21 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         )
 
     if mogwai is not None:
+        import falcor as f
+
         mogwai.resizeFrameBuffer(*preview_size)
         graph = setup(f.RenderGraph(name))
         mogwai.addGraph(graph)
         mogwai.setActiveGraph(graph)
         mogwai.loadScene(str(scene))
-        return
 
-    import numpy as np
+        def set_lattice_mode(mode):
+            """Switch between single (0), Tungsten (1) and gradient variance matching (2)."""
+            if type(mode) is not int or mode not in (0, 1, 2):
+                raise ValueError("Expected lattice mode 0, 1 or 2.")
+            graph.get_pass("GPIS").set_properties({"latticeMode": mode})
+
+        return set_lattice_mode
 
     parser = argparse.ArgumentParser(description=f"Render {name} with LatticeGPISPass.")
     parser.add_argument("--width", type=int, help="Preview width. Defaults to 320 pixels on the longer side.")
@@ -51,8 +58,10 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     parser.add_argument("--samples", type=int, default=32, help="Samples per pixel.")
     parser.add_argument("--primary", action="store_true", help="Show first-hit albedo and save linear coverage in alpha.")
     parser.add_argument("--no-octree", action="store_true", help="Trace every cell without octree skipping.")
+    parser.add_argument("--lattice-mode", type=int, choices=(0, 1, 2), default=0,
+                        help="0 single lattice (default), 1 Tungsten blend, 2 gradient variance matching.")
     parser.add_argument("--pair-capacity", type=int, choices=(16, 32, 64), default=pair_capacity,
-                        help="Gaussian pairs cached per ray (scene default: %(default)s).")
+                        help="Gaussian pairs cached per ray in mode 0 (scene default %(default)s).")
     parser.add_argument("--octree-sigma", type=float, help="Statistical half-band for octree skipping in local sigma.")
     parser.add_argument("--output", type=Path, help="Output PNG file. Linear RGBA is saved next to it as NumPy data.")
     args = parser.parse_args()
@@ -62,13 +71,19 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     if min(width, height, args.samples) < 1:
         parser.error("Choose a positive width, height and sample count.")
     stem = name + ("-primary" if args.primary else "")
+    if args.lattice_mode:
+        stem += f"-lattice{args.lattice_mode}"
     output = args.output or ROOT / "build" / "TungstenGPIS" / (stem + ".png")
     if output.suffix.lower() != ".png":
         parser.error("Use a .png extension for --output.")
+    import falcor as f
+    import numpy as np
+
     output.parent.mkdir(parents=True, exist_ok=True)
     device = f.Device(type=f.DeviceType.D3D12)
     app = f.Testbed(width=width, height=height, create_window=False, device=device)
-    traversal = {"tabulatedOctree": not args.no_octree, "latticePairCapacity": args.pair_capacity}
+    traversal = {"tabulatedOctree": not args.no_octree, "latticePairCapacity": args.pair_capacity,
+                 "latticeMode": args.lattice_mode}
     if args.octree_sigma is not None:
         traversal["tabulatedOctreeSigma"] = args.octree_sigma
     graph = setup(app.create_render_graph(name), args.primary, **traversal)
@@ -85,5 +100,5 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     preview = graph.get_output("Filmic.dst").to_numpy().reshape(height, width, 4)
     write_png = run_path(str(ROOT / "Scene" / "MountainCloud" / "RenderSunrise.py"))["write_png"]
     write_png(output, preview)
-    print(f"{output} ({width} x {height}, {args.samples} spp)", flush=True)
+    print(f"{output} ({width} x {height}, {args.samples} spp, lattice mode {args.lattice_mode})", flush=True)
 

@@ -95,14 +95,18 @@ def benchmark(app, gp, primary, frames):
     return {"off_ms": off, "on_ms": on, "speedup": off / on, "frames_per_mode": len(records[False])}
 
 
-def create_pass(graph, folder, name):
+def create_pass(graph, folder, name, lattice_mode=0):
     import falcor as f
 
     asset = (folder / f"{name}.gpis").resolve(strict=True)
     _, sun, rgb, ground, extent = SCENES[name]
-    capacity = run_path(str(folder / "RenderGPIS.py"))["PAIR_CAPACITY"]
+    scene = run_path(str(folder / "RenderGPIS.py"))
+    capacity = scene["PAIR_CAPACITY"]
+    base_ell = scene["LATTICE_BASE_ELL"]
     gp = graph.create_pass("GPIS", "LatticeGPISPass", {
         "latticePairCapacity": capacity,
+        "latticeMode": lattice_mode, "latticeBaseEll": base_ell,
+        "latticeSpacingInEll": .5, "kernelRadiusInEll": 3.,
         "sdfFile": str(asset), "sdfBSDF": "ggx", "sdfUseSceneEnvMap": True,
         "sdfSkyLighting": True, "sdfSunEnabled": True, "sdfSunDirection": f.float3(*sun),
         "sdfSunIrradiance": f.float3(*rgb), "sdfSunSkyScale": 1.,
@@ -111,17 +115,19 @@ def create_pass(graph, folder, name):
     })
     if gp.properties.get("latticePairCapacity") != capacity:
         raise RuntimeError(f"Expected {name} to use {capacity} cached pairs.")
+    if gp.properties.get("latticeMode") != lattice_mode or not np.allclose(gp.properties["latticeBaseEll"], base_ell):
+        raise RuntimeError(f"Expected {name} lattice mode {lattice_mode} with base lengths {base_ell}.")
     return gp
 
 
-def validate(name, width, samples, frames):
+def validate(name, width, samples, frames, lattice_mode=0):
     import falcor as f
 
     folder = ROOT / "Scene" / name
     height = max(1, round(width / SCENES[name][0]))
     app = f.Testbed(width=width, height=height, create_window=False, device=f.Device(type=f.DeviceType.D3D12))
     graph = app.create_render_graph(name)
-    gp = create_pass(graph, folder, name)
+    gp = create_pass(graph, folder, name, lattice_mode)
     if not gp.properties.get("tabulatedOctree"):
         raise RuntimeError("Expected tabulatedOctree to be enabled by default.")
     band = gp.properties.get("tabulatedOctreeSigma")
@@ -133,6 +139,8 @@ def validate(name, width, samples, frames):
     app.scene.camera.aspectRatio = width / height
     app.frame()  # Initialize the scene before resetting to the paired seed.
     result = dict(scene=name, width=width, height=height, samples=samples, seed=SEED, tabulatedOctreeSigma=band,
+                  latticeMode=lattice_mode, latticeBaseEll=gp.properties["latticeBaseEll"],
+                  latticeSpacingInEll=gp.properties["latticeSpacingInEll"], kernelRadiusInEll=gp.properties["kernelRadiusInEll"],
                   latticePairCapacity=gp.properties["latticePairCapacity"])
     for mode in ("primary", "lit"):
         primary = mode == "primary"
@@ -143,12 +151,15 @@ def validate(name, width, samples, frames):
         result[mode]["gpu"] = benchmark(app, gp, primary, frames)
         print(name, mode, result[mode], flush=True)
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / f"{name}.json").write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+    stem = name + (f"-lattice{lattice_mode}" if lattice_mode else "")
+    (OUT / f"{stem}.json").write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scene", choices=SCENES, action="append", help="Repeat to select multiple scenes. Default is all four.")
+    parser.add_argument("--lattice-mode", type=int, choices=(0, 1, 2), default=0,
+                        help="Compare octree off/on in mode 0 (single), 1 (Tungsten) or 2 (gradient variance matching).")
     parser.add_argument("--width", type=int, default=96, help="Keep each scene's camera aspect ratio.")
     parser.add_argument("--samples", type=int, default=4, help="Paired frames for pixel comparisons.")
     parser.add_argument("--frames", type=int, default=9, help="Timed frames per mode in each of two rounds.")
@@ -157,9 +168,10 @@ if __name__ == "__main__":
         parser.error("Width, samples and frames must be positive.")
     scenes = args.scene or list(SCENES)
     if len(scenes) == 1:
-        validate(scenes[0], args.width, args.samples, args.frames)
+        validate(scenes[0], args.width, args.samples, args.frames, args.lattice_mode)
     else:
         # Release all D3D12 resources between the large assets.
         for name in scenes:
             subprocess.run([sys.executable, "-B", __file__, "--scene", name, "--width", str(args.width),
-                            "--samples", str(args.samples), "--frames", str(args.frames)], check=True)
+                            "--samples", str(args.samples), "--frames", str(args.frames),
+                            "--lattice-mode", str(args.lattice_mode)], check=True)

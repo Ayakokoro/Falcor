@@ -37,6 +37,8 @@ add_library(GPISDensityStorage STATIC
     LatticeNoise.slang
     Intersection.slang
     UnifiedGPIS.slang
+    TwoLevelBlend.slang
+    TwoLevelLattice.slang
     DensityFirst.slang
     DensityLighting.slang
 )

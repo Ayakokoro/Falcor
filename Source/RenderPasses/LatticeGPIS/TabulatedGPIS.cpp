@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -155,16 +156,26 @@ TabulatedGPIS::TabulatedGPIS(ref<Device> device, const std::filesystem::path& pa
     FALCOR_CHECK(input.peek() == std::char_traits<char>::eof() && !input.bad(), "Unexpected trailing data in '{}'.", path);
 }
 
-void TabulatedGPIS::validateLattice(float spacingInEll, float radiusInEll) const
+void TabulatedGPIS::validateLattice(float spacingInEll, float radiusInEll, bool twoLevel, float2 baseEll) const
 {
     FALCOR_CHECK(spacingInEll > 0.f && radiusInEll > spacingInEll, "Invalid tabulated field noise spacing or support.");
+    if (twoLevel)
+        FALCOR_CHECK(std::ceil(radiusInEll / spacingInEll) <= 32768.f, "Two-level stationary stencil exceeds 32768 intervals.");
     for (uint32_t i = 0; i < mHeader.objectCount; ++i)
     {
         const auto& h = mObjects[i].header;
         const auto* n = h.size[0];
         const double reach = std::hypot(double(n[0]-1), double(n[1]-1), double(n[2]-1)) * h.voxelWidth +
                              double(radiusInEll) * h.maxEll;
-        const float spacing = spacingInEll * h.minEll;
+        // The lower stationary level can be up to 2.5 times finer than the requested length.
+        const float spacing = spacingInEll * h.minEll / (twoLevel ? 2.5f : 1.f);
+        if (twoLevel)
+        {
+            const float base = baseEll[i] > 0.f ? baseEll[i] : h.minEll;
+            FALCOR_CHECK(h.minEll / base >= 2.5f * std::numeric_limits<float>::min() &&
+                         std::isfinite(2.5f * (h.maxEll / base)) && std::isfinite(2.5f * h.maxEll * radiusInEll),
+                         "Tabulated GPIS object {} has an unrepresentable two-level length range.", i);
+        }
         FALCOR_CHECK(spacing > 0.f && std::isfinite(spacing) && reach / spacing < 8388608.,
                      "Tabulated GPIS object {} exceeds float lattice index precision.", i);
     }

@@ -1,3 +1,6 @@
+#ifndef GPIS_LATTICE_MODE
+#define GPIS_LATTICE_MODE 0
+#endif
 #ifndef GPIS_UNIFIED_FIELD
 #define GPIS_UNIFIED_FIELD 0
 #endif
@@ -80,6 +83,9 @@ struct PassParameters
     float gAmplitudeEnd;
     float2 gHeightRange;
     float gLatticeSpacingInEll;
+#if GPIS_LATTICE_MODE
+    float2 gLatticeBaseEll;
+#endif
     float gKernelRadiusInEll;
     uint gUseRussianRoulette;
     uint gRussianRouletteStartBounce;
@@ -248,7 +254,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 
 #if GPIS_UNIFIED_FIELD
 #if GPIS_TABULATED
-    float spacing = CB.gLatticeSpacingInEll; // Scaled by each independent medium's minimum length.
+    float spacing = CB.gLatticeSpacingInEll; // Scaled by each object's minimum ell or by each stationary level.
 #elif GPIS_NATIVE_GRID
     float spacing = CB.gBakedLatticeSpacing;
 #else

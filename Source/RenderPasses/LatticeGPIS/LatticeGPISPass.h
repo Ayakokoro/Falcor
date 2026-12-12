@@ -86,6 +86,8 @@ private:
         float amplitudeEnd = 0.0016f;
         float2 heightRange = {0.f, 0.6f};
         float latticeSpacingInEll = 0.5f;
+        uint32_t latticeMode = 0; // Tabulated fields: 0 varying, 1 two-level, 2 gradient-matched two-level.
+        float2 latticeBaseEll = float2(0.f); // Per object, zero selects the field's minimum length.
         uint32_t latticePairCapacity = 16; // Gaussian pairs per ray in the unified field shader.
         float kernelRadiusInEll = 3.f;
         float fieldBlendWidth = 0.04f;
