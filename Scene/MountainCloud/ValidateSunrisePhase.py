@@ -23,14 +23,19 @@ ROIS = {
 LUMA = np.array([.2126, .7152, .0722])
 
 
-def render(samples, output=OUT, modes=MODES):
+def bake_unfiltered_cloud(output=OUT):
     # Change only the density prefilter. All modes use the same VDB within a group.
+    output.mkdir(parents=True, exist_ok=True)
     layout = json.loads((SCENE / "SunriseClouds.json").read_text(encoding="utf-8"))
     layout["filterSigma"] = 0.
     layout["credit"] = layout["credit"].replace("composited and filtered", "composited")
     (output / "raw.json").write_text(json.dumps(layout, indent=2), encoding="utf-8")
     subprocess.run([BUILD / "windows-vs2022/bin/Release/CloudLayoutBake.exe",
                     ASSETS / "assets/wdas_cloud_quarter.vdb", output / "raw.json", output / "raw.vdb"], check=True)
+
+
+def render(samples, output=OUT, modes=MODES):
+    bake_unfiltered_cloud(output)
     for prefix, cloud in [("", ASSETS / "SunriseClouds.vdb"), ("raw-", output / "raw.vdb")]:
         for mode, flags in modes.items():
             name = prefix + mode

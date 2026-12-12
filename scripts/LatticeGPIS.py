@@ -234,23 +234,42 @@ The reference nonstationary preset can be selected in the Mogwai console:
 from falcor import *
 
 
-def render_graph_LatticeGPIS(graph=None, renderer="LatticeGPISPass", **field_and_kernel):
+def render_graph_LatticeGPIS(graph=None, renderer="LatticeGPISPass", denoise="off", denoise_options=None, **field_and_kernel):
+    """Use denoise='guided' for first-hit statistics or 'plain' for the color-only filter.
+
+    GPISDenoisePass accumulates samples internally. Denoise.raw exposes the
+    unfiltered mean of the same samples. Denoise.output feeds the tone mapper.
+    """
+    if denoise not in ("off", "plain", "guided"):
+        raise ValueError("Expected denoise='off', 'plain' or 'guided'.")
+    if denoise != "off" and renderer != "LatticeGPISPass":
+        raise ValueError("GPIS denoising requires first-hit outputs from LatticeGPISPass.")
     if graph is None:
         graph = RenderGraph("LatticeGPIS")
     field_and_kernel.setdefault("seed", 20261024)
     graph.create_pass("GPIS", renderer, field_and_kernel)
-    graph.create_pass("Accumulate", "AccumulatePass", {"precisionMode": "Single"})
+    if denoise == "off":
+        graph.create_pass("Accumulate", "AccumulatePass", {"precisionMode": "Single"})
+        graph.add_edge("GPIS.color", "Accumulate.input")
+        hdr_output = "Accumulate.output"
+    else:
+        options = dict(denoise_options or {})
+        options["mode"] = denoise
+        graph.create_pass("Denoise", "GPISDenoisePass", options)
+        for channel in ("color", "normalDepth", "albedoRoughness", "hitInfo"):
+            graph.add_edge("GPIS." + channel, "Denoise." + channel)
+        hdr_output = "Denoise.output"
     graph.create_pass("Filmic", "ToneMapper", {
         "operator": "HejiHableAlu",
         "autoExposure": False,
         "useSceneMetadata": False,
         "outputFormat": "RGBA8UnormSrgb",
     })
-    graph.add_edge("GPIS.color", "Accumulate.input")
-    graph.add_edge("Accumulate.output", "Filmic.src")
+    graph.add_edge(hdr_output, "Filmic.src")
     graph.mark_output("Filmic.dst")
     return graph
 
 
 if "m" in globals():
-    m.addGraph(render_graph_LatticeGPIS())
+    import os
+    m.addGraph(render_graph_LatticeGPIS(denoise=os.getenv("FALCOR_GPIS_DENOISE", "off")))

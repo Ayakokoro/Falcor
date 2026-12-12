@@ -600,12 +600,23 @@ RenderPassReflection LatticeGPISPass::reflect(const CompileData& compileData)
         .texture2D()
         .format(ResourceFormat::RGBA32Float)
         .bindFlags(ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource);
+    const auto guide = [&](const char* name, const char* description, ResourceFormat format)
+    {
+        r.addOutput(name, description)
+            .flags(RenderPassReflection::Field::Flags::Optional).texture2D().format(format)
+            .bindFlags(ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource);
+    };
+    guide("normalDepth", "First-hit world normal and ray distance including ground, -1 on miss", ResourceFormat::RGBA32Float);
+    guide("albedoRoughness", "First-hit linear albedo and roughness", ResourceFormat::RGBA32Float);
+    guide("hitInfo", "GPIS hit, cloud weight, metallic, diagnostic view flag", ResourceFormat::RGBA16Float);
     return r;
 }
 
 void LatticeGPISPass::compile(RenderContext* context, const CompileData& compileData)
 {
     mpCamera->setAspectRatio(float(compileData.defaultTexDims.x) / float(compileData.defaultTexDims.y));
+    // Re-specialize for the optional guides connected in this graph.
+    mpTrace = nullptr;
     mReset = true;
 }
 
@@ -667,6 +678,9 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     }
     const auto& camera = (mpScene ? mpScene->getCamera() : mpCamera)->getData();
     auto output = renderData.getTexture("color");
+    const auto normalDepth = renderData.getTexture("normalDepth");
+    const auto albedoRoughness = renderData.getTexture("albedoRoughness");
+    const auto hitInfo = renderData.getTexture("hitInfo");
     uint2 dims(output->getWidth(), output->getHeight());
     if (mpSdfLevel && mOptions.sdfLOD == SdfLOD::Auto)
     {
@@ -715,6 +729,9 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (!mpTrace)
     {
         DefineList defines;
+        if (normalDepth) defines.add("GPIS_WRITE_NORMAL_DEPTH", "1");
+        if (albedoRoughness) defines.add("GPIS_WRITE_ALBEDO_ROUGHNESS", "1");
+        if (hitInfo) defines.add("GPIS_WRITE_HIT_INFO", "1");
         if (mpClipmap || native || tabulated) defines.add("GPIS_MESH_CLIPMAP", "1");
         if (tabulated)
         {
@@ -856,6 +873,9 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         root["gMeshSampler"] = mpMeshSampler;
     }
     root["gOutput"] = output;
+    if (normalDepth) root["gNormalDepth"] = normalDepth;
+    if (albedoRoughness) root["gAlbedoRoughness"] = albedoRoughness;
+    if (hitInfo) root["gHitInfo"] = hitInfo;
     mpTrace->execute(context, uint3(dims, 1));
     ++mFrameIndex;
 }

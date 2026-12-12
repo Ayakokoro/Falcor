@@ -36,10 +36,11 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         )
 
     if mogwai is not None:
+        import os
         import falcor as f
 
         mogwai.resizeFrameBuffer(*preview_size)
-        graph = setup(f.RenderGraph(name))
+        graph = setup(f.RenderGraph(name), denoise=os.getenv("FALCOR_GPIS_DENOISE", "off"))
         mogwai.addGraph(graph)
         mogwai.setActiveGraph(graph)
         mogwai.loadScene(str(scene))
@@ -57,6 +58,8 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     parser.add_argument("--height", type=int, help="Defaults to the width divided by the source aspect ratio.")
     parser.add_argument("--samples", type=int, default=32, help="Samples per pixel.")
     parser.add_argument("--primary", action="store_true", help="Show first-hit albedo and save linear coverage in alpha.")
+    parser.add_argument("--denoise", choices=("off", "plain", "guided"), default="off",
+                        help="Filter HDR radiance before tone mapping and also save the unfiltered .raw.npy. Primary views bypass filtering.")
     parser.add_argument("--no-octree", action="store_true", help="Trace every cell without octree skipping.")
     parser.add_argument("--lattice-mode", type=int, choices=(0, 1, 2), default=0,
                         help="0 single lattice (default), 1 Tungsten blend, 2 gradient variance matching.")
@@ -85,6 +88,8 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         parser.error("--lod-method requires --lod 1 through 4.")
     if args.lattice_mode:
         stem += f"-lattice{args.lattice_mode}"
+    if args.denoise != "off":
+        stem += f"-denoise-{args.denoise}"
     output = args.output or ROOT / "build" / "TungstenGPIS" / (stem + ".png")
     if output.suffix.lower() != ".png":
         parser.error("Use a .png extension for --output.")
@@ -98,17 +103,25 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
                  "latticeMode": args.lattice_mode}
     if args.octree_sigma is not None:
         traversal["tabulatedOctreeSigma"] = args.octree_sigma
-    graph = setup(app.create_render_graph(name), args.primary, **traversal)
-    graph.mark_output("Accumulate.output")
+    graph = setup(app.create_render_graph(name), args.primary, denoise=args.denoise, **traversal)
+    hdr_output = "Accumulate.output" if args.denoise == "off" else "Denoise.output"
+    graph.mark_output(hdr_output)
+    if args.denoise != "off":
+        graph.mark_output("Denoise.raw")
     app.render_graph = graph
     app.load_scene(scene)
     app.scene.camera.aspectRatio = width / height
     for _ in range(args.samples):
         app.frame()
-    rgba = graph.get_output("Accumulate.output").to_numpy().reshape(height, width, 4)
+    rgba = graph.get_output(hdr_output).to_numpy().reshape(height, width, 4)
     if not np.isfinite(rgba).all():
         raise RuntimeError(f"{name} produced non-finite pixel values.")
     np.save(output.with_suffix(".npy"), rgba)
+    if args.denoise != "off":
+        raw = graph.get_output("Denoise.raw").to_numpy().reshape(height, width, 4)
+        if not np.isfinite(raw).all():
+            raise RuntimeError(f"{name} produced non-finite raw radiance.")
+        np.save(output.with_suffix(".raw.npy"), raw)
     preview = graph.get_output("Filmic.dst").to_numpy().reshape(height, width, 4)
     write_png = run_path(str(ROOT / "Scene" / "MountainCloud" / "RenderSunrise.py"))["write_png"]
     write_png(output, preview)

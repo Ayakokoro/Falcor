@@ -2,6 +2,8 @@
 
 在 Mogwai 中打开 [RenderSunrise.py](RenderSunrise.py)，以 16∶9 查看完整构图。[Sunrise.pyscene](Sunrise.pyscene) 只提供相机，LatticeGPISPass 自行加载山体和云。Falcor 提示场景没有网格并创建占位网格属于预期行为。
 
+静态视角可用 `--denoise guided --linear` 保存低采样滤波图和同一批路径的原始均值。详见 [GPIS 降噪与对照实验](../TungstenGPIS/README.md#静态视角降噪)。
+
 ## 准备资产
 
 在仓库根目录执行。示例沿用已配置的 Windows Release 构建，生成山体需要 NumPy 和 SciPy。云资产来自 [Walt Disney Animation Studios](https://media.disneyanimation.com/uploads/production/data_set_asset/1/asset/Cloud_Readme.pdf)，下载和分发说明见[资产署名](SunriseCredits.md)。

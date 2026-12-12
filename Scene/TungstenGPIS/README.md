@@ -30,6 +30,44 @@ python -B Scene/TungstenGPIS/Validate.py
 
 输出位于 `build/TungstenGPIS`。PNG 使用 Filmic，NumPy 文件保留线性 RGBA。添加 `--primary` 可以查看首碰颜色，Alpha 是覆盖率。验证脚本检查首碰覆盖率、黑白棋子的颜色、蒸汽和两座雕像的命中情况。
 
+## 静态视角降噪
+
+沿用上面的 PowerShell 环境。默认 `--denoise off` 保留原来的累积管线。使用 `guided` 开启首碰统计引导，`plain` 只用亮度和方差做对照。两者都使用 [GPISDenoisePass](../../Source/RenderPasses/GPISDenoisePass)，在色调映射前累积和滤波。Tungsten 的四个入口和日出场景都支持这三个选项。
+
+```powershell
+./tools/.packman/cmake/bin/cmake.exe --build build/windows-vs2022 --config Release --target LatticeGPISPass GPISDenoisePass
+python -B Scene/ChessSet/RenderGPIS.py --width 512 --lattice-mode 2 --samples 4 --denoise guided
+python -B Scene/MountainCloud/RenderSunrise.py --width 512 --height 288 --samples 4 --denoise guided --linear
+```
+
+在 Mogwai 启动前设置 `$env:FALCOR_GPIS_DENOISE="guided"`，再加载对应的 `RenderGPIS.py`、`RenderSunrise.py` 或 `scripts/LatticeGPIS.py`。恢复原管线可设置为 `"off"` 后重启。使用图工厂时可直接传入 `denoise="guided", denoise_options={"iterations": 4, "strength": 1.0, "luminanceSigma": 2.5}`。
+
+开启后，`GPIS.color` 和三个可选的首碰输出直接接到 `Denoise`。每帧每像素输入一条路径，无须额外追踪或串联 AccumulatePass。`Denoise.raw` 是未滤波的线性均值，`Denoise.output` 是滤波后的结果，只有后者送入 Filmic。Tungsten 入口同时保存 `.raw.npy` 和 `.npy`，日出入口加 `--linear` 保存这两份数据。首碰和体素诊断视图跳过滤波，Alpha 保留原始均值。
+
+滤波器统计 GPIS、地面及天空的命中比例，按 GPIS 命中计算深度均值、深度方差、平均法线和云权重，并按所有有限命中计算反照率、粗糙度和金属度均值。云权重来自首碰处的材质混合。低样本下会降低对随机首碰的信任。相机移动、场景变化、分辨率变化或 GPIS 发出刷新信号时清空历史。当前没有运动重投影。更改重建参数只影响显示，不把滤波结果写回历史。
+
+| 参数 | 默认 | 作用 |
+|---|---|---|
+| `iterations` | 4 | 1 到 5 层 À-Trous，每层使用 3×3 邻域，默认步长为 1、2、4、8 像素。 |
+| `strength` | 1 | 线性混合系数。0 输出原始均值，1 输出完整滤波结果。 |
+| `luminanceSigma` | 2.5 | 亮度差相对噪声的容许范围，取值 0.1 到 10。越大越容易跨亮度边缘混合。 |
+
+### 与高采样参考图比较
+
+准备 ChessSet、DragonGPIS 和[日出场景资产](../MountainCloud/Sunrise.md#准备资产)。日出测试复用 `build/sunrise/phase/raw.vdb`。若文件缺失，脚本调用 CloudLayoutBake 生成未预滤波的云布局。
+
+```powershell
+python -B Scene/TungstenGPIS/TestDenoise.py
+foreach ($scene in "ChessSet","DragonGPIS","SunriseDefault","Sunrise") {
+    python -B Scene/TungstenGPIS/ValidateDenoise.py --scene $scene
+}
+python -B Scene/TungstenGPIS/DenoiseReport.py
+```
+
+两个 .gpis 场景用原始分辨率、格点模式 2、格距系数 0.5 和 3σ 八叉树。两组日出测试均先插值密度、精化交点，并在采样前完成 clipmap。SunriseDefault 的云相关长度为 0.052，格距系数为 0.5。Sunrise 匹配此前短相关长度实验，云相关长度为 0.0065，世界格距为 0.0025。只在这个短相关长度测试中可以加 `--reuse-sunrise`，脚本核对参数、首帧均值和参考均值后复用已有的 1024 spp 数据。单独重跑参考或低采样可用 `--reference-only` 或 `--low-only`。
+
+打开 `build/TungstenGPIS/denoise/report.html` 可切换 1、4、16、32 spp，查看绝对误差并同步放大。原图和两种滤波共用低采样路径，参考图是同一 GPIS 场景用独立种子累积的 1024 spp 原图。它仍含有限采样误差。报告按固定 Reinhard 映射和 1/2.2 次幂计算 PSNR、MAE，同时在 `metrics.csv` 保存线性 HDR RMSE、各通道偏差、云团窗口的 PSNR 以及 GPU 分项耗时。测量在图像读回结束后进行，预热 5 帧后取 8 帧中位数。滤波耗时只包括独立的降噪 Pass。
+
 ## 格点模式
 
 四个场景均从单层模式启动。双层模式只适用于 `.gpis` 资产。在 Mogwai 的 GPIS 面板中选择 `Lattice mode`，或在加载对应的 `RenderGPIS.py` 后调用 `set_lattice_mode(1)`。把参数改为 2 可试用梯度方差匹配，改为 0 可回到单层。三个模式共用原始参数网格与八叉树，每段都用三次 Hermite 求交。

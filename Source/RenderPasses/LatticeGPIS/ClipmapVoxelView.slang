@@ -116,6 +116,7 @@ float3 clipmapVoxelView(float3 origin, float3 direction, float rayLength)
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= CB.gFrameDim)) return;
+    writeEmptyGuides(id.xy);
     float2 ndc = ((float2(id.xy) + 0.5f) / float2(CB.gFrameDim)) * 2.f - 1.f;
     float3 ray = CB.gCameraW + ndc.x * CB.gCameraU - ndc.y * CB.gCameraV;
     float rayLength = length(ray);

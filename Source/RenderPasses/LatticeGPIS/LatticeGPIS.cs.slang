@@ -67,6 +67,15 @@ float3 sampleGPISDiffuse(float3 normal, uint key)
 #endif
 
 RWTexture2D<float4> gOutput;
+#ifdef GPIS_WRITE_NORMAL_DEPTH
+RWTexture2D<float4> gNormalDepth;
+#endif
+#ifdef GPIS_WRITE_ALBEDO_ROUGHNESS
+RWTexture2D<float4> gAlbedoRoughness;
+#endif
+#ifdef GPIS_WRITE_HIT_INFO
+RWTexture2D<float4> gHitInfo;
+#endif
 
 struct PassParameters
 {
@@ -132,6 +141,28 @@ struct PassParameters
 #endif
 };
 uniform PassParameters CB;
+
+// These observations belong to the camera flight of the actual lighting sample.
+// An explicit ground hit has valid geometry but contributes no GPIS coverage.
+void writePrimaryGuides(uint2 pixel, float3 normal, float distance, float3 albedo, float2 rm, bool groundHit, float cloudWeight)
+{
+#ifdef GPIS_WRITE_NORMAL_DEPTH
+    gNormalDepth[pixel] = float4(normal, distance);
+#endif
+#ifdef GPIS_WRITE_ALBEDO_ROUGHNESS
+    gAlbedoRoughness[pixel] = float4(albedo, rm.x);
+#endif
+#ifdef GPIS_WRITE_HIT_INFO
+    bool debugView = GPIS_VISUALIZE_CLIPMAP != 0 || CB.gPrimaryNormals != 0u || CB.gSdfPrimaryAlbedo != 0u;
+    bool fieldHit = distance >= 0.f && !groundHit;
+    gHitInfo[pixel] = float4(fieldHit ? 1.f : 0.f, fieldHit ? cloudWeight : 0.f, rm.y, debugView ? 1.f : 0.f);
+#endif
+}
+
+void writeEmptyGuides(uint2 pixel)
+{
+    writePrimaryGuides(pixel, float3(0.f), -1.f, float3(0.f), float2(0.f), false, 0.f);
+}
 
 bool clipBox(float3 origin, float3 direction, float3 lower, float3 upper, inout float2 span)
 {
@@ -320,9 +351,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         float planeT = CB.gSdfPrimaryAlbedo == 0u ? groundDistance(origin, direction) : -1.f;
         if (planeT > 0.f) span.y = min(span.y, planeT);
 #endif
-#if GPIS_UNIFIED_FIELD
         float cloudWeight = 0.f;
-#endif
 #if GPIS_BAKED_MATERIAL
         SdfMaterialHit materialHit = {};
 #endif
@@ -376,9 +405,14 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
             else cloudHit = false;
         }
         previousWasCloud = cloudHit;
+        cloudWeight = cloudHit ? 1.f : 0.f;
+#elif GPIS_NATIVE_GRID
+        // Fixed assets are standalone. Only spatial clipmaps carry a mixture weight.
+        cloudWeight = GPIS_BAKED_CLOUD != 0 ? 1.f : 0.f;
 #endif
         if (CB.gPrimaryNormals != 0u)
         {
+            writeEmptyGuides(pixel);
             float n2 = dot(gradient, gradient);
             float3 n = n2 > 0.f ? gradient * rsqrt(n2) : -direction;
             // Nonnegative world arclength denotes a hit; -1 keeps zero-distance hits distinct from misses.
@@ -397,6 +431,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
         if (!hit)
         {
+            if (bounce == 0) writeEmptyGuides(pixel);
             if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.f, 0.f, 0.f, CB.gSdfPrimaryDistance != 0u ? -1.f : 0.f); return; }
 #if GPIS_SUNRISE_SKY
             if (bounce == 0) light = sunriseBackground(direction);
@@ -419,7 +454,11 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
 #endif
         float n2 = dot(gradient, gradient);
-        if (!(n2 > 0.f) && CB.gSdfPrimaryAlbedo == 0u) break;
+        if (!(n2 > 0.f) && CB.gSdfPrimaryAlbedo == 0u)
+        {
+            if (bounce == 0) writePrimaryGuides(pixel, -direction, distance, float3(0.f), float2(1.f, 0.f), groundHit, cloudWeight);
+            break;
+        }
         float3 normal = n2 > 0.f ? gradient * rsqrt(n2) : -direction;
         if (dot(normal, direction) > 0.f) normal = -normal;
 #if GPIS_TEXTURED_MESH
@@ -435,6 +474,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         if (cloudHit)
 #endif
         {
+            if (bounce == 0) writePrimaryGuides(pixel, normal, distance, CB.gCloudColor, float2(1.f, 0.f), groundHit, cloudWeight);
             if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(CB.gCloudColor, hitAlpha); return; }
             throughput *= CB.gCloudColor;
             direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0xc2b2ae35u));
@@ -466,13 +506,18 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #else
         float3 albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u, flightSeed, rm);
 #endif
-        if (CB.gSdfPrimaryRM != 0u) { gOutput[pixel] = float4(rm, 0.f, hitAlpha); return; }
 #elif GPIS_UNIFIED_FIELD && !GPIS_BAKED_MOUNTAIN
         float3 albedo = CB.gCloudColor;
         if (cloudWeight < 1.f)
             albedo = lerp(sampleMeshAlbedo(meshSurfaceUV(origin), direction, normal, pathLength * pixelAngle), CB.gCloudColor, cloudWeight);
 #else
         float3 albedo = sampleMeshAlbedo(meshSurfaceUV(origin), direction, normal, pathLength * pixelAngle);
+#endif
+#if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
+        if (bounce == 0) writePrimaryGuides(pixel, normal, distance, albedo, rm, groundHit, cloudWeight);
+        if (CB.gSdfPrimaryRM != 0u) { gOutput[pixel] = float4(rm, 0.f, hitAlpha); return; }
+#else
+        if (bounce == 0) writePrimaryGuides(pixel, normal, distance, albedo, float2(1.f, 0.f), groundHit, cloudWeight);
 #endif
         if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(albedo, hitAlpha); return; }
 #if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
@@ -513,6 +558,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
         direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0x165667b1u));
 #else
+        if (bounce == 0) writePrimaryGuides(pixel, normal, distance, float3(0.15f, 0.8f, 0.5f), float2(0.f, 1.f), groundHit, cloudWeight);
         if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.15f, 0.8f, 0.5f, hitAlpha); return; }
         direction = normalize(reflect(direction, normal));
         throughput *= float3(0.15f, 0.8f, 0.5f);

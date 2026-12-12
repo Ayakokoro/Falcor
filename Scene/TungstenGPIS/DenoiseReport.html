@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPIS 降噪对照</title>
+<style>
+:root{color-scheme:dark;--bg:#0d151b;--card:#19252e;--ink:#ecf2f4;--muted:#a9bbc7;--accent:#8de2cb;--line:#30414e}
+*{box-sizing:border-box}body{margin:0 auto;padding:18px;max-width:calc(2 * var(--width,512px) + 50px);background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header,nav,.group,figcaption{display:flex;align-items:center;flex-wrap:wrap;gap:7px}header,figcaption{justify-content:space-between}
+h1,h2{margin:0;font-size:22px;font-weight:600}h2{font-size:17px;margin:20px 0 6px}p{margin:8px 0}p,small,#info{color:var(--muted)}small{font-size:13px}
+nav{gap:10px 16px;margin:14px 0}button,select{font:inherit;color:inherit;border:1px solid #405563;background:var(--card);border-radius:5px;padding:5px 10px;cursor:pointer}
+button:hover,select:hover{border-color:var(--accent)}button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#0b2825}
+#grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}figure{margin:0;background:var(--card);border-radius:6px;min-width:0;overflow:hidden}
+figcaption{padding:6px 10px}figure.guided figcaption,.guided td:nth-child(2),strong{color:var(--accent)}
+.port{aspect-ratio:var(--ratio);overflow:hidden;cursor:zoom-in;background:#080c10}img{width:100%;height:100%;display:block;image-rendering:pixelated;transform-origin:var(--point,50% 50%);transform:scale(var(--zoom,1))}
+#grid.zoom .port{cursor:crosshair}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap}
+td,th{padding:5px 8px}th{font-weight:500;color:var(--muted)}td:nth-child(2),th:nth-child(2){text-align:left}tr.block,thead{border-top:1px solid var(--line)}tr.current{background:var(--card)}tr:hover{background:#233942}
+@media(max-width:620px){body{padding:10px}#grid{gap:8px}figcaption{padding:5px 6px;font-size:12px}small{font-size:11px}button,select{padding:4px 7px}}
+</style>
+<header><h1><strong>GPIS</strong>　低采样降噪对照</h1><span id="info"></span></header>
+<nav>
+<select id="scene" aria-label="场景"><option value="DragonGPIS">Dragon</option><option>ChessSet</option><option value="SunriseDefault">云海 · ℓ = 0.052</option><option value="Sunrise">云海 · ℓ = 0.0065</option></select>
+<div class="group" id="spp" aria-label="每像素采样数"></div>
+<div class="group" id="view" aria-label="观察量"></div>
+<div class="group" id="scale" aria-label="同步放大倍率"></div>
+</nav>
+<section id="grid"></section>
+<p id="hint"></p>
+<p id="timing"></p>
+<p id="bank" hidden></p>
+<h2>全部采样档位</h2>
+<div class="scroll"><table>
+<thead><tr><th>spp</th><th>方法</th><th>PSNR ↑ dB</th><th>相对原图 ΔdB</th><th>MAE ↓</th><th>HDR RMSE ↓</th><th>R 偏差</th><th>G 偏差</th><th>B 偏差</th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+<p id="seeds"></p>
+<p>同一采样档位的原图、普通滤波与统计引导共享同一批路径。参考图独立采样，仍有有限采样噪声。所有指标使用整张浮点图像，量化为 PNG 前计算。</p>
+<p>PSNR 与 MAE 对线性 RGB 分通道进行 Reinhard 映射，再取 1/2.2 次幂。PSNR 峰值为 1。HDR RMSE 和 RGB 偏差保留线性亮度，偏差为各通道的全图均值减去参考图均值。</p>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>
+'use strict';
+const get=id=>document.getElementById(id), data=JSON.parse(get('data').textContent), grid=get('grid');
+get('data').remove();
+const names={raw:'低采样原图',plain:'普通 À-Trous',guided:'GPIS 统计引导',reference:'高采样参考'};
+const state={spp:'4',view:'image',scale:'1'};
+const start = new URLSearchParams(location.search);
+if (Object.hasOwn(data,start.get('scene'))) get('scene').value=start.get('scene');
+if (Object.hasOwn(data.DragonGPIS.cases,start.get('spp'))) state.spp=start.get('spp');
+const signed=(v,digits)=>(v>0?'+':'')+v.toFixed(digits);
+const psnr=v=>v==='inf'?'∞':v.toFixed(2);
+function buttons(id,items){
+  for(const [value,label] of Object.entries(items)){
+    const el=document.createElement('button');
+    el.textContent=label;el.value=value;
+    el.onclick=()=>choose(id,value);
+    get(id).append(el);
+  }
+}
+function choose(id,value){
+  state[id]=value;
+  if(id!=='scale') render();
+  else {
+    grid.style.setProperty('--zoom',value);
+    grid.classList.toggle('zoom',value!=='1');
+  }
+  for(const el of get(id).children) el.setAttribute('aria-pressed',el.value===value);
+}
+function setFocus(e){
+  const r=e.currentTarget.getBoundingClientRect();
+  const x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;
+  grid.style.setProperty('--point',(100*x)+'% '+(100*y)+'%');
+}
+function render(){
+  const scene=data[get('scene').value], test=scene.cases[state.spp], error=state.view==='error';
+  document.body.style.setProperty('--width',scene.width+'px');
+  grid.style.setProperty('--ratio',scene.width+' / '+scene.height);
+  const step=Number(test.raw.stats.spacing_in_ell.toFixed(4));
+  get('info').textContent=scene.width+' × '+scene.height+'　·　格距系数 '+step+'　·　'+state.spp+' spp　/　参考 '+scene.samples+' spp';
+  get('bank').hidden=!scene.bank;
+  if(scene.bank) get('bank').textContent='云团区域 PSNR（左上、右下坐标 '+scene.bank.join(', ')+'）　'+
+    Object.entries(test).map(([k,v])=>names[k]+' '+psnr(v.stats.bank_tm_psnr_db)+' dB').join('　·　');
+  get('hint').textContent=(error?'前三幅显示逐通道映射后绝对误差 ×4，超过 1 截断。右下保留参考图。':'')+'点击图像放大到 4×，移动指针可同步查看同一位置。选择 1× 恢复全图。';
+  grid.replaceChildren();
+  for(const [key,name] of Object.entries(names)){
+    const item=test[key], stats=item?.stats;
+    const fig=document.createElement('figure'),cap=document.createElement('figcaption'),note=document.createElement('small');
+    fig.className=key;cap.textContent=name;
+    note.textContent=stats?'PSNR '+psnr(stats.tm_psnr_db)+' dB　MAE '+stats.tm_mae.toFixed(4):scene.samples+' spp';
+    cap.append(note);
+    const port=document.createElement('div'),img=new Image();
+    port.className='port';img.draggable=false;img.alt=name;
+    img.src='data:image/png;base64,'+(item?item[state.view]:scene.reference);
+    port.onpointermove=e=>{if(state.scale!=='1')setFocus(e)};
+    port.onclick=e=>{setFocus(e);if(state.scale==='1')choose('scale','4')};
+    port.append(img);fig.append(cap,port);grid.append(fig);
+  }
+  const rows=get('rows');rows.replaceChildren();
+  for(const [spp,group] of Object.entries(scene.cases)){
+    for(const {stats:m} of Object.values(group)){
+      const row=rows.insertRow(),gain=m.tm_psnr_db-group.raw.stats.tm_psnr_db;
+      row.className=m.method+(spp===state.spp?' current':'')+(m.method==='raw'?' block':'');
+      for(const val of [spp,names[m.method],psnr(m.tm_psnr_db),m.method==='raw'||!Number.isFinite(gain)?'—':signed(gain,2),
+                        m.tm_mae.toFixed(5),m.hdr_rmse.toFixed(5),signed(m.bias_r,5),signed(m.bias_g,5),signed(m.bias_b,5)]){
+        row.insertCell().textContent=val;
+      }
+    }
+  }
+  get('seeds').textContent='低采样种子 '+test.raw.stats.seed+'　·　参考种子 '+test.raw.stats.reference_seed+'　·　参考来源 '+scene.source;
+  const t=scene.gpu;
+  get('timing').textContent=scene.frames?'单帧 GPU 耗时中位数（'+scene.frames+' 帧）　GPIS 追踪 '+t.GPIS.toFixed(2)+' ms　·　普通滤波 '+t.plain.toFixed(2)+' ms　·　统计引导 '+t.guided.toFixed(2)+' ms':'';
+}
+buttons('spp',Object.fromEntries(Object.keys(data.DragonGPIS.cases).map(n=>[n,n+' spp'])));
+buttons('view',{image:'完整光照',error:'绝对误差 ×4'});
+buttons('scale',{1:'1×',2:'2×',4:'4×'});
+get('scene').onchange=()=>{grid.style.removeProperty('--point');render()};
+for(const id of Object.keys(state)) for(const el of get(id).children) el.setAttribute('aria-pressed',el.value===state[id]);
+render();
+</script>
+</html>

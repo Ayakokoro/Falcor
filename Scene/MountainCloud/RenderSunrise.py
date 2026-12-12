@@ -14,9 +14,10 @@ CLOUD = ASSETS / "SunriseClouds.vdb"
 
 def sunrise_graph(mesh=MESH, cloud=CLOUD, resolution=129, levels=3, budget=2.0, extinction=13.0, graph=None,
                   random_phase=False, reference=False, seed=20261024, coarse_pt=False, density_first=False, band=3.0,
-                  refine_roots=False, opacity_only=False):
+                  refine_roots=False, opacity_only=False, denoise="off", denoise_options=None):
     make_graph = run_path(str(ROOT / "scripts/LatticeGPIS.py"))["render_graph_LatticeGPIS"]
     settings = dict(
+        denoise=denoise, denoise_options=denoise_options,
         seed=seed,
         meshFile=str(mesh.resolve(strict=True)),
         clipmapResolution=resolution, amplitude=0.0025,
@@ -72,6 +73,8 @@ def render():
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--height", type=int, default=540)
     parser.add_argument("--samples", type=int, default=128)
+    parser.add_argument("--denoise", choices=("off", "plain", "guided"), default="off",
+                        help="Filter GPIS radiance before tone mapping. With --linear also save the unfiltered .raw.npy.")
     parser.add_argument("--resolution", type=int, default=129)
     parser.add_argument("--levels", type=int, default=3)
     parser.add_argument("--extinction", type=float, default=13.0, help="Use zero for a terrain-only control.")
@@ -89,6 +92,8 @@ def render():
     parser.add_argument("--half", action="store_true", help="Save the first half's linear average for paired error estimates.")
     parser.add_argument("--linear", action="store_true", help="Also save linear RGB as a NumPy array.")
     args = parser.parse_args()
+    if args.denoise != "off" and (args.reference or args.coarse_pt):
+        parser.error("--denoise requires the GPIS renderer. The path tracer has no GPIS guide outputs.")
     if args.refine_roots and not args.density_first:
         parser.error("--refine-roots requires --density-first.")
     if args.half and args.samples % 2:
@@ -97,7 +102,11 @@ def render():
         name = "reference" if args.reference else "random-phase" if args.random_phase else "sunrise"
         if args.coarse_pt or args.density_first:
             name = "coarse-pt" if args.coarse_pt else "density-first"
-        args.output = ASSETS / (name + ("-refined" if args.refine_roots else "") + ".png")
+        if args.refine_roots:
+            name += "-refined"
+        if args.denoise != "off":
+            name += f"-denoise-{args.denoise}"
+        args.output = ASSETS / (name + ".png")
     if min(args.width, args.height, args.samples) < 1 or not 0 <= args.extinction < float("inf"):
         parser.error("Expected positive image dimensions and samples, and nonnegative finite extinction.")
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -107,8 +116,12 @@ def render():
     graph = sunrise_graph(args.mesh, args.cloud, args.resolution, args.levels, 0.0, args.extinction,
                           graph=app.create_render_graph("Sunrise"), random_phase=args.random_phase,
                           reference=args.reference, seed=args.seed, coarse_pt=args.coarse_pt,
-                          density_first=args.density_first, band=args.band, refine_roots=args.refine_roots)
-    graph.mark_output("Accumulate.output")
+                          density_first=args.density_first, band=args.band, refine_roots=args.refine_roots,
+                          denoise=args.denoise)
+    hdr_output = "Accumulate.output" if args.denoise == "off" else "Denoise.output"
+    graph.mark_output(hdr_output)
+    if args.denoise != "off" and (args.linear or args.half):
+        graph.mark_output("Denoise.raw")
     app.render_graph = graph
     app.load_scene(SCENE / "Sunrise.pyscene")
     app.scene.camera.aspectRatio = args.width / args.height
@@ -117,7 +130,7 @@ def render():
         app.frame()
         halfway = args.half and index == args.samples // 2
         if index in (1, 8, 32, args.samples) or index % 128 == 0 or halfway:
-            rgb = graph.get_output("Accumulate.output").to_numpy().reshape(args.height, args.width, 4)[:, :, :3]
+            rgb = graph.get_output(hdr_output).to_numpy().reshape(args.height, args.width, 4)[:, :, :3]
             if not np.isfinite(rgb).all() or rgb.max() <= 0:
                 raise RuntimeError("Unexpected GPIS radiance. Check the render log.")
             pixels = graph.get_output("Filmic.dst").to_numpy()
@@ -126,6 +139,11 @@ def render():
             write_png(args.output, pixels.reshape(args.height, args.width, 4))
             if halfway:
                 np.save(args.output.with_suffix(".half.npy"), rgb)
+            if args.denoise != "off" and (halfway or (args.linear and index == args.samples)):
+                raw = graph.get_output("Denoise.raw").to_numpy().reshape(args.height, args.width, 4)[:, :, :3]
+                if not np.isfinite(raw).all():
+                    raise RuntimeError("Non-finite raw GPIS radiance.")
+                np.save(args.output.with_suffix(".half.raw.npy" if halfway else ".raw.npy"), raw)
             print(f"{index} spp, {time.perf_counter()-start:.2f}s, mean RGB {rgb.mean(axis=(0, 1))}", flush=True)
     if args.linear:
         np.save(args.output.with_suffix(".npy"), rgb)
@@ -133,7 +151,8 @@ def render():
 
 
 if "m" in globals():
-    graph = sunrise_graph()
+    import os
+    graph = sunrise_graph(denoise=os.getenv("FALCOR_GPIS_DENOISE", "off"))
     m.addGraph(graph)
     m.setActiveGraph(graph)
     m.loadScene(str(SCENE / "Sunrise.pyscene"))
