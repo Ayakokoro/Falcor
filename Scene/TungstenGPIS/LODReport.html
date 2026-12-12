@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPIS 降采样验证</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1340px;padding:24px;background:#10181f;color:#d8e5e9;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+h1{font-size:26px;margin:0}h2{font-size:19px;margin:20px 0 8px}p{margin:6px 0;color:#acbfc7}header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap}
+nav{display:flex;gap:10px 20px;align-items:center;flex-wrap:wrap;padding:14px 0}select,button{background:#1f303c;border:1px solid #526674;border-radius:6px;padding:7px;color:#e3f4ff;font:inherit}button{cursor:pointer}#pictures{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}figure{margin:0;background:#1a2833;border-radius:7px;overflow:hidden}img,canvas{width:100%;display:block;image-rendering:pixelated}figcaption{padding:7px 12px;display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap}
+strong,.highlight{color:#80e4cb}table{border-collapse:collapse;width:100%;white-space:nowrap;font:14px/1.55 system-ui;font-variant-numeric:tabular-nums}td,th{padding:6px 9px;border-bottom:1px solid #2c3f4b;text-align:right}td:first-child,th:first-child{text-align:left}th{font-weight:500;color:#acbfc7;background:#182733}tr.active{background:#203c43}tr:hover{background:#263744}.scroll{overflow:auto}small{color:#a6bbc3}summary{cursor:pointer;margin-top:15px}#settings{font-variant-numeric:tabular-nums}
+@media(max-width:880px){#pictures{grid-template-columns:repeat(2,1fr)}body{padding:12px}}@media(max-width:500px){#pictures{grid-template-columns:1fr}}
+</style>
+<header><h1>GPIS 降采样验证</h1><span id="settings"></span></header>
+<nav>
+<label>场景 <select id="scene"><option>DragonGPIS</option><option>ChessSet</option></select></label>
+<label>粗层 <select id="level"><option value="1">L1 · 2 倍格宽</option><option value="2">L2 · 4 倍格宽</option><option value="3" selected>L3 · 8 倍格宽</option><option value="4">L4 · 16 倍格宽</option></select></label>
+<label>观察量 <select id="mode"><option value="lit">完整光照</option><option value="normals">首碰法线</option><option value="coverage">首碰覆盖率</option><option value="diff">覆盖率偏差</option></select></label>
+</nav>
+<section id="pictures"></section>
+<p id="description"></p>
+<h2>与同一相机下 L0 的差异</h2>
+<p id="sizes"></p>
+<div class="scroll"><table><thead><tr><th>方案</th><th>覆盖率</th><th>覆盖率 RMSE<br>百分点</th><th>估计系统偏差<br>RMS 百分点</th><th>平均法线角差</th><th>法线分布 TV</th><th>深度 MAE</th><th>前景颜色 MAE</th><th>纹理 MiB</th><th>首碰 ms</th><th>光照 ms</th></tr></thead><tbody id="metrics"></tbody></table></div>
+<details open><summary>如何解读</summary>
+<p>同一场景使用同一相机、原有材质和照明。粗场与 L0 共用种子，另列 L0 换种子作为采样波动对照。共享随机数可使配对误差低于独立种子误差。结果只代表这个视角和采样预算。</p>
+<p>估计系统偏差时，把样本平分为两组，分别求每像素的覆盖率差，再对两组差值的乘积取全图均值并开方。有限采样下，负估值按零显示。数值接近零时仍可能存在小偏差。</p>
+<p>直接采样保留抽取的 μ、σ 和 ℓ。仅投影均值保留抽取的 σ 和 ℓ。其后三组共用投影均值与残差补偿后的 σ。方差匹配保留抽取的 ℓ，梯度匹配按三轴平均的梯度方差重估 ℓ，多距离 ACF 则拟合若干非零距离的协方差。</p>
+<p>覆盖率 RMSE 比较每个像素的命中概率。法线角差与首碰深度绝对误差按双方覆盖率的较小值加权。TV 为所有命中法线在 288 个等立体角区间的总变差距离，0 表示直方图相同。前景颜色先对线性 RGB 求平均，再逐通道执行 Reinhard 映射和 1/2.2 次幂，用 L0 覆盖率加权。</p>
+<p>纹理仅含 μ、σ、ℓ 的原始存储，未计八叉树与分配对齐。计时只含 GPIS 通道，排除载入、编译、建树、图像读回与色调映射。</p>
+</details>
+<script>
+const results=/*LOD_DATA*/;
+const get=id=>document.getElementById(id);
+const names={reference:'L0 原始场',noise:'L0 换种子',point:'直接采样',project:'仅投影均值',variance:'方差匹配',gradient:'梯度匹配',acf:'多距离 ACF'};
+function draw(item,ref,mode,settings){
+ if(mode==='lit'||mode==='normals'){
+  const img=document.createElement('img');img.src='data:image/png;base64,'+item[mode];img.alt=names[item.metrics.method];return img;
+ }
+ const canvas=document.createElement('canvas'),w=canvas.width=settings.width,h=canvas.height=settings.height;
+ const ctx=canvas.getContext('2d'),pixels=ctx.createImageData(w,h),a=atob(item.coverage),b=atob(ref.coverage);
+ for(let i=0;i<w*h;i++){
+  const c=a.charCodeAt(i),d=Math.max(-1,Math.min(1,(c-b.charCodeAt(i))/64));
+  const col=mode==='coverage'?[c,c,c]:d>0?[20+235*d,29+101*d,39+16*d]:[20-32*d,29-159*d,39-216*d];
+  pixels.data.set([...col,255],4*i);
+ }
+ ctx.putImageData(pixels,0,0);return canvas;
+}
+const fmt=(v,n=2)=>v==null?'—':v.toFixed(n);
+function update(){
+ const {settings:s,rows}=results[get('scene').value],level=Number(get('level').value),mode=get('mode').value;
+ const current=Object.values(rows).filter(a=>a.metrics.level===level);
+ get('settings').textContent=s.width+' × '+s.height+' · '+s.samples+' spp · Lattice '+s.settings.latticeMode+' · '+s.settings.tabulatedOctreeSigma+'σ · '+s.frames+' 帧计时中位数';
+ get('sizes').textContent='L0   '+rows.L0.metrics.grid+'　→　L'+level+'   '+current[0].metrics.grid;
+ get('pictures').replaceChildren();get('metrics').replaceChildren();
+ for(const a of [rows.L0,...current]){
+  const m=a.metrics, fig=document.createElement('figure'),cap=document.createElement('figcaption');
+  cap.innerHTML='<strong>'+names[m.method]+'</strong><small>覆盖率 '+fmt(m.coverage*100,3)+'%</small>';
+  fig.append(draw(a,rows.L0,mode,s),cap); get('pictures').append(fig);
+ }
+ for(const a of [rows.L0,rows['L0-noise'],...current]){
+  const m=a.metrics,tr=document.createElement('tr');
+  if(m.method==='reference')tr.className='active';
+  for(const v of [names[m.method],fmt(m.coverage*100,3)+'%',fmt(m.coverage_rmse*100,3),fmt(m.split_rms_pp,3),fmt(m.normal_angle_deg)+'°',fmt(m.normal_hist_tv,4),fmt(m.depth_mae,5),fmt(m.tm_foreground_mae,4),fmt(m.texture_mib,3),fmt(m.primary_ms),fmt(m.lit_ms)]){
+    const td=document.createElement('td');td.textContent=v;tr.append(td);
+  }
+  get('metrics').append(tr);
+ }
+ get('description').textContent=({lit:'等倍率放大原始像素。强光区域仍有蒙特卡洛噪声。',normals:'颜色表示面向相机的世界空间平均法线，亮度按覆盖率加权。',coverage:'黑色为没有命中，白色为所有样本都命中。',diff:'橙色表示比 L0 命中更多，蓝色表示更少。颜色在偏差约 25 个百分点时饱和，显示用 8 位覆盖率，表格使用浮点数据。'})[mode];
+}
+document.querySelectorAll('select').forEach(el=>el.onchange=update);
+update();
+</script>
+</html>

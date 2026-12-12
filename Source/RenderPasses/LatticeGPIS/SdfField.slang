@@ -77,6 +77,7 @@ struct SdfField
     uint objectCount;
     float groundY;
     int4 objectCells[2], sigmaMask[2], ellMask[2];
+    float3 validCells[2]; // Ray box can end inside the last interpolation cell.
     int4 objectTiles[2]; // 16-cell octree cache dimensions and base index per object
     float4 objectColor[2], objectParams[2];
     Texture3D<float> mean0, sigma0, ell0, mean1, sigma1, ell1;

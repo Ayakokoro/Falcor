@@ -20,7 +20,7 @@ void readExact(std::ifstream& input, void* dest, size_t bytes)
     FALCOR_CHECK(input.read(static_cast<char*>(dest), std::streamsize(bytes)), "Truncated tabulated GPIS file.");
 }
 
-AABB validateObject(const ObjectHeader& h, uint32_t maxDim)
+void validateObject(const ObjectHeader& h, uint32_t maxDim)
 {
     float3 origin(h.origin[0], h.origin[1], h.origin[2]);
     float3 end;
@@ -40,7 +40,6 @@ AABB validateObject(const ObjectHeader& h, uint32_t maxDim)
     }
     FALCOR_CHECK(h.material <= 3 && h.roughness >= 0.f && h.roughness <= 1.f && h.metallic >= 0.f && h.metallic <= 1.f,
                  "Invalid tabulated GPIS material.");
-    return AABB(origin, end);
 }
 
 // A regular updateSubresourceData() uses the current frame's transient heap.
@@ -147,13 +146,38 @@ TabulatedGPIS::TabulatedGPIS(ref<Device> device, const std::filesystem::path& pa
         auto& object = mObjects[i];
         auto& h = object.header;
         readExact(input, &h, sizeof(h));
-        mBounds.include(validateObject(h, maxDim));
+        validateObject(h, maxDim);
+        for (int a = 0; a < 3; ++a) object.validCells[a] = float(h.size[0][a] - 1);
         mMaxEll = std::max(mMaxEll, h.maxEll);
         object.mean = uploader.readGrid<uint16_t>(input, h, 0);
         object.sigma = uploader.readGrid<float>(input, h, 1);
         object.ell = uploader.readGrid<float>(input, h, 2);
     }
-    FALCOR_CHECK(input.peek() == std::char_traits<char>::eof() && !input.bad(), "Unexpected trailing data in '{}'.", path);
+    if (input.peek() != std::char_traits<char>::eof())
+    {
+        uint32_t tag;
+        readExact(input, &tag, sizeof(tag));
+        FALCOR_CHECK(tag == kDomainTag, "Invalid GPIS domain trailer in '{}'.", path);
+        for (uint32_t i = 0; i < mHeader.objectCount; ++i)
+            readExact(input, mObjects[i].validCells, sizeof(mObjects[i].validCells));
+        FALCOR_CHECK(input.peek() == std::char_traits<char>::eof(), "Unexpected trailing data in '{}'.", path);
+    }
+    FALCOR_CHECK(!input.bad(), "Cannot read GPIS domain in '{}'.", path);
+    for (uint32_t i = 0; i < mHeader.objectCount; ++i)
+    {
+        const auto& obj = mObjects[i];
+        const auto& h = obj.header;
+        float3 lo, hi;
+        for (int a = 0; a < 3; ++a)
+        {
+            const float cells = float(h.size[0][a] - 1);
+            lo[a] = h.origin[a];
+            hi[a] = lo[a] + obj.validCells[a] * h.voxelWidth;
+            FALCOR_CHECK(obj.validCells[a] > cells - 1.f && obj.validCells[a] <= cells && hi[a] > lo[a],
+                         "Invalid clipped GPIS extent in '{}'.", path);
+        }
+        mBounds.include(AABB(lo, hi));
+    }
 }
 
 void TabulatedGPIS::validateLattice(float spacingInEll, float radiusInEll, bool twoLevel, float2 baseEll) const
@@ -243,6 +267,7 @@ void TabulatedGPIS::bind(const ShaderVar& field) const
         const auto* n = h.size[0];
         field["clipLevels"][i] = float4(h.origin[0], h.origin[1], h.origin[2], h.voxelWidth);
         field["objectCells"][i] = int4(int(n[0]) - 1, int(n[1]) - 1, int(n[2]) - 1, int(h.material));
+        field["validCells"][i] = float3(object.validCells[0], object.validCells[1], object.validCells[2]);
         field["objectTiles"][i] = mTiles[i];
         field["sigmaMask"][i] = axisMask(h.size[1]);
         field["ellMask"][i] = axisMask(h.size[2]);

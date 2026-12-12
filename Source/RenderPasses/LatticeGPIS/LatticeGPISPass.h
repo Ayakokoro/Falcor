@@ -68,6 +68,7 @@ private:
         bool sdfDirectOnly = false;
         bool sdfPrimaryAlbedo = false;
         bool sdfPrimaryDistance = false;
+        bool sdfPrimaryNormals = false; // Unit world normal in RGB and world hit distance in A.
         std::filesystem::path meshFile;
         std::filesystem::path mountainGPISFile;
         MountainLOD mountainLOD = MountainLOD::Fine;

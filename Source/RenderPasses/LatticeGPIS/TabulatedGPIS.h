@@ -17,6 +17,7 @@ private:
     struct Object
     {
         TabulatedFormat::ObjectHeader header = {};
+        float validCells[3] = {};
         Falcor::ref<Falcor::Texture> mean, sigma, ell;
     };
 

@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPIS · 体素与图像分辨率</title>
+<style>
+:root{color-scheme:dark;--line:#30424a;--soft:#a7b9c1;--ink:#eff6f7;--green:#78e4c4;--slate:#142129}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:1410px;background:#0c141a;color:var(--ink);font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;padding:20px 24px 32px}
+h1,h2,p{margin:0}h1{font-size:23px}h2{font-size:18px}header,.controls,.row,.caption,.tabs{display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap}
+header,.caption,.row{justify-content:space-between}header{padding-bottom:14px;border-bottom:1px solid var(--line)}.accent,b{color:var(--green)}
+small,header span,p,label,.caption{color:var(--soft);font-size:14px}select,button{border:1px solid #40545f;border-radius:5px;padding:6px 9px;color:var(--ink);background:#192832;font:inherit;cursor:pointer}
+label select{margin-left:5px}button:hover,select:hover{border-color:var(--green)}
+button[aria-pressed=true]{background:#264941;color:#affeeb;border-color:#63b9a7}
+.controls{margin:16px 0}.tabs{gap:5px;margin-left:auto}.tabs button{font-size:14px}
+main{display:grid;grid-template-columns:minmax(0,1024px) minmax(276px,1fr);gap:20px;align-items:start}
+#view{position:relative;aspect-ratio:2;cursor:ew-resize;touch-action:pan-y;background:black;overflow:hidden}
+#view canvas,#view img,.crop{width:100%;display:block;image-rendering:pixelated}
+#view canvas{position:absolute;inset:0}#rule{position:absolute;top:0;bottom:0;width:2px;background:#e7fdff;box-shadow:0 0 2px #000b;pointer-events:none}
+#rule:before{content:'‹ ›';display:block;text-align:center;position:absolute;left:-17px;top:50%;margin-top:-17px;width:34px;height:34px;line-height:30px;border-radius:50%;border:1px solid white;background:#13232cce;font-weight:bold;font-size:19px}
+#slider{width:100%;margin:10px 0 1px;accent-color:var(--green)}.caption{font-size:13px;gap:3px}
+#legend{margin-top:6px;min-height:23px}aside{background:var(--slate);border-radius:6px;padding:14px}
+aside .row{gap:5px}#info{margin:4px 0 14px}#sizes{font-size:13px;color:var(--soft);line-height:1.55}
+#details{font-size:13px;margin-top:12px}#details td,#details th{padding:5px 1px}#details th{font-size:12px}
+table{width:100%;text-align:right;border-collapse:collapse}td,th{font-weight:400;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}td:first-child,th:first-child{text-align:left;color:var(--soft)}
+th{color:var(--soft)}tr:last-child td{border:none}#details td:last-child{color:var(--green)}a{color:var(--green);text-underline-offset:3px}
+#links{margin-top:12px;font-size:13px}.matrix{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}.scroll{overflow-x:auto}
+#matrix{margin:9px 0;font-size:14px}#matrix td{padding:3px 5px}#matrix button{width:100%;min-width:88px;border-color:transparent;padding:7px 5px;font-size:15px}
+#matrix button:hover,#matrix button.selected{border-color:var(--green);box-shadow:inset 0 0 0 1px var(--green)}
+#matrix th:not(:first-child){text-align:center}#matrix button span{display:block;font-size:12px;opacity:.78}
+#matrix tr.selected td:first-child,#matrix th.selected{color:var(--green)}
+details{margin-top:15px;border-top:1px solid var(--line);padding:10px 0}summary{cursor:pointer}details p{margin:8px 0}
+#crops{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:6px}
+#crops canvas{border-radius:4px}figure{margin:0}figcaption{font-size:13px;color:var(--soft);margin-top:6px}
+[hidden]{display:none!important}
+@media(max-width:1100px){main{grid-template-columns:1fr}aside{display:grid;grid-template-columns:2fr 3fr;column-gap:24px}#details{grid-row:span 2;grid-column:2;margin:0}#info{grid-column:1;grid-row:1}#links{grid-column:1;align-self:start}.tabs{margin-left:0}}
+@media(max-width:680px){body{padding:14px 12px}h1{font-size:20px}.controls{gap:8px}aside{display:block}.tabs button{font-size:13px;padding:6px}#links{margin-top:8px}#matrix{font-size:12px}.caption{font-size:12px}}
+</style>
+</head>
+<body>
+<header><h1><span class="accent">GPIS　/　</span>体素与图像分辨率</h1><span>原生分辨率渲染　·　128 spp　·　双层 Lattice 2　·　3σ 八叉树</span></header>
+<div class="controls">
+<label>场景<select id="scene"><option value="DragonGPIS">Dragon</option><option>ChessSet</option></select></label>
+<label>图像<select id="width"></select></label>
+<label>对照<select id="case"></select></label>
+<div class="tabs" id="tabs">
+<button data-mode="lit">完整光照</button><button data-mode="normals">首碰法线</button>
+<button data-mode="coverage">覆盖率</button><button data-mode="diff">覆盖率偏差</button>
+</div>
+</div>
+<main>
+<section>
+<div id="view"><canvas id="ref"></canvas><canvas id="test"></canvas><div id="rule"></div></div>
+<input type="range" id="slider" aria-label="调节对比图分界位置" min="0" max="1000" value="500">
+<div class="caption"><span id="left"></span><span id="right" class="accent"></span></div>
+<p id="legend"></p>
+<div id="crops">
+<figure><canvas class="crop" id="crop0"></canvas><figcaption id="c0"></figcaption></figure>
+<figure><canvas class="crop" id="crop1"></canvas><figcaption id="c1"></figcaption></figure>
+</div>
+</section>
+<aside>
+<div id="info"><h2 id="headline"></h2><p id="sizes"></p></div>
+<table id="details"></table>
+<div id="links" class="row"><a id="save0">下载 L0</a><a id="save1">下载对照</a></div>
+</aside>
+</main>
+<section class="matrix">
+<div class="row"><h2>图像分辨率 × 体素层级</h2><label>指标<select id="metric"></select></label></div>
+<div class="scroll"><table id="matrix"></table></div>
+<p id="hint"></p>
+</section>
+<details open>
+<summary>实验设计与读数</summary>
+<p>每列都独立渲染相同视角的原始体素场 L0 和各个粗层。L1 至 L4 的体素边长为 L0 的 2、4、8、16 倍。每列用自己的 L0 做基准，种子在同一列内配对。L0 换种子单独衡量有限采样带来的波动。配对误差可能低于独立种子误差。</p>
+<p>投影用最小二乘拟合粗场均值，沿用抽取的振幅与相关长度。L4 另有两组实验，抽样直接抽取三个参数，梯度拟合在投影基础上补偿振幅并按三轴平均梯度方差调整相关长度。所有层级沿用相同材质和双层格点求交，每层噪声格距为对应相关长度的 0.5 倍。</p>
+<p>体素投影估计屏幕平行的一条体素边在画面中占多少像素。用原场每像素的首碰平均距离近似相机轴向深度后，按覆盖率加权平均。它随景深变化，无法单独反映细小结构、材质变化或遮挡的重要性。</p>
+<p>覆盖率为像素命中隐式物体的概率，不计地面。覆盖率 RMSE 含采样波动。系统偏差 RMS 用前后各 64 次采样分别计算相对 L0 的逐像素概率差，再对两组差的乘积取全图均值并开方。有限采样下，负估值按零显示。</p>
+<p>法线角差与深度绝对误差在共同可见的区域按较小覆盖率加权。完整光照含地面和环境。前景颜色 MAE 先平均线性 RGB，按通道做 Reinhard 映射与 1/2.2 次幂，再按原场覆盖率加权。高光仍有噪声。4×4 指标先平均块内的线性 RGB 再映射。</p>
+<p>纹理大小仅含均值、振幅与相关长度。计时为预热后 8 帧的 GPIS 通道 GPU 耗时中位数，每帧 1 spp，排除建树、场景载入、读回与色调映射。</p>
+</details>
+<script id="data" type="application/json">/*RESULTS*/</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const data=JSON.parse($('data').textContent);
+$('data').remove();
+const labels={'L0':'L0 原始场','L1-project':'L1 投影','L2-project':'L2 投影','L3-project':'L3 投影','L4-project':'L4 投影','L4-gradient':'L4 梯度拟合','L4-point':'L4 直接抽样','L0-noise':'L0 换种子'};
+const metrics={
+ split_rms_pp:['覆盖率系统偏差 RMS','百分点',3],
+ coverage_rmse_pp:['覆盖率 RMSE','百分点',3],
+ coverage_pct:['平均覆盖率','%',3],
+ normal_angle_deg:['平均法线角差','°',2],
+ depth_mae:['深度 MAE','世界单位',5],
+ tm_foreground_mae:['前景颜色 MAE','',4],
+ block4_tm_foreground_mae:['4×4 前景颜色 MAE','',4],
+ voxel_px:['体素投影','px',2],
+ texture_mib:['纹理存储','MiB',3],
+ primary_ms:['首碰耗时','ms',2],
+ lit_ms:['光照耗时','ms',2],
+ speedup:['光照加速比','×',2]
+};
+const widths=Object.keys(data.DragonGPIS).map(Number);
+for(const w of widths) $('width').add(new Option(w+' × '+w/2,w));
+for(const [k,v] of Object.entries(labels)) if(k!=='L0') $('case').add(new Option(v,k));
+for(const [k,[name,unit]] of Object.entries(metrics)) $('metric').add(new Option(name+(unit?' / '+unit:''),k));
+$('width').value='1024';
+$('case').value='L3-project';
+let mode='lit', revision=0, ready=false, focus=[.54,.49];
+const scene=()=>data[$('scene').value], selected=()=>scene()[$('width').value];
+function matrix(){
+ const metric=$('metric').value, [title,unit,precision]=metrics[metric];
+ const keys=Object.keys(labels);
+ const values=widths.flatMap(w=>keys.map(k=>scene()[w][k].stats[metric]));
+ const lo=Math.min(...values), hi=Math.max(...values);
+ const table=$('matrix');
+ table.replaceChildren();
+ const header=table.insertRow();
+ for(const w of [0,...widths]){
+  const th=document.createElement('th');
+  th.textContent=w?w+' × '+w/2:'体素场';
+  if(w===Number($('width').value)) th.className='selected';
+  header.append(th);
+ }
+ for(const k of keys){
+  const tr=table.insertRow();
+  if(k===$('case').value) tr.className='selected';
+  tr.insertCell().textContent=labels[k];
+  for(const w of widths){
+   const s=scene()[w][k].stats,v=s[metric],cell=tr.insertCell();
+   const btn=document.createElement('button');
+   btn.title=s.grid+'　'+title+' '+v.toFixed(precision)+' '+unit;
+   btn.textContent=v.toFixed(precision);
+   const note=document.createElement('span');
+   note.textContent=metric==='voxel_px'?'L'+s.level:s.voxel_px.toFixed(2)+' px';
+   btn.append(note);
+   btn.style.background='rgba(59, 149, 168,'+(.09+.57*Math.sqrt((v-lo)/(hi-lo||1)))+')';
+   if(k===$('case').value && w===Number($('width').value)) btn.className='selected';
+   btn.onclick=()=>{
+    $('width').value=w;
+    if(k!=='L0') $('case').value=k;
+    $('slider').value=k==='L0'?1000:500;
+    if(k==='L0' && mode==='diff') mode='coverage';
+    update();
+   };
+   cell.append(btn);
+  }
+ }
+ $('hint').textContent='点击单元格切换上方对照。底色越亮，数值越大。'+(metric==='voxel_px'?'小字为层级。':'小字为平均体素投影边长。');
+}
+function summary(a,b){
+ $('headline').textContent=labels[b.label]+'　'+b.voxel_px.toFixed(2)+' px / 体素';
+ $('sizes').textContent='L0　'+a.grid+'　→　'+b.grid;
+ const table=$('details');
+ table.replaceChildren();
+ const row=table.insertRow();
+ for(const x of ['指标','L0',b.label==='L0-noise'?'换种子':'L'+b.level]){
+  const th=document.createElement('th');th.textContent=x;row.append(th);
+ }
+ const rows=[
+  ['voxel_px','体素边长 · px'],['coverage_pct','覆盖率 · %'],['coverage_rmse_pp','RMSE · 百分点'],
+  ['split_rms_pp','系统偏差 · 百分点'],['normal_angle_deg','法线角差 · °'],['depth_mae','深度 MAE'],
+  ['tm_foreground_mae','前景颜色 MAE'],['block4_tm_foreground_mae','4×4 颜色 MAE'],
+  ['texture_mib','纹理 · MiB'],['primary_ms','首碰 · ms'],['lit_ms','光照 · ms'],['speedup','加速比 · ×']
+ ];
+ for(const [key,title] of rows){
+  const tr=table.insertRow();
+  tr.insertCell().textContent=title;
+  for(const s of [a,b]) tr.insertCell().textContent=s[key].toFixed(metrics[key][2]);
+ }
+}
+function snap(item,baseline,kind){
+ const {width:w,height:h,samples:n}=item.stats;
+ const image=document.createElement('canvas');
+ image.width=w;image.height=h;
+ const ctx=image.getContext('2d');
+ if(kind==='lit'||kind==='normals'){
+  const img=new Image();
+  img.src='data:image/png;base64,'+item[kind];
+  return img.decode().then(()=>{ctx.drawImage(img,0,0);return image});
+ }
+ const counts=atob(item.coverage), ref=atob(baseline.coverage);
+ const pixels=ctx.createImageData(w,h),buf=pixels.data;
+ for(let i=0;i<w*h;i++){
+  const x=counts.charCodeAt(i),v=255*x/n,j=4*i;
+  if(kind==='coverage') buf[j]=buf[j+1]=buf[j+2]=v;
+  else {
+   const d=Math.max(-1,Math.min(1,(x-ref.charCodeAt(i))/(.2*n)));
+   buf[j]=d>=0?13+242*d:13-39*d;
+   buf[j+1]=d>=0?21+121*d:21-162*d;
+   buf[j+2]=d>=0?30+32*d:30-225*d;
+  }
+  buf[j+3]=255;
+ }
+ ctx.putImageData(pixels,0,0);
+ return image;
+}
+function split(){
+ const pct=mode==='diff'?0:Number($('slider').value)/10;
+ $('test').style.clipPath='inset(0 0 0 '+pct+'%)';
+ $('rule').style.left=pct+'%';
+ $('rule').hidden=pct===0||pct===100;
+}
+function crops(){
+ if(!ready) return;
+ const w=$('ref').width,h=$('ref').height,sw=w/4,sh=h/4;
+ const x=Math.max(0,Math.min(w-sw,Math.round(w*focus[0]-sw/2)));
+ const y=Math.max(0,Math.min(h-sh,Math.round(h*focus[1]-sh/2)));
+ for(const [id,target] of [['ref','crop0'],['test','crop1']]){
+  const canvas=$(target);
+  canvas.width=sw;canvas.height=sh;
+  canvas.getContext('2d').drawImage($(id),x,y,sw,sh,0,0,sw,sh);
+ }
+ $('c0').textContent='L0 局部　('+x+', '+y+')　'+sw+' × '+sh;
+ $('c1').textContent=labels[$('case').value]+(mode==='diff'?'　覆盖率偏差':'　相同位置');
+}
+async function update(){
+ const request=++revision;
+ ready=false;
+ const a=selected().L0, b=selected()[$('case').value];
+ const diff=mode==='diff';
+ summary(a.stats,b.stats);matrix();
+ for(const el of document.querySelectorAll('#tabs button')) el.setAttribute('aria-pressed',el.dataset.mode===mode);
+ $('slider').hidden=diff;
+ $('view').style.cursor=diff?'crosshair':'ew-resize';
+ $('left').textContent=diff?'蓝色 · 命中减少':'左　L0 原始场';
+ $('right').textContent=diff?'橙色 · 命中增加':'右　'+labels[b.stats.label];
+ $('legend').textContent=diff?'显示对照减 L0 的逐像素覆盖率差。±20 个百分点时饱和。移动指针查看局部。':'拖动分界线比较，移动指针联动下方局部图。'+({lit:'完整光照保留高光采样噪声。',normals:'法线以命中覆盖率加权。',coverage:'白色表示所有样本都命中。'})[mode];
+ const [left,right]=await Promise.all([snap(a,a,diff?'coverage':mode),snap(b,a,mode)]);
+ if(request!==revision) return;
+ for(const [id,im] of [['ref',left],['test',right]]){
+  const canvas=$(id);
+  canvas.width=im.width;canvas.height=im.height;
+  canvas.getContext('2d').drawImage(im,0,0);
+ }
+ for(const [id,item,kind,img] of [['save0',a,diff?'coverage':mode,left],['save1',b,mode,right]]){
+  $(id).href=item[kind]&&kind!=='coverage'?'data:image/png;base64,'+item[kind]:img.toDataURL('image/png');
+  $(id).download=[$('scene').value,item.stats.width,item.stats.label,kind].join('-')+'.png';
+ }
+ ready=true;split();crops();
+}
+for(const key of ['case','width','scene']) $(key).onchange=()=>{$('slider').value=500;update()};
+$('metric').onchange=matrix;
+$('slider').oninput=split;
+for(const el of document.querySelectorAll('#tabs button')) el.onclick=()=>{mode=el.dataset.mode;update()};
+function aim(e){
+ const box=$('view').getBoundingClientRect();
+ focus=[(e.clientX-box.left)/box.width,(e.clientY-box.top)/box.height];
+ if((e.buttons&1) && mode!=='diff'){
+  $('slider').value=Math.round(focus[0]*1000);split();
+ }
+ crops();
+}
+$('view').onpointerdown=e=>{$('view').setPointerCapture(e.pointerId);aim(e)};
+$('view').onpointermove=aim;
+update();
+</script>
+</body>
+</html>
+

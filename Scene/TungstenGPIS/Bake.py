@@ -11,7 +11,7 @@ BUILD = ROOT / "build/windows-vs2022"
 OBJECTS = ("ChessSet", "CoffeeMug", "Statue", "DragonGPIS")
 
 
-def compile_baker(folder):
+def compile_baker(folder, source_name="Bake.cpp", executable="TungstenBake.exe"):
     cache = (BUILD / "CMakeCache.txt").read_text(encoding="utf-8").splitlines()
     vs = next(Path(line.split("=", 1)[1]) for line in cache if line.startswith("CMAKE_GENERATOR_INSTANCE:"))
     vcvars = (vs / "VC/Auxiliary/Build/vcvars64.bat").resolve(strict=True)
@@ -20,12 +20,12 @@ def compile_baker(folder):
         "cl.exe", "/nologo", "/EHsc", "/std:c++17", "/MD", "/O2", "/bigobj", "/DNOMINMAX",
         "/DNDEBUG", "/D__TBB_NO_IMPLICIT_LINKAGE=1",
         *["/I" + str(deps / "include" / d) for d in ("", "Imath", "OpenEXR")],
-        str(ROOT / "Scene/TungstenGPIS/Bake.cpp"), "/FeTungstenBake.exe", "/link", "/LIBPATH:" + str(deps / "lib"),
+        str(ROOT / "Scene/TungstenGPIS" / source_name), "/Fe" + executable, "/link", "/LIBPATH:" + str(deps / "lib"),
         "openvdb.lib", "tbb.lib", "blosc.lib", "Imath-3_1.lib",
     ]
     command = f'call "{vcvars}" && ' + subprocess.list2cmdline(args)
     subprocess.run(command, cwd=folder, shell=True, check=True)
-    return folder / "TungstenBake.exe"
+    return folder / executable
 
 
 def main():

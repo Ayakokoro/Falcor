@@ -116,9 +116,7 @@ struct PassParameters
 #if GPIS_NATIVE_GRID
     float gBakedLatticeSpacing;
 #endif
-#if GPIS_BAKED_MOUNTAIN
-    uint gMountainPrimaryNormals;
-#endif
+    uint gPrimaryNormals;
 #if GPIS_SECOND_FIELD
     uint gSurfaceEnabled, gCloudEnabled;
     float3 gCloudCenter, gCloudRadii;
@@ -379,15 +377,14 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         }
         previousWasCloud = cloudHit;
 #endif
-#if GPIS_BAKED_MOUNTAIN
-        if (CB.gMountainPrimaryNormals != 0u)
+        if (CB.gPrimaryNormals != 0u)
         {
-            float3 n = gradient * rsqrt(max(dot(gradient, gradient), 1.e-30f));
+            float n2 = dot(gradient, gradient);
+            float3 n = n2 > 0.f ? gradient * rsqrt(n2) : -direction;
             // Nonnegative world arclength denotes a hit; -1 keeps zero-distance hits distinct from misses.
             gOutput[pixel] = hit ? float4(dot(n, direction) > 0.f ? -n : n, distance) : float4(0.f, 0.f, 0.f, -1.f);
             return;
         }
-#endif
 #ifdef GPIS_SDF_GROUND
         groundHit = !hit && planeT > 0.f && planeT < lightDistance;
         previousGround = groundHit;

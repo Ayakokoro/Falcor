@@ -8,6 +8,9 @@
 namespace TabulatedFormat
 {
 constexpr uint32_t kMagic = 0x31535047; // GPS1
+// Optional trailer after all objects: tag followed by float[3] per object.
+// The valid ray domain ends inside the final cell of a padded LOD.
+constexpr uint32_t kDomainTag = 0x50494c43; // CLIP
 constexpr uint32_t kSlabDepth = 8;
 struct FileHeader
 {

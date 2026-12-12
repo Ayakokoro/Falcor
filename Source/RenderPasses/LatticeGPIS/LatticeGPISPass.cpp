@@ -111,6 +111,7 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("sdfDirectOnly", options.sdfDirectOnly);
     props.getTo("sdfPrimaryAlbedo", options.sdfPrimaryAlbedo);
     props.getTo("sdfPrimaryDistance", options.sdfPrimaryDistance);
+    props.getTo("sdfPrimaryNormals", options.sdfPrimaryNormals);
     props.getTo("meshFile", options.meshFile);
     props.getTo("mountainGPISFile", options.mountainGPISFile);
     props.getTo("mountainLOD", options.mountainLOD);
@@ -539,6 +540,7 @@ Properties LatticeGPISPass::getProperties() const
     props["sdfDirectOnly"] = mOptions.sdfDirectOnly;
     props["sdfPrimaryAlbedo"] = mOptions.sdfPrimaryAlbedo;
     props["sdfPrimaryDistance"] = mOptions.sdfPrimaryDistance;
+    props["sdfPrimaryNormals"] = mOptions.sdfPrimaryNormals;
     props["meshFile"] = mOptions.meshFile;
     props["mountainGPISFile"] = mOptions.mountainGPISFile;
     props["mountainLOD"] = mOptions.mountainLOD;
@@ -765,7 +767,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gSeed"] = mOptions.seed + mFrameIndex;
     cb["gUseRussianRoulette"] = uint32_t(mOptions.useRussianRoulette);
     cb["gRussianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
-    cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryDistance || ((mpSdfMaterial || tabulated) && mOptions.sdfPrimaryRM));
+    cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryDistance || mOptions.sdfPrimaryNormals ||
+                                      ((mpSdfMaterial || tabulated) && mOptions.sdfPrimaryRM));
     cb["gSdfPrimaryDistance"] = uint32_t(mOptions.sdfPrimaryDistance);
     if (useSun)
     {
@@ -803,7 +806,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gKernelRadiusInEll"] = native ? native->kernelRadiusInEll() : mOptions.kernelRadiusInEll;
     if (native)
         cb["gBakedLatticeSpacing"] = bakedCloud ? mOptions.latticeSpacingInEll * native->minEll() : native->latticeSpacing();
-    if (mOptions.usesBakedMountain()) cb["gMountainPrimaryNormals"] = uint32_t(mOptions.mountainPrimaryNormals);
+    cb["gPrimaryNormals"] = uint32_t(mOptions.sdfPrimaryNormals || (mOptions.usesBakedMountain() && mOptions.mountainPrimaryNormals));
     if (tabulated) cb["gFieldBandSigma"] = mOptions.tabulatedOctree ? mOptions.tabulatedOctreeSigma : 0.f;
     else if (mOptions.usesUnifiedField() || mpSdfLevel) cb["gFieldBandSigma"] = mpSdfLevel ? 0.f : mOptions.activeBandSigma();
     if (mOptions.decodesDensity())
@@ -1019,6 +1022,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         }
         changed |= widget.checkbox("Show primary albedo", options.sdfPrimaryAlbedo);
         changed |= widget.checkbox("Primary distance", options.sdfPrimaryDistance);
+        changed |= widget.checkbox("Primary normals and depth", options.sdfPrimaryNormals);
         static const Gui::DropdownList modes = {{0, "Single level"}, {1, "Two levels (Tungsten)"}, {2, "Two levels (gradient matched)"}};
         changed |= widget.dropdown("Lattice mode", modes, options.latticeMode);
         widget.tooltip("Two independent stationary lattices per ray segment. Gradient matching targets local slope variance.");

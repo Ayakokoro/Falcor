@@ -63,6 +63,10 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     parser.add_argument("--pair-capacity", type=int, choices=(16, 32, 64), default=pair_capacity,
                         help="Gaussian pairs cached per ray in mode 0 (scene default %(default)s).")
     parser.add_argument("--octree-sigma", type=float, help="Statistical half-band for octree skipping in local sigma.")
+    if name in ("ChessSet", "DragonGPIS"):
+        parser.add_argument("--lod", type=int, choices=range(5), default=0, help="Baked GPIS level, 0 for the original field.")
+        parser.add_argument("--lod-method", choices=("point", "project", "variance", "gradient", "acf"),
+                            help="Filter used for --lod 1 through 4. Defaults to project.")
     parser.add_argument("--output", type=Path, help="Output PNG file. Linear RGBA is saved next to it as NumPy data.")
     args = parser.parse_args()
     aspect = resolution[0] / resolution[1]
@@ -71,6 +75,14 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     if min(width, height, args.samples) < 1:
         parser.error("Choose a positive width, height and sample count.")
     stem = name + ("-primary" if args.primary else "")
+    if getattr(args, "lod", 0):
+        label = f"L{args.lod}-{args.lod_method or 'project'}"
+        asset = ROOT / "build" / "TungstenGPIS" / "lod" / name / (label + ".gpis")
+        if not asset.is_file():
+            parser.error(f"Missing {asset}. Run python Scene/TungstenGPIS/BakeLOD.py --scene {name} --levels {args.lod}")
+        stem += "-" + label
+    elif getattr(args, "lod_method", None):
+        parser.error("--lod-method requires --lod 1 through 4.")
     if args.lattice_mode:
         stem += f"-lattice{args.lattice_mode}"
     output = args.output or ROOT / "build" / "TungstenGPIS" / (stem + ".png")

@@ -118,6 +118,64 @@ python -B Scene/TungstenGPIS/ValidateOctree.py --scene DragonGPIS --width 128 --
 
 `ValidateOctree.py` 在指定的格点模式内切换八叉树，对相同相机和随机种子逐帧比较命中遮罩、首碰距离、反照率和光照 RGB。它正序和反序各测一轮，报告 GPIS 通道的 GPU 耗时中位数，排除加载、建树、着色器编译和读回。结果在 `build/TungstenGPIS/octree/*.json`。双层报告同样带有 `-lattice1` 或 `-lattice2` 后缀。
 
+## 从已有 GPIS 生成和验证粗层
+
+DragonGPIS 和 ChessSet 支持直接从原始 `.gpis` 生成 L1 到 L4。各级独立读取 L0 的统计量，每一级的体素边长为原来的 \(f=2^L\) 倍。保持相机、材质、物体变换与有效包围盒不变。末端不齐的节点按常数延拓，文件尾的 `CLIP` 限制求交范围。当前拟合假设 L0 的振幅和相关长度沿 Z 轴不变，适用于这两个场景。
+
+在上面的 Release 环境中执行以下命令。前两步需要原始场景的 `.gpis` 文件。可通过 `--scene ChessSet --levels 2` 单独烘焙一个层级。生成完整报告时需要两组场景和全部层级的校验与渲染结果。
+
+```powershell
+./tools/.packman/cmake/bin/cmake.exe --build build/windows-vs2022 --config Release --target LatticeGPISPass
+python -B Scene/TungstenGPIS/BakeLOD.py
+python -B Scene/TungstenGPIS/CheckLOD.py
+python -B Scene/TungstenGPIS/ValidateGPISLOD.py --scene DragonGPIS --width 160 --samples 256 --frames 16 --lattice-mode 2
+python -B Scene/TungstenGPIS/ValidateGPISLOD.py --scene ChessSet --width 160 --samples 256 --frames 16 --lattice-mode 2
+python -B Scene/TungstenGPIS/LODReport.py
+```
+
+生成文件在 `build/TungstenGPIS/lod/<场景名>/`，总表和交互对照在其上级目录的 `metrics.csv` 和 `report.html`。普通命令行渲染默认使用 L0。显式选择粗层后，默认使用 `project`。下列两行可单独预览粗层。
+
+```powershell
+python -B Scene/DragonGPIS/RenderGPIS.py --lod 3 --lod-method project --lattice-mode 2 --width 160 --samples 256
+python -B Scene/ChessSet/RenderGPIS.py --lod 2 --lod-method project --lattice-mode 2 --width 160 --samples 256
+```
+
+### 烘焙方法
+
+| `--lod-method` | 粗均值 μ | 粗振幅 σ | 粗相关长度 ℓ |
+|---|---|---|---|
+| `point` | 直接抽取 | 直接抽取 | 直接抽取 |
+| `project` | 最小二乘投影 | 直接抽取 | 直接抽取 |
+| `variance` | 最小二乘投影 | 补偿残差方差 | 直接抽取 |
+| `gradient` | 最小二乘投影 | 补偿残差方差 | 匹配三轴平均梯度方差 |
+| `acf` | 最小二乘投影 | 补偿残差方差 | 拟合多个距离的自协方差 |
+
+投影最小化粗网格三线性重建在细网格节点上的平方误差。用实际存储的 FP16 均值重建后，计算残差 \(R=\mu_0-I\mu_L\)。在每个粗节点周围的 \((f+1)^3\) 个细节点上取统计量，补偿后 \(\sigma_L^2=\mathbb E[\sigma_0^2]+\operatorname{Var}(R)\)。
+
+梯度方法用细格边的有限差分，按轴去除平均斜率，令 \(\sigma_L^2/\ell_L^2\approx\mathbb E[\sigma_0^2/\ell_0^2]+\operatorname{tr}(\operatorname{Cov}(\nabla R))/3\)。ACF 方法把局部平方指数核均值和中心化残差自协方差相加，用点对数加权拟合单一相关长度。L1、L2 使用 1、2 个细格的距离，L3 加入 4，L4 再加入 8。两种方法均为局部平稳、各向同性近似。三线性参数场的导数、双层格点的插值和首碰条件可能使渲染统计偏离拟合目标。
+
+### 如何读结果
+
+同一场景固定相机、随机种子和渲染设置，另渲染独立种子的 L0 估计采样波动。首碰通道用 `sdfPrimaryNormals` 和 `sdfPrimaryDistance` 输出世界空间法线和距离，排除地面。完整光照保留地面与环境。报告的覆盖率 RMSE 以百分点为单位，逐像素比较首碰概率。法线与深度误差用双方较小的覆盖率加权。前景颜色误差由 L0 覆盖率加权，报告使用固定的 Reinhard 映射与 1/2.2 次幂，日常预览使用原场景色调映射。
+
+CSV 中的 `coverage_split_mse` 是前半和后半样本分别得到的配对覆盖率差的乘积均值，用于估计系统偏差的均方。有限采样时它可以为负，`split_rms_pp` 先截到非负再开方并换算为百分点。纹理数据量只含 μ、σ、ℓ，未计八叉树与资源对齐。GPU 耗时取预热后 GPIS 通道单帧的中位数。
+
+### 跨图像分辨率对照
+
+先完成两个场景的 `BakeLOD.py` 和 `CheckLOD.py`。使用相同的 Release 环境，在仓库根目录执行以下命令。
+
+```powershell
+python -B Scene/TungstenGPIS/ResolutionStudy.py --render
+```
+
+渲染中断后，用 `--resume` 代替 `--render` 可以保留已完成的场景与图像尺寸组合。更改了场景资产、着色器或实验设置后，请使用 `--render` 全量重测。
+
+每个场景分别以 128×64、256×128、512×256 和 1024×512 的分辨率渲染。各分辨率都包含 L0、独立种子的 L0、L1 至 L4 的 `project`，以及 L4 的 `point` 和 `gradient`。每组都渲染 128 spp 的首碰和 128 spp 的完整光照，保持双层格点模式 2、每层 0.5 倍相关长度的格距和 3σ 八叉树。每组计时取预热后 8 帧的 GPU 耗时中位数。
+
+结果保存在 `build/TungstenGPIS/lod/resolutions/`。打开 `index.html` 可以拖动分界线、放大同一位置的局部图、查看逐像素覆盖率差异。下方表格按图像分辨率和体素层级排列，点击数值即可切换。另有 `metrics.csv`、各场景的 `-normals.svg` 与 `-lit.svg` 局部对照图。每组原始 PNG 和 NumPy 数据保存在 `<场景名>/<图像宽度>/`。去掉 `--render` 可重新校验已有数据并生成报告。
+
+体素的平均投影边长按 L0 的每像素统计量估算。记相机水平视场角为 \(\theta_x\)，图像宽度为 \(W\)，以像素为单位的焦距为 \(f=W/(2\tan(\theta_x/2))\)。将 L0 的平均首碰距离按像素中心射线换算为轴向深度 \(z\)，体素边长 \(h\) 对应的屏幕平行线段长约为 \(fh/z\) 像素。全图取 L0 命中概率加权的均值。龙和棋子的水平视场角分别固定为 45° 和 25°。若调整相机，需要同步修改 `ResolutionStudy.py` 中的 `FOV_X`。
+
 ## 重新烘焙
 
 每个场景的本地 `.gpis` 保存在各自的 Scene 目录中。四个生成文件合计约 1.50 GB，已单独列入 Git 忽略规则。现有文件可以直接渲染。新检出或清理了这些资产时，可从 `sparse-conv-gpis-tungsten/gpis-scenes` 下的原始 VDB 重新生成。

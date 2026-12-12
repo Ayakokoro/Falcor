@@ -631,7 +631,7 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
     [loop] for (int id = 0; id < int(gField.objectCount); ++id)
     {
         float4 layout = gField.clipLevels[id];
-        float3 upper = layout.xyz + layout.w * float3(gField.objectCells[id].xyz);
+        float3 upper = layout.xyz + layout.w * gField.validCells[id];
         float2 span = float2(tNear, hitDistance);
         if (!clipBox(origin, direction, layout.xyz, upper, span)) continue;
         float distance, unused;
