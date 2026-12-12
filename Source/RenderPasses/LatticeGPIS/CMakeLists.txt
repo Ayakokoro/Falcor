@@ -2,6 +2,10 @@ add_library(GPISDensityStorage STATIC
     DensityClipmap.h
     DensityClipmap.cpp
     DensityGridUtils.h
+    CloudGPISLOD.h
+    CloudGPISLOD.cpp
+    CloudTransmissionFit.cpp
+    CloudTransmissionFit.h
     DensityClipmap.slang
     MeshClipmap.h
     MeshClipmap.cpp

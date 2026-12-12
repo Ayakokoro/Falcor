@@ -124,6 +124,24 @@ and clipmapLevels control this shared layout. fieldBlendWidth is measured in
 world-distance units. The field transitions between the mesh and density
 parameters before the ray samples its first zero crossing.
 
+For a standalone cloud with a fixed LOD, run this command from the repo root
+with the built tools on PATH.
+    CloudGPISBake Scene/MountainCloud/CloudBand.vdb build/cloud-lod/CloudBand-512-64.vdb --resolution 512 --coarse-resolution 64
+Open Scene/MountainCloud/RenderCloudLOD.py in Mogwai or pass cloudLODFile
+to the graph factory. cloudLOD selects "fine", "point", "average", "isotropic"
+or "directional". The latter two match the local value and gradient covariance
+of the unresolved mean plus the fine prior. They share a scalar extinction
+calibration and differ by the projection of the precision tensor onto the ray.
+The "calibrated" and "averageCalibrated" variants independently match local
+survival on 24 lines per active node with two prefix lengths. They share the
+same random paths. The first keeps the directional kernel, the second uses
+the average-density mean and the constant fine prior. Rendering keeps the
+full cubic intersection. Set --transmission-samples to an even number
+(default 64) or 0 to skip both variants.
+Use --grid, --amplitude, --correlation-length and --extinction-scale to change
+the input or prior at bake time. The validation script in the same directory,
+ValidateCloudLOD.py, reads both the VDB and its JSON sidecar.
+
 Open Scene/MountainCloud/RenderMountainLOD.py to compare fixed levels of
 the mountain alone. It bakes one OpenVDB asset and accepts "fine",
 "meanOnly", and "filtered" through set_mountain_lod() in the Mogwai console.

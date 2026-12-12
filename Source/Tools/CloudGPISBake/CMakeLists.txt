@@ -1,0 +1,5 @@
+add_falcor_executable(CloudGPISBake)
+target_sources(CloudGPISBake PRIVATE CloudGPISBakeMain.cpp)
+target_include_directories(CloudGPISBake PRIVATE ${PROJECT_SOURCE_DIR}/Source/RenderPasses/LatticeGPIS)
+target_link_libraries(CloudGPISBake PRIVATE args GPISDensityStorage)
+target_source_group(CloudGPISBake "Tools")

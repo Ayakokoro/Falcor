@@ -1,4 +1,5 @@
 add_subdirectory(FalcorTest)
+add_subdirectory(CloudGPISBake)
 add_subdirectory(ImageCompare)
 add_subdirectory(MeshSDFBake)
 add_subdirectory(RenderGraphEditor)

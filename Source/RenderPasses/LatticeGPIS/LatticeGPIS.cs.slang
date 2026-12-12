@@ -188,10 +188,16 @@ bool sunVisible(float3 hit, float3 gradient, uint flightSeed, uint groupIndex)
     // gradient. An origin offset would invalidate the birth constraint.
     float distance, cloudWeight;
     float3 ignoredGradient;
+#if GPIS_BAKED_MATERIAL
     SdfMaterialHit ignoredMaterial;
+#endif
     return !unifiedGPISIntersect(hit, CB.gSunDirection, span.x, span.y, latticeHash(flightSeed ^ 0x94d049bbu),
                                 CB.gBakedLatticeSpacing, CB.gKernelRadiusInEll, 0.f, true, gradient, groupIndex,
-                                distance, ignoredGradient, cloudWeight, ignoredMaterial);
+                                distance, ignoredGradient, cloudWeight
+#if GPIS_BAKED_MATERIAL
+                                , ignoredMaterial
+#endif
+                                );
 }
 #endif
 
@@ -356,9 +362,11 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
             continue;
         }
 #endif
-#if GPIS_TEXTURED_MESH || GPIS_BAKED_MATERIAL
+#if GPIS_TEXTURED_MESH || GPIS_BAKED_MATERIAL || GPIS_BAKED_CLOUD
         // Cosine sampling cancels Lambert's cosine / pi term in the path weight.
-#if GPIS_BAKED_MATERIAL
+#if GPIS_BAKED_CLOUD
+        float3 albedo = CB.gCloudColor;
+#elif GPIS_BAKED_MATERIAL
         float3 albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u);
 #elif GPIS_UNIFIED_FIELD && !GPIS_BAKED_MOUNTAIN
         float3 albedo = CB.gCloudColor;

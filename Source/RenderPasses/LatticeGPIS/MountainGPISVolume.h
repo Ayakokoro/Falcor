@@ -5,13 +5,20 @@ enum class MountainLOD : uint32_t { Fine, MeanOnly, Filtered };
 FALCOR_ENUM_INFO(MountainLOD, {{MountainLOD::Fine, "fine"}, {MountainLOD::MeanOnly, "meanOnly"}, {MountainLOD::Filtered, "filtered"}});
 FALCOR_ENUM_REGISTER(MountainLOD);
 
+enum class CloudLOD : uint32_t { Fine, Point, Average, Isotropic, Directional, Calibrated, AverageCalibrated };
+FALCOR_ENUM_INFO(CloudLOD, {{CloudLOD::Fine, "fine"}, {CloudLOD::Point, "point"}, {CloudLOD::Average, "average"},
+                           {CloudLOD::Isotropic, "isotropic"}, {CloudLOD::Directional, "directional"},
+                           {CloudLOD::Calibrated, "calibrated"}, {CloudLOD::AverageCalibrated, "averageCalibrated"}});
+FALCOR_ENUM_REGISTER(CloudLOD);
+
 /** A native, fixed-LOD parameter grid. All LODs share bounds and a world-space noise lattice. */
 class MountainGPISVolume
 {
 public:
-    enum class Format { Mountain, MeshSdf };
+    enum class Format { Mountain, MeshSdf, Cloud };
     MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, MountainLOD lod,
                        Format format = Format::Mountain);
+    MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, CloudLOD lod);
     void bind(const Falcor::ShaderVar& field, bool suppressNoise = false, bool directionalKernel = true) const;
     const Falcor::AABB& bounds() const { return mBounds; }
     Falcor::int3 cells() const { return mCells; }
@@ -21,6 +28,8 @@ public:
     bool hasSpatialFit() const { return bool(mpSpatialPrecision); }
 
 private:
+    MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, Format format,
+                       const char* meanName, bool filtered, bool directional);
     Falcor::ref<Falcor::Texture> mpMean, mpSigma, mpEll;
     Falcor::ref<Falcor::Buffer> mpSpatialPrecision;
     Falcor::AABB mBounds;

@@ -7,6 +7,9 @@
 #ifndef GPIS_BAKED_MOUNTAIN
 #define GPIS_BAKED_MOUNTAIN 0
 #endif
+#ifndef GPIS_BAKED_CLOUD
+#define GPIS_BAKED_CLOUD 0
+#endif
 #ifndef GPIS_BAKED_MATERIAL
 #define GPIS_BAKED_MATERIAL 0
 #endif
@@ -16,7 +19,7 @@
 #ifndef GPIS_SPATIAL_FIT
 #define GPIS_SPATIAL_FIT 0
 #endif
-#define GPIS_NATIVE_GRID ((GPIS_BAKED_MOUNTAIN != 0) || (GPIS_SDF_LOD != 0))
+#define GPIS_NATIVE_GRID ((GPIS_BAKED_MOUNTAIN != 0) || (GPIS_SDF_LOD != 0) || (GPIS_BAKED_CLOUD != 0))
 
 #if GPIS_UNIFIED_FIELD
 typedef float4 ClipNodeValue; // mean, amplitude, correlation length, cloud weight
@@ -138,10 +141,17 @@ int3 clipCellCount()
 ClipNodeValue clipNode(int level, int3 node)
 {
 #if GPIS_NATIVE_GRID
+    float mean = gField.mountainMean.Load(int4(node, 0));
     float2 parameters = gField.mountainParameters;
     if (gField.mountainFitted != 0u)
         parameters = float2(gField.mountainSigma.Load(int4(node, 0)), gField.mountainEll.Load(int4(node, 0)));
-    return float4(gField.mountainMean.Load(int4(node, 0)), parameters, 0.f);
+#if GPIS_BAKED_CLOUD
+    // Fixed-prior cloud levels reserve 5 * fineSigma for exact vacuum.
+    // Fitted levels encode vacuum directly in their amplitude field.
+    else if (mean >= 5.f * parameters.x)
+        parameters.x = 0.f;
+#endif
+    return float4(mean, parameters, float(GPIS_BAKED_CLOUD));
 #else
     int3 address = node + gField.clipOffsets[level].xyz;
     address -= int3(address >= gField.clipResolution) * gField.clipResolution;

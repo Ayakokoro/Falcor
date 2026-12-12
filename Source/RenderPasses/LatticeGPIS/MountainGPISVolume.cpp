@@ -50,6 +50,22 @@ ref<Buffer> loadPrecision(ref<Device> device, openvdb::io::File& file, const ope
 }
 
 MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem::path& path, MountainLOD lod, Format format)
+    : MountainGPISVolume(device, path, format, lod == MountainLOD::Fine ? nullptr : "mean_L1",
+                         lod == MountainLOD::Filtered, format == Format::MeshSdf)
+{}
+
+MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem::path& path, CloudLOD lod)
+    : MountainGPISVolume(device, path, Format::Cloud,
+                         lod == CloudLOD::Fine ? nullptr : lod == CloudLOD::Point ? "point_L1" :
+                         lod == CloudLOD::Average ? "average_L1" :
+                         lod == CloudLOD::AverageCalibrated ? "average_calibrated_L1" :
+                         lod == CloudLOD::Calibrated ? "mean_calibrated_L1" : "mean_L1",
+                         lod == CloudLOD::Isotropic || lod == CloudLOD::Directional || lod == CloudLOD::Calibrated,
+                         lod == CloudLOD::Directional || lod == CloudLOD::Calibrated)
+{}
+
+MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem::path& path, Format format,
+                                       const char* meanName, bool filtered, bool directional)
 {
     openvdb::initialize();
     openvdb::io::File file(path.string());
@@ -57,9 +73,9 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
     const bool meshSdf = format == Format::MeshSdf;
     const char* fineName = meshSdf ? "sdf" : "mean_L0";
     const auto meta = file.readGridMetadata(fineName);
-    FALCOR_CHECK(meta && meta->metaValue<int32_t>(meshSdf ? "gpis.lodVersion" : "mountain.version") == 1,
+    const std::string prefix = meshSdf ? "gpis." : format == Format::Cloud ? "cloud." : "mountain.";
+    FALCOR_CHECK(meta && meta->metaValue<int32_t>(prefix + (meshSdf ? "lodVersion" : "version")) == 1,
                  "Unsupported baked GPIS version in '{}'.", path);
-    const std::string prefix = meshSdf ? "gpis." : "mountain.";
     mFineParameters = float2(meta->metaValue<float>(prefix + (meshSdf ? "fineSigma" : "sigma")),
                              meta->metaValue<float>(prefix + (meshSdf ? "fineEll" : "ell")));
     mLatticeSpacing = meta->metaValue<float>(prefix + "latticeSpacing");
@@ -69,16 +85,16 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
     FALCOR_CHECK(all(isfinite(mFineParameters)) && mFineParameters.x >= 0.f && std::isfinite(mMaxEll) &&
                  mMinEll > 0.f && mMinEll <= mFineParameters.y && mFineParameters.y <= mMaxEll &&
                  std::isfinite(mLatticeSpacing) && mLatticeSpacing > 0.f &&
-                 std::isfinite(mKernelRadiusInEll) && mKernelRadiusInEll > 0.f, "Invalid mountain GP kernel metadata in '{}'.", path);
+                 std::isfinite(mKernelRadiusInEll) && mKernelRadiusInEll > 0.f, "Invalid GPIS kernel metadata in '{}'.", path);
 
-    const auto mean = openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid(lod == MountainLOD::Fine ? fineName : "mean_L1"));
+    const auto mean = openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid(meanName ? meanName : fineName));
     FALCOR_CHECK(mean && mean->transform().isLinear(), "Expected a native float mean grid in '{}'.", path);
     const auto box = mean->evalActiveVoxelBoundingBox();
     const auto size = box.dim();
     const auto& transform = mean->transform();
     const auto origin = transform.indexToWorld(box.min());
     mVoxelSize = float(transform.voxelSize().x());
-    FALCOR_CHECK(mVoxelSize > 0.f && std::isfinite(mVoxelSize), "Invalid mountain GP voxel width in '{}'.", path);
+    FALCOR_CHECK(mVoxelSize > 0.f && std::isfinite(mVoxelSize), "Invalid GPIS voxel width in '{}'.", path);
     const auto maxDim = device->getGfxDevice()->getDeviceInfo().limits.maxTextureDimension3D;
     for (int axis = 0; axis < 3; ++axis)
     {
@@ -87,7 +103,7 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
         const auto step = transform.baseMap()->applyJacobian(basis);
         FALCOR_CHECK((step - basis * double(mVoxelSize)).length() < 1.e-5 * mVoxelSize &&
                      box.min()[axis] == 0 && size[axis] >= 2 && uint32_t(size[axis]) <= maxDim,
-                     "Mountain grid must be axis-aligned, isotropic and fit a 3D texture (axis {}, dimension {}).", axis, size[axis]);
+                     "GPIS grid must be axis-aligned, isotropic and fit a 3D texture (axis {}, dimension {}).", axis, size[axis]);
         mCells[axis] = size[axis] - 1;
         mBounds.minPoint[axis] = float(origin[axis]);
     }
@@ -96,26 +112,28 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
     const double longestFlight = std::hypot(double(extent.x), double(extent.y), double(extent.z));
     FALCOR_CHECK(all(isfinite(mBounds.minPoint)) && all(isfinite(mBounds.maxPoint)) &&
                  (longestFlight + double(mKernelRadiusInEll) * mMaxEll) / mLatticeSpacing < 8388608.,
-                 "Mountain GP bounds exceed float lattice precision in '{}'.", path);
+                 "GPIS bounds exceed float lattice precision in '{}'.", path);
 
     auto upload = [&](const openvdb::FloatGrid::Ptr& grid, float minValue, float maxValue) {
         FALCOR_CHECK(grid && grid->transform() == transform && grid->evalActiveVoxelBoundingBox() == box &&
-                     grid->activeVoxelCount() == box.volume(), "Baked mountain parameter grids must cover the same full node domain.");
+                     grid->activeVoxelCount() == box.volume(), "Baked GPIS parameter grids must cover the same full node domain.");
         openvdb::tools::Dense<float, openvdb::tools::LayoutXYZ> dense(box);
         openvdb::tools::copyToDense(*grid, dense);
         const float* data = dense.data();
         FALCOR_CHECK(std::all_of(data, data + box.volume(), [=](float v) { return v >= minValue && v <= maxValue; }),
-                     "Invalid samples in baked mountain grid '{}'.", grid->getName());
+                     "Invalid samples in baked GPIS grid '{}'.", grid->getName());
         return device->createTexture3D(size.x(), size.y(), size.z(), ResourceFormat::R32Float, 1, data,
                                        ResourceBindFlags::ShaderResource);
     };
     const float maxFloat = std::numeric_limits<float>::max();
     mpMean = upload(mean, -maxFloat, maxFloat);
-    if (lod == MountainLOD::Filtered)
+    if (filtered)
     {
         mpSigma = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("sigma_L1")), 0.f, maxFloat);
         mpEll = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("ell_L1")), mMinEll, mMaxEll);
-        if (meshSdf && (*mean)["gpis.spatialVersion"])
+        // Older mesh bakes can be isotropic only. An explicit directional cloud
+        // request must always find the fitted tensor field.
+        if (directional && (!meshSdf || (*mean)["gpis.spatialVersion"]))
             mpSpatialPrecision = loadPrecision(device, file, *mean);
     }
 }
