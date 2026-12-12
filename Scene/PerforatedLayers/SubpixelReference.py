@@ -145,8 +145,8 @@ def reference(width, height, camera_z, focal_length, frame_height=24., offset=(0
             "depth_mass": fd+rd, "front_depth": conditional(fd, front), "rear_depth": conditional(rd, rear)}
 
 
-def ray_z(width, height, camera_z, focal_length, seeds, frame_height=24.):
-    """Signed unit-ray Z per seed and pixel, following GPISCameraRay.slang for the axial camera."""
+def camera_directions(width, height, focal_length, seeds, frame_height=24.):
+    """Unit directions in camera-local coordinates, following GPISCameraRay.slang."""
     def hash32(x):
         x = (x ^ (x >> 16)) * np.uint32(0x7feb352d)
         x = (x ^ (x >> 15)) * np.uint32(0x846ca68b)
@@ -162,4 +162,10 @@ def ray_z(width, height, camera_z, focal_length, seeds, frame_height=24.):
     focal_px = height * focal_length / frame_height
     dx = (np.arange(width, dtype=np.float32) + (.5-width*.5) + tent(hash32(seed))) / focal_px
     dy = (np.arange(height, dtype=np.float32)[:, None] + (.5-height*.5) + tent(hash32(seed + np.uint32(1)))) / focal_px
-    return -1. / np.sqrt(1. + dx*dx + dy*dy)
+    length = np.sqrt(1. + dx*dx + dy*dy)
+    return np.stack((dx, -dy, -np.ones_like(dx)), axis=-1) / length[..., None]
+
+
+def ray_z(width, height, camera_z, focal_length, seeds, frame_height=24.):
+    """Signed unit-ray Z per seed and pixel for the axial camera."""
+    return camera_directions(width, height, focal_length, seeds, frame_height)[..., 2]

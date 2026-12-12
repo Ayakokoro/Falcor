@@ -7,6 +7,40 @@
 
 namespace Falcor
 {
+GPU_TEST(MeshGPISDirectionalCubic)
+{
+    ctx.createProgram("Tests/Rendering/MeshDirectionalCubic.cs.slang", "main");
+    auto device = ctx.getDevice();
+    const float values[8] = {.8f, .3f, .2f, .9f, .4f, .7f, .5f, .1f};
+    auto volume = device->createTexture3D(2, 2, 2, ResourceFormat::R32Float, 1, values, ResourceBindFlags::ShaderResource);
+    float4 precision[16];
+    for (int i = 0; i < 8; ++i)
+    {
+        precision[2*i] = float4(2.f + i, 3.f, 4.f, 0.f);
+        precision[2*i + 1] = float4(.25f, -.5f, .75f, 0.f);
+    }
+    auto field = ctx["gField"];
+    field["mountainCells"] = int3(1);
+    field["mountainMean"] = volume;
+    field["mountainSigma"] = volume;
+    field["mountainEll"] = volume;
+    field["mountainFitted"] = 1u;
+    field["spatialEnabled"] = 1u;
+    field["spatialEllBounds"] = float2(.01f, 10.f);
+    field["spatialPrecision"] = device->createStructuredBuffer(2 * sizeof(float4), 8, ResourceBindFlags::ShaderResource,
+                                                              MemoryType::DeviceLocal, precision);
+    ctx.allocateStructuredBuffer("result", 8);
+    ctx.runProgram(8, 1, 1);
+    const auto data = ctx.readBuffer<float4>("result");
+    // Direction proportional to (8, -6, 5), including all three signed cross terms.
+    for (int i = 0; i < 8; ++i)
+    {
+        const double q = ((2. + i)*64 + 3.*36 + 4.*25 + 2.*(-.25*48 - .5*40 - .75*30)) / 125.;
+        EXPECT_LT(std::abs(data[i].w - 1. / std::sqrt(q)), 2.e-6);
+        for (int k = 0; k < 3; ++k) EXPECT_LT(data[i][k], 2.e-6f);
+    }
+}
+
 CPU_TEST(MeshGPISLODProjectionAndPrior)
 {
     openvdb::initialize();

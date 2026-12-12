@@ -21,7 +21,7 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
                                   double padding, bool material, std::optional<int> materialResolution,
                                   std::optional<int> samples, std::optional<std::filesystem::path> albedo, const std::string& axis,
                                   bool fitLod, std::optional<float> fineAmplitude, std::optional<float> fineLength,
-                                  std::optional<int> coarseResolution, std::optional<int> coarseMaterialResolution) {
+                                  std::optional<int> coarseResolution, std::optional<int> coarseMaterialResolution, bool spatialFit) {
             MeshSDF::BakeOptions options;
             if (material)
             {
@@ -39,8 +39,9 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
                 lod.fineCorrelationLength = fineLength;
                 lod.coarseResolution = coarseResolution;
                 lod.coarseMaterialResolution = coarseMaterialResolution;
+                lod.spatialFit = spatialFit;
             }
-            else FALCOR_CHECK(!fineAmplitude && !fineLength && !coarseResolution && !coarseMaterialResolution,
+            else FALCOR_CHECK(!fineAmplitude && !fineLength && !coarseResolution && !coarseMaterialResolution && !spatialFit,
                               "Enable fit_lod=True to set the coarse grid or the fine GP prior.");
             return MeshSDF::bake(mesh, output, resolution, padding, options);
         }, pybind11::arg("mesh"), pybind11::arg("output"), pybind11::arg("resolution"),
@@ -50,6 +51,7 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
            pybind11::arg("material_layer_axis") = "none", pybind11::arg("fit_lod") = false,
            pybind11::arg("fine_amplitude") = pybind11::none(), pybind11::arg("fine_correlation_length") = pybind11::none(),
            pybind11::arg("coarse_resolution") = pybind11::none(), pybind11::arg("coarse_material_resolution") = pybind11::none(),
+           pybind11::arg("spatial_fit") = false,
            "Bake an SDF with optional surface material and a fitted coarse GP level. Returns the fine voxel spacing.");
         m.def("bake_gpis_density", &DensityClipmap::bakeGPIS, pybind11::arg("source"), pybind11::arg("grid"),
               pybind11::arg("output"), pybind11::arg("ell"), pybind11::arg("sigma"),
@@ -80,6 +82,12 @@ void LatticeGPISPass::setProperties(const Properties& props)
     Options options = mOptions;
     props.getTo("sdfFile", options.sdfFile);
     props.getTo("sdfLOD", options.sdfLOD);
+    props.getTo("sdfDirectionalKernel", options.sdfDirectionalKernel);
+    props.getTo("sdfSkyLighting", options.sdfSkyLighting);
+    props.getTo("sdfSunEnabled", options.sdfSunEnabled);
+    props.getTo("sdfSunDirection", options.sdfSunDirection);
+    props.getTo("sdfSunIrradiance", options.sdfSunIrradiance);
+    props.getTo("sdfSunSkyScale", options.sdfSunSkyScale);
     props.getTo("sdfMaterialMode", options.sdfMaterialMode);
     props.getTo("sdfPrimaryAlbedo", options.sdfPrimaryAlbedo);
     props.getTo("sdfPrimaryDistance", options.sdfPrimaryDistance);
@@ -230,7 +238,9 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
                         newField ? newField->getBounds() : getFieldBounds();
     options.validate(bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr, hasLevels);
     if (!unified && !sdfLevel) updateStationaryWeights(options);
-    if (modeChanged || bool(sdfLevel) != bool(mpSdfLevel) || bool(material) != bool(mpSdfMaterial) || options.showsClipmapVoxels() != mOptions.showsClipmapVoxels() ||
+    const bool spatialChanged = (sdfLevel && sdfLevel->hasSpatialFit()) != (mpSdfLevel && mpSdfLevel->hasSpatialFit());
+    if (modeChanged || spatialChanged || options.sdfSkyLighting != mOptions.sdfSkyLighting || options.sdfSunEnabled != mOptions.sdfSunEnabled ||
+        bool(sdfLevel) != bool(mpSdfLevel) || bool(material) != bool(mpSdfMaterial) || options.showsClipmapVoxels() != mOptions.showsClipmapVoxels() ||
         options.usesDualFieldShader() != mOptions.usesDualFieldShader() ||
         options.usesDensityShader() != mOptions.usesDensityShader() || bool(texture) != bool(mpBaseColor))
         mpTrace = nullptr;
@@ -287,6 +297,13 @@ AABB LatticeGPISPass::Options::cloudBounds(const DensityClipmap* density) const
 
 void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap* density, bool bakedSdf) const
 {
+    if (sdfSunEnabled)
+    {
+        FALCOR_CHECK(std::isfinite(length(sdfSunDirection)) && length(sdfSunDirection) > 1.e-6f,
+                     "sdfSunDirection must be a finite, nonzero direction towards the sun.");
+        FALCOR_CHECK(all(isfinite(sdfSunIrradiance)) && all(sdfSunIrradiance >= 0.f) &&
+                     std::isfinite(sdfSunSkyScale) && sdfSunSkyScale >= 0.f, "Sun irradiance and sky scale must be finite and nonnegative.");
+    }
     FALCOR_CHECK(russianRouletteStartBounce >= 1 && russianRouletteStartBounce <= 20,
                  "Russian roulette start bounce must be in [1, 20].");
     // Fixed mountain assets validate their bounds, sampled parameters and world-space knot precision on load.
@@ -412,6 +429,12 @@ Properties LatticeGPISPass::getProperties() const
     Properties props;
     props["sdfFile"] = mOptions.sdfFile;
     props["sdfLOD"] = mOptions.sdfLOD;
+    props["sdfDirectionalKernel"] = mOptions.sdfDirectionalKernel;
+    props["sdfSkyLighting"] = mOptions.sdfSkyLighting;
+    props["sdfSunEnabled"] = mOptions.sdfSunEnabled;
+    props["sdfSunDirection"] = mOptions.sdfSunDirection;
+    props["sdfSunIrradiance"] = mOptions.sdfSunIrradiance;
+    props["sdfSunSkyScale"] = mOptions.sdfSunSkyScale;
     props["sdfMaterialMode"] = mOptions.sdfMaterialMode;
     props["sdfPrimaryAlbedo"] = mOptions.sdfPrimaryAlbedo;
     props["sdfPrimaryDistance"] = mOptions.sdfPrimaryDistance;
@@ -545,6 +568,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         {
             const auto* next = mpField->level(mpDevice, coarse);
             auto material = mOptions.sdfMaterialMode == SdfMaterialMode::Legacy ? nullptr : mpField->material(mpDevice, coarse);
+            if (next->hasSpatialFit() != mpSdfLevel->hasSpatialFit()) mpTrace = nullptr;
             mpSdfLevel = next;
             mpSdfMaterial = std::move(material);
             mCoarseSdf = coarse;
@@ -560,12 +584,17 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     }
     if (mOptions.usesDensityShader())
         mpDensityClipmap->update(context, (camera.posW - mOptions.cloudDensityTranslation) / mOptions.cloudDensityWorldScale);
+    // Sun visibility currently follows a single conditioned surface flight.
+    const bool useSun = mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader() && mOptions.sdfSunEnabled;
     if (!mpTrace)
     {
         DefineList defines;
         if (mpClipmap || mpMountain || mpSdfLevel) defines.add("GPIS_MESH_CLIPMAP", "1");
         if (mpMountain) defines.add("GPIS_BAKED_MOUNTAIN", "1");
         if (mpSdfLevel) defines.add("GPIS_SDF_LOD", "1");
+        if (useSun) defines.add("GPIS_SDF_SUN", "1");
+        else if (mpSdfLevel && mOptions.sdfSkyLighting) defines.add("GPIS_SDF_SKY", "1");
+        if (mpSdfLevel && mpSdfLevel->hasSpatialFit()) defines.add("GPIS_SPATIAL_FIT", "1");
         if (mpSdfMaterial) defines.add("GPIS_BAKED_MATERIAL", "1");
         if (mOptions.usesUnifiedField() || mpSdfLevel) defines.add("GPIS_UNIFIED_FIELD", "1");
         if (mOptions.showsClipmapVoxels()) defines.add("GPIS_VISUALIZE_CLIPMAP", "1");
@@ -596,6 +625,12 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gRussianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
     cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryDistance);
     cb["gSdfPrimaryDistance"] = uint32_t(mOptions.sdfPrimaryDistance);
+    if (useSun)
+    {
+        cb["gSunDirection"] = normalize(mOptions.sdfSunDirection);
+        cb["gSunIrradiance"] = mOptions.sdfSunIrradiance;
+        cb["gSunSkyScale"] = mOptions.sdfSunSkyScale;
+    }
     if (mpSdfMaterial)
     {
         cb["gSdfCoupled"] = uint32_t(mOptions.sdfMaterialMode != SdfMaterialMode::Mean);
@@ -637,7 +672,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         mpDensityClipmap->bind(root["gDensity"]);
     }
     if (!mOptions.usesUnifiedField() && !mpSdfLevel) root["gStationaryWeights"] = mpStationaryWeights;
-    if (native) native->bind(root["gField"], mpSdfLevel && mOptions.sdfLOD == SdfLOD::MeanOnly);
+    if (native) native->bind(root["gField"], mpSdfLevel && mOptions.sdfLOD == SdfLOD::MeanOnly, mOptions.sdfDirectionalKernel);
     else if (mpClipmap) mpClipmap->bind(root["gField"]);
     else mpField->bind(root["gField"]);
     if (mpClipmap && mOptions.usesUnifiedField())
@@ -763,6 +798,17 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     if (mpSdfLevel)
     {
         changed |= widget.dropdown("Baked SDF LOD", options.sdfLOD);
+        const bool supportsSun = mpSdfMaterial && !options.usesDualFieldShader();
+        if (supportsSun) changed |= widget.checkbox("Directional sunlight", options.sdfSunEnabled);
+        if (supportsSun && options.sdfSunEnabled)
+        {
+            changed |= widget.var("Towards sun", options.sdfSunDirection, -1.f, 1.f, .01f);
+            changed |= widget.var("Sun irradiance", options.sdfSunIrradiance, 0.f, 100.f, .05f);
+            changed |= widget.var("Sky fill", options.sdfSunSkyScale, 0.f, 10.f, .01f);
+        }
+        else changed |= widget.checkbox("Sky and distant light", options.sdfSkyLighting);
+        if (mpSdfLevel->hasSpatialFit() && options.sdfLOD != SdfLOD::MeanOnly)
+            changed |= widget.checkbox("Directional kernel", options.sdfDirectionalKernel);
         const char* selected = !mCoarseSdf ? "fine" : (mOptions.sdfLOD == SdfLOD::MeanOnly ? "mean only" : "filtered");
         widget.text(fmt::format("Active LOD: {}, voxel width: {:.5g}", selected, mpSdfLevel->voxelSize()));
     }

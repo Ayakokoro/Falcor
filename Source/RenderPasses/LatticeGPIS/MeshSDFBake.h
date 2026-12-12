@@ -12,7 +12,7 @@ struct MaterialOptions
     std::optional<int> resolution; // Cells per axis. Default: one material cell per SDF cell (N-1).
     int samplesPerCell = 32;
     std::filesystem::path albedo;  // Optional override for the mesh's shared UV base-color texture.
-    std::string layerAxis = "none"; // Optional linear position term in the cell along x, y or z.
+    std::string layerAxis = "none"; // Optional local position terms: x, y, z, or xyz.
 };
 
 struct LODOptions
@@ -21,6 +21,7 @@ struct LODOptions
     std::optional<float> fineCorrelationLength; // Defaults to two fine SDF spacings.
     std::optional<int> coarseResolution; // SDF nodes per axis in the same world-space domain.
     std::optional<int> coarseMaterialResolution; // Optional independent material cell count.
+    bool spatialFit = false; // Fit directional lengths at the same coarse nodes.
 };
 
 struct BakeOptions

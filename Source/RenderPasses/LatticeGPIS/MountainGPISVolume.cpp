@@ -13,6 +13,42 @@
 
 using namespace Falcor;
 
+namespace
+{
+ref<Buffer> loadPrecision(ref<Device> device, openvdb::io::File& file, const openvdb::FloatGrid& mean)
+{
+    FALCOR_CHECK(mean.metaValue<int32_t>("gpis.spatialVersion") == 1, "Unsupported directional GPIS version.");
+    const auto box = mean.evalActiveVoxelBoundingBox();
+    FALCOR_CHECK(box.volume() <= INT32_MAX, "Directional kernel grid exceeds 32-bit addressing.");
+    auto read = [&](const char* name)
+    {
+        auto grid = openvdb::gridPtrCast<openvdb::Vec3SGrid>(file.readGrid(name));
+        FALCOR_CHECK(grid && grid->transform() == mean.transform() && grid->evalActiveVoxelBoundingBox() == box &&
+                     grid->activeVoxelCount() == box.volume(), "Invalid directional GPIS grid '{}'.", name);
+        return grid;
+    };
+    auto diagGrid = read("precision_diag_L1"), offGrid = read("precision_off_L1");
+    auto diag = diagGrid->getConstAccessor(), off = offGrid->getConstAccessor();
+    struct Precision { float4 diagonal, offDiagonal; };
+    std::vector<Precision> data(box.volume());
+    auto vec = [](const openvdb::Vec3d& p) { return float4(float(p.x()), float(p.y()), float(p.z()), 0.f); };
+    const auto size = box.dim();
+    for (auto it = box.begin(); it; ++it)
+    {
+        const openvdb::Vec3d d(diag.getValue(*it)), o(off.getValue(*it));
+        // Sylvester's criterion for the symmetric precision matrix, off-diagonals in xy, xz, yz order.
+        const double det = d.x() * d.y() * d.z() + 2. * o.x() * o.y() * o.z() -
+                           d.x() * o.z() * o.z() - d.y() * o.y() * o.y() - d.z() * o.x() * o.x();
+        FALCOR_CHECK(d.x() > 0. && d.x() * d.y() > o.x() * o.x() && std::isfinite(det) && det > 0.,
+                     "Directional GPIS precision must be positive definite.");
+        const auto& p = *it;
+        data[p.x() + size.x() * (p.y() + size.y() * p.z())] = {vec(d), vec(o)};
+    }
+    return device->createStructuredBuffer(sizeof(Precision), uint32_t(data.size()), ResourceBindFlags::ShaderResource,
+                                          MemoryType::DeviceLocal, data.data());
+}
+}
+
 MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem::path& path, MountainLOD lod, Format format)
 {
     openvdb::initialize();
@@ -29,9 +65,9 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
     mLatticeSpacing = meta->metaValue<float>(prefix + "latticeSpacing");
     mKernelRadiusInEll = meta->metaValue<float>(prefix + "kernelRadiusInEll");
     mMaxEll = meta->metaValue<float>(prefix + "maxEll");
-    const float minEll = meta->metaValue<float>(prefix + "minEll");
+    mMinEll = meta->metaValue<float>(prefix + "minEll");
     FALCOR_CHECK(all(isfinite(mFineParameters)) && mFineParameters.x >= 0.f && std::isfinite(mMaxEll) &&
-                 minEll > 0.f && minEll <= mFineParameters.y && mFineParameters.y <= mMaxEll &&
+                 mMinEll > 0.f && mMinEll <= mFineParameters.y && mFineParameters.y <= mMaxEll &&
                  std::isfinite(mLatticeSpacing) && mLatticeSpacing > 0.f &&
                  std::isfinite(mKernelRadiusInEll) && mKernelRadiusInEll > 0.f, "Invalid mountain GP kernel metadata in '{}'.", path);
 
@@ -78,11 +114,13 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
     if (lod == MountainLOD::Filtered)
     {
         mpSigma = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("sigma_L1")), 0.f, maxFloat);
-        mpEll = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("ell_L1")), minEll, mMaxEll);
+        mpEll = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("ell_L1")), mMinEll, mMaxEll);
+        if (meshSdf && (*mean)["gpis.spatialVersion"])
+            mpSpatialPrecision = loadPrecision(device, file, *mean);
     }
 }
 
-void MountainGPISVolume::bind(const ShaderVar& field, bool suppressNoise) const
+void MountainGPISVolume::bind(const ShaderVar& field, bool suppressNoise, bool directionalKernel) const
 {
     field["boundsMin"] = mBounds.minPoint;
     field["boundsMax"] = mBounds.maxPoint;
@@ -93,6 +131,12 @@ void MountainGPISVolume::bind(const ShaderVar& field, bool suppressNoise) const
     field["mountainFitted"] = uint32_t(mpSigma && !suppressNoise);
     field["mountainSigma"] = mpSigma ? mpSigma : mpMean;
     field["mountainEll"] = mpEll ? mpEll : mpMean;
+    if (hasSpatialFit())
+    {
+        field["spatialPrecision"] = mpSpatialPrecision;
+        field["spatialEnabled"] = uint32_t(directionalKernel && !suppressNoise);
+        field["spatialEllBounds"] = float2(mMinEll, mMaxEll);
+    }
     field["clipCount"] = 1;
     field["clipFirstLevel"] = 0;
     field["octreeNodeCount"] = 0u;

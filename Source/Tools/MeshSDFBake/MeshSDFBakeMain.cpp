@@ -17,8 +17,9 @@ int main(int argc, char** argv)
     args::ValueFlag<int> materialResolution(parser, "M", "Material cells per axis (default N-1).", {"material-resolution"});
     args::ValueFlag<int> samples(parser, "count", "Target uniform surface samples per occupied cell (default 32).", {"samples-per-cell"});
     args::ValueFlag<std::string> albedo(parser, "texture", "Override the shared UV base-color map.", {"albedo"});
-    args::ValueFlag<std::string> layerAxis(parser, "axis", "Add a local position term along x, y or z (default none).", {"material-layer-axis"});
+    args::ValueFlag<std::string> layerAxis(parser, "axis", "Local albedo position terms: none, x, y, z or xyz.", {"material-layer-axis"});
     args::Flag fitLod(parser, "", "Also fit a coarse GP mean, amplitude and length and refit its surface material.", {"fit-lod"});
+    args::Flag spatialFit(parser, "", "Fit a directional ray kernel from the 3D coarse SDF residual.", {"spatial-fit"});
     args::ValueFlag<int> coarseResolution(parser, "K", "Project the fine SDF directly onto K nodes per axis (default floor(N/2)+1).", {"coarse-resolution"});
     args::ValueFlag<int> coarseMaterialResolution(parser, "M1", "Material cells per coarse axis (default scales with geometry).", {"coarse-material-resolution"});
     args::ValueFlag<float> fineAmplitude(parser, "sigma", "Fine GP prior amplitude, in mesh units (default 0).", {"fine-amplitude"});
@@ -42,12 +43,13 @@ int main(int argc, char** argv)
         if (fitLod)
         {
             auto& lod = options.lod.emplace();
+            lod.spatialFit = bool(spatialFit);
             if (coarseResolution) lod.coarseResolution = args::get(coarseResolution);
             if (coarseMaterialResolution) lod.coarseMaterialResolution = args::get(coarseMaterialResolution);
             if (fineAmplitude) lod.fineAmplitude = args::get(fineAmplitude);
             if (fineLength) lod.fineCorrelationLength = args::get(fineLength);
         }
-        else if (fineAmplitude || fineLength || coarseResolution || coarseMaterialResolution)
+        else if (fineAmplitude || fineLength || coarseResolution || coarseMaterialResolution || spatialFit)
             throw std::invalid_argument("Enable --fit-lod to set the coarse grid or the fine GP prior.");
         const float spacing = MeshSDF::bake(args::get(mesh), args::get(output), n, args::get(padding), options);
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;

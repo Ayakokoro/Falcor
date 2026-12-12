@@ -1,6 +1,7 @@
 #include "MeshSDFBake.h"
 #include "MeshDistanceField.h"
 #include "MeshGPISLOD.h"
+#include "MeshSpatialFit.h"
 #include "MeshMaterialBake.h"
 #include "VDBAssetWriter.h"
 #include "Core/Error.h"
@@ -69,7 +70,8 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
         if (material->layerAxis == "x") layerAxis = 0;
         else if (material->layerAxis == "y") layerAxis = 1;
         else if (material->layerAxis == "z") layerAxis = 2;
-        else FALCOR_CHECK(material->layerAxis == "none", "Expected material layer axis x, y, z or none.");
+        else if (material->layerAxis == "xyz") layerAxis = 3;
+        else FALCOR_CHECK(material->layerAxis == "none", "Expected material layer axis x, y, z, xyz or none.");
     }
     const MeshDistanceField mesh(meshPath, material.has_value());
     if (material)
@@ -136,6 +138,17 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
         {
             minEll = std::min(minEll, *it);
             maxEll = std::max(maxEll, *it);
+        }
+        if (options.lod->spatialFit)
+        {
+            auto spatial = MeshSpatial::fit(*grid, coarse, sigma, ell);
+            coarse.mean->insertMeta("gpis.spatialVersion", openvdb::Int32Metadata(1));
+            grids.insert(grids.end(), {spatial.precisionDiag, spatial.precisionOff});
+            // Bound all projected lengths, including oblique rays and the scalar fallback.
+            minEll = std::max(ell * .25f, minEll * .5f);
+            maxEll *= 2.f;
+            FALCOR_CHECK(std::isfinite(maxEll) && (std::sqrt(3.) * side + radiusInEll * maxEll) / (spacingInEll * ell) < 8388608.,
+                         "Directional kernel support exceeds single-precision lattice coordinates.");
         }
         grid->insertMeta("gpis.lodVersion", openvdb::Int32Metadata(1));
         grid->insertMeta("gpis.fineSigma", openvdb::FloatMetadata(sigma));

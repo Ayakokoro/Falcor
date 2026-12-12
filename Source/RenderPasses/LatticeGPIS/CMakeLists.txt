@@ -14,6 +14,8 @@ add_library(GPISDensityStorage STATIC
     MeshSDFBake.cpp
     MeshSDFBake.h
     MeshGPISLOD.h
+    MeshSpatialFit.h
+    MeshSpatialFit.cpp
     MeshMaterialBake.h
     MeshMaterialBake.cpp
     VDBAssetWriter.h
@@ -26,6 +28,9 @@ add_library(GPISDensityStorage STATIC
     UnifiedGPISField.h
     SdfField.slang
     GPISCameraRay.slang
+    LatticeNoise.slang
+    Intersection.slang
+    UnifiedGPIS.slang
     DensityLighting.slang
 )
 set_target_properties(GPISDensityStorage PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -43,9 +48,6 @@ target_sources(LatticeGPISPass PRIVATE
     BakedGPISPass.h
     BakedGPIS.cs.slang
     BakedLatticeNoise.slang
-    LatticeNoise.slang
-    Intersection.slang
-    UnifiedGPIS.slang
     ClipmapVoxelView.slang
     CloudGPIS.slang
     DensityGPIS.slang

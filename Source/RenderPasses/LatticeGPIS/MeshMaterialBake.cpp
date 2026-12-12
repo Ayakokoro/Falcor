@@ -17,7 +17,7 @@ using V3 = openvdb::Vec3d;
 using V2 = openvdb::Vec2d;
 using Coord = openvdb::Coord;
 constexpr int tileSize = 8;
-constexpr int kFeatures = 5; // G / h, three components of grad G, optional layer position
+constexpr int kFeatures = 7; // G / h, three components of grad G, up to three position coordinates
 
 double logit(double x)
 {
@@ -160,7 +160,7 @@ struct Piece
 struct Cell
 {
     Coord ijk;
-    std::array<V3, 7> value;
+    std::array<V3, 2 + kFeatures> value;
     double area = 0.;
     int64_t count = 0;
 };
@@ -178,8 +178,52 @@ double uniform(uint32_t& state)
     return (double(mix(++state)) + .5) / 4294967296.;
 }
 
+// The last three features are positions in material-cell units. Surface samples
+// can constrain a slope along a tilted sheet while providing almost no evidence
+// across it. Penalize extrapolation in the weak directions of their covariance.
+void regularizePosition(double (&matrix)[kFeatures][kFeatures])
+{
+    constexpr int offset = kFeatures - 3;
+    constexpr double weakStd = .01, observedStd = .05;
+    constexpr double weakRidge = 1.e-3, observedRidge = 1.e-7;
+
+    using M3 = openvdb::math::Mat3<double>;
+    M3 covariance;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j <= i; ++j)
+            covariance(i, j) = covariance(j, i) = matrix[offset + i][offset + j];
+
+    // Normalize for the eigensolver's absolute tolerance. If the trace is tiny
+    // all three directions get the same ridge, including for a single sample.
+    const double trace = covariance(0, 0) + covariance(1, 1) + covariance(2, 2);
+    M3 frame = M3::identity();
+    V3 variance(0.);
+    if (trace > weakStd * weakStd)
+    {
+        FALCOR_CHECK(openvdb::math::diagonalizeSymmetricMatrix(covariance * (1. / trace), frame, variance),
+                     "Could not diagonalize the surface position covariance.");
+        variance *= trace;
+    }
+
+    // R = Q diag(r) Q^T. Keep the old XYZ ridge on well-observed directions,
+    // e.g. across two separated sheets. Only the lower triangle is needed.
+    for (int i = 0; i < 3; ++i)
+        matrix[offset + i][offset + i] += observedRidge;
+    for (int k = 0; k < 3; ++k)
+    {
+        const double sigma = std::sqrt(std::max(0., variance[k]));
+        const double t = std::clamp((sigma - weakStd) / (observedStd - weakStd), 0., 1.);
+        const double extra = (weakRidge - observedRidge) * (1. - t) * (1. - t) * (1. + 2. * t);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j <= i; ++j)
+                matrix[offset + i][offset + j] += extra * frame(i, k) * frame(j, k);
+    }
+}
+
 struct Moments
 {
+    explicit Moments(int layerAxis) : featureCount(layerAxis == 3 ? 7 : (layerAxis < 0 ? 4 : 5)) {}
+    const int featureCount;
     double mass = 0., meanX[kFeatures] = {}, xx[kFeatures][kFeatures] = {}, xu[kFeatures][3] = {};
     V3 rgb{0.}, u{0.};
 
@@ -195,7 +239,7 @@ struct Moments
         const V3 deltaU = latent - u;
         u += deltaU * fraction;
         double delta[kFeatures];
-        for (int j = 0; j < kFeatures; ++j)
+        for (int j = 0; j < featureCount; ++j)
         {
             delta[j] = feature[j] - meanX[j];
             meanX[j] += delta[j] * fraction;
@@ -206,9 +250,8 @@ struct Moments
         }
     }
 
-    void solve(Cell& cell, double sdfSpacing, int layerAxis) const
+    void solve(Cell& cell, double sdfSpacing) const
     {
-        const int featureCount = layerAxis < 0 ? 4 : 5;
         cell.value.fill(V3(0.));
         cell.value[0] = rgb;
         cell.value[1] = u;
@@ -219,10 +262,18 @@ struct Moments
             rhs[i] = V3(xu[i][0], xu[i][1], xu[i][2]) / mass;
             for (int j = 0; j <= i; ++j)
                 matrix[i][j] = xx[i][j] / mass;
-            // Fixed, dimensionless Tikhonov penalty on centered slopes; the intercept
-            // remains unpenalized. Constant features and rank-deficient planar cells are valid.
-            matrix[i][i] += 1.e-6;
         }
+        if (featureCount == kFeatures)
+        {
+            regularizePosition(matrix);
+            // The mean residual may span many geometry cells.
+            matrix[0][0] += 1.e-3 * std::max(1., matrix[0][0]);
+            for (int i = 1; i < 4; ++i)
+                matrix[i][i] += 1.e-3;
+        }
+        else
+            for (int i = 0; i < featureCount; ++i)
+                matrix[i][i] += 1.e-6;
         // One Cholesky solve with three RHS (linear RGB channels in logit space).
         for (int i = 0; i < featureCount; ++i)
         {
@@ -294,7 +345,7 @@ Cell fitCell(
     cell.ijk = ijk;
     for (const auto& piece : pieces)
         cell.area += piece.area;
-    Moments sums;
+    Moments sums(layerAxis);
     uint32_t rng = mix(uint32_t(ijk.x())) ^ mix(uint32_t(ijk.y()) + 0x73a6u) ^ mix(uint32_t(ijk.z()) + 0xba57u);
     for (const auto& piece : pieces)
     {
@@ -307,14 +358,17 @@ Cell fitCell(
             const double b = r * (1. - s), c = r * s;
             const V3 p = piece.a.p + (piece.b.p - piece.a.p) * b + (piece.c.p - piece.a.p) * c;
             const V2 uv = piece.a.uv + (piece.b.uv - piece.a.uv) * b + (piece.c.uv - piece.a.uv) * c;
-            const auto coarse = evaluate(access, p * (double(sdfResolution - 1) / materialResolution), sdfResolution, sdfSpacing);
+            const V3 node = p * (double(sdfResolution - 1) / materialResolution);
+            const auto coarse = evaluate(access, node, sdfResolution, sdfSpacing);
             const V3 d = piece.normal - coarse.gradient;
-            const double q = layerAxis < 0 ? 0. : p[layerAxis] - (ijk[layerAxis] + .5);
-            sums.add({-coarse.mu / sdfSpacing, d.x(), d.y(), d.z(), q}, texture.sample(uv), weight);
+            const V3 local = p - (ijk.asVec3d() + V3(.5));
+            const double q = layerAxis >= 0 && layerAxis < 3 ? local[layerAxis] : local.x();
+            const std::array<double, kFeatures> features = {-coarse.mu / sdfSpacing, d.x(), d.y(), d.z(), q, local.y(), local.z()};
+            sums.add(features, texture.sample(uv), weight);
         }
         cell.count += count;
     }
-    sums.solve(cell, sdfSpacing, layerAxis);
+    sums.solve(cell, sdfSpacing);
     return cell;
 }
 
@@ -387,7 +441,7 @@ openvdb::GridPtrVec bake(
         materialResolution > 0 && materialResolution <= INT32_MAX / tileSize && samplesPerCell > 0,
         "Expected positive material resolution and samples per cell."
     );
-    FALCOR_CHECK(layerAxis >= -1 && layerAxis < 3, "Material layer axis must be -1, 0, 1, or 2.");
+    FALCOR_CHECK(layerAxis >= -1 && layerAxis <= 3, "Invalid material position mode.");
     const auto texturePath = albedoOverride.empty() ? mesh.getBaseColorTexturePath() : albedoOverride;
     FALCOR_CHECK(
         mesh.hasTexCoords() && !texturePath.empty(),
@@ -438,11 +492,13 @@ openvdb::GridPtrVec bake(
         tiles.push_back({Coord(tile.x() * tileSize, tile.y() * tileSize, tile.z() * tileSize), std::move(triangles), {}});
     bins.clear();
 
-    const char* names[] = {"mat_albedo", "mat_u0", "mat_c", "mat_bx", "mat_by", "mat_bz", "mat_layer"};
+    const char* names[] = {"mat_albedo", "mat_u0", "mat_c", "mat_bx", "mat_by", "mat_bz",
+                           layerAxis == 3 ? "mat_px" : "mat_layer", "mat_py", "mat_pz"};
     std::vector<openvdb::Vec3SGrid::Ptr> grids;
     auto transform = openvdb::math::Transform::createLinearTransform(width);
     transform->postTranslate(origin + V3(.5 * width));
-    for (int j = 0; j < (layerAxis < 0 ? 6 : 7); ++j)
+    const int channels = layerAxis == 3 ? 9 : (layerAxis < 0 ? 6 : 7);
+    for (int j = 0; j < channels; ++j)
     {
         auto g = openvdb::Vec3SGrid::create(openvdb::Vec3s(0.f));
         g->setName(names[j]);
@@ -482,7 +538,7 @@ openvdb::GridPtrVec bake(
     const V3 mean = totalColor / area;
     grids[0]->tree().root().setBackground(openvdb::Vec3s(mean), true);
     grids[1]->tree().root().setBackground(openvdb::Vec3s(logit(mean.x()), logit(mean.y()), logit(mean.z())), true);
-    grids[0]->insertMeta("material_version", openvdb::Int32Metadata(1));
+    grids[0]->insertMeta("material_version", openvdb::Int32Metadata(layerAxis == 3 ? 2 : 1));
     grids[0]->insertMeta("material_resolution", openvdb::Int32Metadata(materialResolution));
     grids[0]->insertMeta("material_layer_axis", openvdb::Int32Metadata(layerAxis));
     grids[0]->insertMeta("material_surface_area", openvdb::DoubleMetadata(area * width * width));

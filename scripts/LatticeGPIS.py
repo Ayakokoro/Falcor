@@ -15,9 +15,14 @@ same domain (default N-1). Only cells touched by the mesh store coefficients.
 The baker clips triangles to cells and samples their area, decodes the 8-bit
 sRGB texture to linear RGB, and fits each channel in logit space. Override
 the shared base-color map with --albedo. For overlapping layers, optionally add
---material-layer-axis z to fit a linear base-material variation along local Z.
+--material-layer-axis xyz to fit three local RGB position slopes. In each cell,
+the baker regularizes these slopes in the principal directions of the sampled
+surface positions. The ridge decreases smoothly from 1e-3 to 1e-7 as the
+directional standard deviation grows from 1% to 5% of the material cell width.
+Rebake existing XYZ assets to apply this change. Single-axis fits accept x, y
+or z. The default is none.
 In Python, falcor.bake_mesh_sdf accepts material=True, material_resolution=M,
-samples_per_cell=64, albedo=path, and material_layer_axis="z".
+samples_per_cell=64, albedo=path, and material_layer_axis="xyz".
 
 Load layers.vdb with sdfFile as above. sdfMaterialMode="auto" uses the fitted
 material when present. Choose "mean" for the surface-area average, "coupled"
@@ -34,6 +39,26 @@ covariances and the fine GP prior determine the spatial amplitude and length.
 --fine-correlation-length sets the world-space prior length (default twice
 the fine SDF spacing). The corresponding Python arguments are fit_lod,
 fine_amplitude, fine_correlation_length and coarse_resolution.
+
+Add --spatial-fit (Python spatial_fit=True) to --fit-lod for anisotropy.
+The bake estimates a symmetric precision matrix at each coarse node from the
+3D residual gradient covariance. At every ray direction d, the shader first
+projects each corner to ell = 1 / sqrt(d^T Q d), then interpolates the eight
+lengths. The mean, sigma and projected length are trilinear. The 1D lattice
+and cubic Hermite intersection use the same per-flight sampling as before.
+Set sdfDirectionalKernel=False to compare the scalar length on the same asset.
+Scene/PerforatedLayers/ValidateSpatial.py compares rotated and oblique views.
+For an SDF with fitted LODs, sdfSkyLighting=True selects the mountain sky
+and distant key. The default retains the original area light. To compare
+the textured Ridge mesh at 512 and 64 nodes per axis in this lighting, run
+python Scene/MountainCloud/ValidateMountainSpatial.py in the Falcor environment.
+It writes a two-level VDB, linear images and metrics to build/mountain-512-64.
+Add --sun to render the same comparison under directional light, with output
+in the sun subfolder. In a single-surface SDF LOD with baked material, set
+sdfSunEnabled=True to replace the broad key with explicit shadow rays at
+diffuse hits. sdfSunDirection points from the hit towards the sun in world
+space, sdfSunIrradiance gives RGB irradiance on a perpendicular surface, and
+sdfSunSkyScale sets the ambient sky strength. The sun is off by default.
 
 With --material, the baker samples the mesh and fits material coefficients
 against each level's own mean and gradient. Material density scales with the

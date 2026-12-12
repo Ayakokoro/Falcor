@@ -25,11 +25,17 @@ V3 albedo(double x, V3 n)
     return u;
 }
 
+// A 60-degree rotation about (1,1,1) makes every atlas gradient oblique to the grid.
+V3 rotated(V3 p)
+{
+    return V3(2. * p.x() - p.y() + 2. * p.z(), 2. * p.x() + 2. * p.y() - p.z(), -p.x() + 2. * p.y() + 2. * p.z()) / 3.;
+}
+
 // A separate strip on the atlas for each face preserves the discontinuous normal feature.
 struct CubeAtlas
 {
     std::filesystem::path obj, texture, output;
-    CubeAtlas()
+    explicit CubeAtlas(bool rotate = false, double thickness = 1.)
     {
         const auto base = std::filesystem::temp_directory_path() / getTempFilePath().filename();
         obj = base.string() + ".obj";
@@ -39,7 +45,11 @@ struct CubeAtlas
         constexpr int strip = 64, width = 6 * strip;
         mesh.precision(12);
         for (auto p : corners)
+        {
+            p.y() *= thickness;
+            if (rotate) p = rotated(p);
             mesh << "v " << p.x() << ' ' << p.y() << ' ' << p.z() << '\n';
+        }
         for (int i = 0; i < 6; ++i)
             for (int v : faces[i])
                 mesh << "vt " << (i * strip + .5 + (strip - 1) * (corners[v].x() + .5)) / width << " 0.5\n";
@@ -149,6 +159,129 @@ CPU_TEST(MeshMaterialBakeRecoverFieldAndGradient)
     }
 }
 
+CPU_TEST(MeshMaterialBakeXYZOblique)
+{
+    openvdb::initialize();
+    const CubeAtlas files(true);
+    const MeshDistanceField mesh(files.obj, true);
+    auto sdf = openvdb::FloatGrid::create();
+    auto transform = openvdb::math::Transform::createLinearTransform(.25);
+    transform->postTranslate(V3(-1.));
+    sdf->setTransform(transform);
+    const V3 axis = rotated(V3(1., 0., 0.));
+    const openvdb::CoordBBox box(openvdb::Coord(0), openvdb::Coord(8));
+    for (auto it = box.begin(); it; ++it)
+        sdf->tree().setValue(*it, float(axis.dot(sdf->indexToWorld(*it))));
+
+    // Here -mu is exactly collinear with the three position columns. The regularized
+    // fit should recover the red spatial slope without creating a spurious G coefficient.
+    auto grids = MeshMaterial::bake(mesh, *sdf, 1, 8192, files.texture, 3);
+    EXPECT_EQ(channel(grids, "mat_albedo")->metaValue<int32_t>("material_version"), 2);
+    auto read = [&](const char* name) { return V3(channel(grids, name)->tree().getValue(openvdb::Coord(0))); };
+    const char* position[] = {"mat_px", "mat_py", "mat_pz"};
+    const char* gradient[] = {"mat_bx", "mat_by", "mat_bz"};
+    const V3 green = rotated(V3(.6, -1.1, .35)), blue = rotated(V3(.7, 0., .8));
+    EXPECT_LT(std::abs(read("mat_c").x()), .01);
+    for (int i = 0; i < 3; ++i)
+    {
+        EXPECT_LT(std::abs(read(position[i]).x() + 2.4 * axis[i]), .03);
+        EXPECT_LT(std::abs(read(gradient[i]).y() - green[i]), .03);
+        EXPECT_LT(std::abs(read(gradient[i]).z() - blue[i]), .03);
+    }
+}
+
+CPU_TEST(MeshMaterialBakePositionCovariance)
+{
+    openvdb::initialize();
+    const V3 tangent = rotated(V3(1., 0., 0.)), normal = rotated(V3(0., 1., 0.));
+    constexpr int resolution = 5;
+    constexpr double width = 2. / resolution;
+    // Offset the slab from the cell center to distinguish covariance from raw second moments.
+    // The mean is linear along the tangent. A uniform increase of the position
+    // ridge would shift part of the red slope onto the collinear G feature.
+    auto sdf = openvdb::FloatGrid::create();
+    auto transform = openvdb::math::Transform::createLinearTransform(1.);
+    transform->postTranslate(V3(-1.) - normal * (.11 * width));
+    sdf->setTransform(transform);
+    const openvdb::CoordBBox box(openvdb::Coord(0), openvdb::Coord(2));
+    for (auto it = box.begin(); it; ++it)
+        sdf->tree().setValue(*it, float(tangent.dot(sdf->indexToWorld(*it))));
+
+    for (double halfGap : {.002, .03, .16})
+    {
+        // Only the two parallel faces intersect the center cell. Red varies along
+        // the surface and green changes by 2.2 logits between the two faces.
+        const CubeAtlas files(true, 2. * halfGap * width);
+        const MeshDistanceField mesh(files.obj, true);
+        const auto grids = MeshMaterial::bake(mesh, *sdf, resolution, 2048, files.texture, 3);
+        const char* position[] = {"mat_px", "mat_py", "mat_pz"};
+        const char* gradient[] = {"mat_bx", "mat_by", "mat_bz"};
+        const openvdb::Coord cell(resolution / 2);
+        V3 redPosition, greenPosition, greenGradient;
+        for (int i = 0; i < 3; ++i)
+        {
+            auto p = channel(grids, position[i]), b = channel(grids, gradient[i]);
+            ASSERT_TRUE(p && b && p->tree().isValueOn(cell) && b->tree().isValueOn(cell));
+            redPosition[i] = p->tree().getValue(cell).x();
+            greenPosition[i] = p->tree().getValue(cell).y();
+            greenGradient[i] = b->tree().getValue(cell).y();
+        }
+        EXPECT_LT((redPosition + tangent * (1.2 * width)).length(), .035);
+        if (halfGap < .01)
+        {
+            EXPECT_LT(std::abs(greenPosition.dot(normal)), .1);
+            EXPECT_LT(std::abs(greenGradient.dot(normal) + 1.1), .04);
+        }
+        else if (halfGap < .05)
+        {
+            // At 3% spread the position ridge is halfway between its limits.
+            // The two normal regressors are proportional, so their coefficients
+            // obey p_n / b_n = halfGap * ridge_gradient / ridge_position.
+            const double ratio = halfGap * 1.e-3 / (.5 * (1.e-3 + 1.e-7));
+            EXPECT_LT(std::abs(greenGradient.dot(normal) + 1.1), .04);
+            EXPECT_LT(std::abs(greenPosition.dot(normal) - ratio * greenGradient.dot(normal)), .005);
+        }
+        else
+            EXPECT_LT(std::abs(halfGap * greenPosition.dot(normal) + 1.1), .04);
+    }
+}
+
+CPU_TEST(MeshMaterialBakeSpatialLayout)
+{
+    const CubeAtlas files(true);
+    MeshSDF::BakeOptions options;
+    auto& mat = options.material.emplace();
+    mat.resolution = 5;
+    mat.albedo = files.texture;
+    mat.layerAxis = "xyz";
+    auto& lod = options.lod.emplace();
+    lod.coarseResolution = 4;
+    lod.coarseMaterialResolution = 2;
+    lod.spatialFit = true;
+    MeshSDF::bake(files.obj, files.output, 16, .125, options);
+    openvdb::io::File file(files.output.string());
+    file.open();
+    auto mean = file.readGrid("mean_L1");
+    EXPECT_EQ(mean->metaValue<int32_t>("gpis.spatialVersion"), 1);
+    for (const char* name : {"precision_diag_L1", "precision_off_L1"})
+    {
+        auto grid = openvdb::gridPtrCast<openvdb::Vec3SGrid>(file.readGrid(name));
+        ASSERT_TRUE(grid && grid->transform() == mean->transform());
+        EXPECT_EQ(grid->activeVoxelCount(), 64u);
+    }
+    for (std::string suffix : {"", "_L1"})
+    {
+        auto albedo = openvdb::gridPtrCast<openvdb::Vec3SGrid>(file.readGrid("mat_albedo" + suffix));
+        EXPECT_EQ(albedo->metaValue<int32_t>("material_version"), 2);
+        EXPECT_EQ(albedo->metaValue<int32_t>("material_resolution"), suffix.empty() ? 5 : 2);
+        for (const char* channel : {"mat_px", "mat_py", "mat_pz"})
+        {
+            auto grid = openvdb::gridPtrCast<openvdb::Vec3SGrid>(file.readGrid(channel + suffix));
+            ASSERT_TRUE(grid && grid->tree().hasSameTopology(albedo->tree()));
+        }
+    }
+}
+
 CPU_TEST(MeshMaterialBakeRefitsEachLOD)
 {
     const CubeAtlas files;
@@ -171,6 +304,7 @@ CPU_TEST(MeshMaterialBakeRefitsEachLOD)
     const auto wrongLevel = MeshMaterial::bake(mesh, *fine, 2, mat.samplesPerCell, mat.albedo, 2);
     openvdb::io::File file(files.output.string());
     file.open();
+    EXPECT_TRUE(!file.hasGrid("precision_diag_L1") && !file.hasGrid("precision_off_L1"));
     auto read = [&](const std::string& name) { return openvdb::gridPtrCast<openvdb::Vec3SGrid>(file.readGrid(name)); };
     EXPECT_EQ(read("mat_albedo")->metaValue<int32_t>("material_resolution"), 3);
     EXPECT_EQ(read("mat_albedo_L1")->metaValue<int32_t>("material_resolution"), 2);

@@ -46,6 +46,12 @@ private:
     {
         std::filesystem::path sdfFile;
         SdfLOD sdfLOD = SdfLOD::Auto;
+        bool sdfDirectionalKernel = true;
+        bool sdfSkyLighting = false;
+        bool sdfSunEnabled = false;
+        float3 sdfSunDirection = float3(-.90f, .36f, .24f); // World direction from the hit towards the light.
+        float3 sdfSunIrradiance = float3(6.8f, 6.1f, 5.f);
+        float sdfSunSkyScale = .22f;
         SdfMaterialMode sdfMaterialMode = SdfMaterialMode::Auto;
         bool sdfPrimaryAlbedo = false;
         bool sdfPrimaryDistance = false;

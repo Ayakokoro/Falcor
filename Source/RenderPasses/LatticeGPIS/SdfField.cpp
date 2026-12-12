@@ -140,10 +140,12 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
     };
 
     const auto area = read("mat_albedo");
-    FALCOR_CHECK(area->metaValue<int32_t>("material_version") == 1, "Unsupported SDF material version in '{}'.", path);
+    const int version = area->metaValue<int32_t>("material_version");
     mResolution = area->metaValue<int32_t>("material_resolution");
     mLayerAxis = area->metaValue<int32_t>("material_layer_axis");
-    FALCOR_CHECK(mResolution > 0 && mLayerAxis >= -1 && mLayerAxis <= 2 && !area->empty(), "Invalid SDF material layout in '{}'.", path);
+    const bool legacy = version == 1 && mLayerAxis >= -1 && mLayerAxis <= 2;
+    const bool xyz = version == 2 && mLayerAxis == 3;
+    FALCOR_CHECK(mResolution > 0 && (legacy || xyz) && !area->empty(), "Invalid SDF material layout in '{}'.", path);
     const auto bbox = area->evalActiveVoxelBoundingBox();
     const auto& transform = area->transform();
     FALCOR_CHECK(transform.isLinear(), "SDF material transform must be linear.");
@@ -164,7 +166,10 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
     }
 
     std::vector<Grid::Ptr> grids = {area, read("mat_u0"), read("mat_c"), read("mat_bx"), read("mat_by"), read("mat_bz")};
-    if (mLayerAxis >= 0) grids.push_back(read("mat_layer"));
+    if (xyz)
+        grids.insert(grids.end(), {read("mat_px"), read("mat_py"), read("mat_pz")});
+    else if (mLayerAxis >= 0)
+        grids.push_back(read("mat_layer"));
     std::vector<Grid::ConstAccessor> accessors;
     for (const auto& grid : grids)
     {
@@ -174,16 +179,17 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
     }
     // A compact hash table only indexes occupied cells. Record zero holds the asset-wide fallback.
     const auto count = area->activeVoxelCount();
-    FALCOR_CHECK(count <= (1u << 29), "Too many surface material cells for GPU addressing.");
+    const uint32_t rowsPerRecord = xyz ? 8u : 6u;
+    FALCOR_CHECK(count < (1u << 29) && (count + 1) * rowsPerRecord <= UINT32_MAX, "Too many surface material cells for GPU addressing.");
     uint32_t tableSize = 2;
     while (tableSize < 2 * count) tableSize *= 2;
     mHashMask = tableSize - 1;
     std::vector<uint4> entries(tableSize, uint4(0));
-    struct Record { float4 mean, intercept, layer, red, green, blue; };
-    std::vector<Record> records;
-    records.reserve(size_t(count) + 1);
+    // Hash entries address float4 rows. Only XYZ records need the two extra position slopes.
+    std::vector<float4> records;
+    records.reserve((size_t(count) + 1) * rowsPerRecord);
     auto pack = [&](const openvdb::Coord* cell) {
-        float3 v[7]{};
+        float3 v[9]{};
         for (size_t i = 0; i < grids.size(); ++i)
         {
             const auto rgb = cell ? accessors[i].getValue(*cell) : grids[i]->background();
@@ -192,7 +198,9 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
             v[i] = float3(rgb.x(), rgb.y(), rgb.z());
         }
         auto slopes = [&](int ch) { return float4(v[2][ch], v[3][ch], v[4][ch], v[5][ch]); };
-        records.push_back({float4(v[0], 0.f), float4(v[1], 0.f), float4(v[6], 0.f), slopes(0), slopes(1), slopes(2)});
+        records.insert(records.end(), {float4(v[0], 0.f), float4(v[1], 0.f), slopes(0), slopes(1), slopes(2), float4(v[6], 0.f)});
+        if (xyz)
+            records.insert(records.end(), {float4(v[7], 0.f), float4(v[8], 0.f)});
     };
     pack(nullptr);
     for (auto it = area->cbeginValueOn(); it; ++it)
@@ -210,7 +218,7 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
     }
     file.close();
     mpEntries = device->createStructuredBuffer(sizeof(uint4), tableSize, ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, entries.data());
-    mpRecords = device->createStructuredBuffer(sizeof(Record), uint32_t(records.size()), ResourceBindFlags::ShaderResource,
+    mpRecords = device->createStructuredBuffer(sizeof(float4), uint32_t(records.size()), ResourceBindFlags::ShaderResource,
                                                MemoryType::DeviceLocal, records.data());
 }
 

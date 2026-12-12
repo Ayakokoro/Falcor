@@ -67,6 +67,12 @@ UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
     {
         int3 node = grid.cell + int3(j & 1, (j >> 1) & 1, j >> 2);
         cell.nodes[j] = transition ? clipTransitionNode(grid.level, node, parentOffset) : clipNode(grid.level, node);
+#if GPIS_SPATIAL_FIT
+        // Project each corner before interpolation. Along this flight the three
+        // parameter fields stay trilinear and each ray segment stays cubic.
+        if (gField.spatialEnabled != 0u)
+            cell.nodes[j].z = spatialRayLength(node, grid.indexDir * grid.voxelWidth);
+#endif
     }
     return cell;
 }

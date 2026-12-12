@@ -13,6 +13,9 @@
 #ifndef GPIS_SDF_LOD
 #define GPIS_SDF_LOD 0
 #endif
+#ifndef GPIS_SPATIAL_FIT
+#define GPIS_SPATIAL_FIT 0
+#endif
 #define GPIS_NATIVE_GRID ((GPIS_BAKED_MOUNTAIN != 0) || (GPIS_SDF_LOD != 0))
 
 #if GPIS_UNIFIED_FIELD
@@ -45,6 +48,13 @@ struct SdfCell
     }
 };
 
+#if GPIS_SPATIAL_FIT
+struct SpatialPrecision
+{
+    float4 diagonal, offDiagonal; // xx, yy, zz and xy, xz, yz in world units
+};
+#endif
+
 struct SdfField
 {
     float3 boundsMin;
@@ -58,6 +68,11 @@ struct SdfField
     Texture3D<float> mountainMean, mountainSigma, mountainEll;
     float2 mountainParameters;
     uint mountainFitted;
+#if GPIS_SPATIAL_FIT
+    StructuredBuffer<SpatialPrecision> spatialPrecision;
+    float2 spatialEllBounds;
+    uint spatialEnabled;
+#endif
 #endif
     int clipCount;
     int clipFirstLevel;
@@ -97,6 +112,19 @@ struct SdfField
 // sampling functions. Passing SdfField by value copies both arrays into
 // per-invocation storage for each inlined texture read on the SPIR-V target.
 ParameterBlock<SdfField> gField;
+
+#if GPIS_SPATIAL_FIT
+float spatialRayLength(int3 node, float3 direction)
+{
+    int3 size = gField.mountainCells + 1;
+    uint index = uint(node.x + size.x * (node.y + size.y * node.z));
+    SpatialPrecision q = gField.spatialPrecision[index];
+    float projected = dot(q.diagonal.xyz, direction * direction)
+                    + 2.f * dot(q.offDiagonal.xyz, direction.xxy * direction.yzz);
+    float2 limits = gField.spatialEllBounds;
+    return clamp(rsqrt(max(projected, 1.f / (limits.y * limits.y))), limits.x, limits.y);
+}
+#endif
 
 int3 clipCellCount()
 {
@@ -176,20 +204,14 @@ struct SdfMaterialHit
 {
     float3 indexPoint;
     float mean;
-    float3 meanGradient; // World derivative before normalization, in the actual intersected trilinear cell.
+    float3 meanGradient; // World derivative of the rendered mean before normalization.
     float3 residualGradient;
-};
-
-struct SdfMaterialRecord
-{
-    float4 mean, intercept, layer;
-    float4 red, green, blue; // (c, bx, by, bz) per linear RGB channel in logit space.
 };
 
 struct SdfMaterial
 {
     StructuredBuffer<uint4> entries;
-    StructuredBuffer<SdfMaterialRecord> records;
+    StructuredBuffer<float4> records;
     uint hashMask;
     int resolution, layerAxis;
 };
@@ -249,12 +271,23 @@ float3 sdfHitAlbedo(SdfMaterialHit hit, bool coupled)
             if (i != 0) { record = i; cell = candidate; bestDistance2 = d2; }
         }
     }
-    SdfMaterialRecord m = gSdfMaterial.records[record];
-    if (!coupled || record == 0) return m.mean.rgb;
+    if (!coupled || record == 0) return gSdfMaterial.records[record].rgb;
+    // Intercept, one (c, bx, by, bz) per channel, then one or three RGB position slopes.
     float4 feature = float4(-hit.mean, hit.residualGradient);
-    float3 u = m.intercept.rgb + float3(dot(m.red, feature), dot(m.green, feature), dot(m.blue, feature));
+    float3 u = gSdfMaterial.records[record + 1].rgb;
+    u += float3(dot(gSdfMaterial.records[record + 2], feature),
+                dot(gSdfMaterial.records[record + 3], feature),
+                dot(gSdfMaterial.records[record + 4], feature));
     int axis = gSdfMaterial.layerAxis;
-    if (axis >= 0) u += m.layer.rgb * (p[axis] - (float(cell[axis]) + 0.5f));
+    float3 local = p - (float3(cell) + 0.5f);
+    if (axis == 3)
+    {
+        u += gSdfMaterial.records[record + 5].rgb * local.x
+           + gSdfMaterial.records[record + 6].rgb * local.y
+           + gSdfMaterial.records[record + 7].rgb * local.z;
+    }
+    else if (axis >= 0)
+        u += gSdfMaterial.records[record + 5].rgb * local[axis];
     return 1.f / (1.f + exp(-clamp(u, -80.f, 80.f)));
 }
 #endif

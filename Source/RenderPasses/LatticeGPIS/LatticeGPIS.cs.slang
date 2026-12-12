@@ -4,6 +4,12 @@
 #ifndef GPIS_VISUALIZE_CLIPMAP
 #define GPIS_VISUALIZE_CLIPMAP 0
 #endif
+#ifndef GPIS_SDF_SKY
+#define GPIS_SDF_SKY 0
+#endif
+#ifndef GPIS_SDF_SUN
+#define GPIS_SDF_SUN 0
+#endif
 #include "SdfField.slang"
 #include "Intersection.slang"
 import Utils.Color.ColorHelpers;
@@ -90,6 +96,11 @@ struct PassParameters
 #if GPIS_BAKED_MATERIAL
     uint gSdfCoupled;
 #endif
+#if GPIS_SDF_SUN
+    float3 gSunDirection;
+    float3 gSunIrradiance;
+    float gSunSkyScale;
+#endif
     int gStationaryRadius;
     float2 gStationaryInvVariance;
 #if GPIS_UNIFIED_FIELD
@@ -135,12 +146,17 @@ bool clipBox(float3 origin, float3 direction, float3 lower, float3 upper, inout 
 
 float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
 {
-#if GPIS_MESH_CLIPMAP && !GPIS_SDF_LOD
-    // A distant light and sky preserve their angular size at every mesh scale.
+#if GPIS_MESH_CLIPMAP && (!GPIS_SDF_LOD || GPIS_SDF_SKY || GPIS_SDF_SUN)
     lightDistance = 1.e30f;
     float sky = saturate(0.5f + 0.5f * direction.y);
+    float3 environment = lerp(float3(0.09f, 0.08f, 0.07f), float3(0.55f, 0.68f, 0.86f), sky);
+#if GPIS_SDF_SUN
+    // The delta light is sampled explicitly at each diffuse hit.
+    return CB.gSunSkyScale * environment;
+#else
     float key = pow(saturate(dot(direction, normalize(float3(-0.55f, 0.8f, 0.3f)))), 16.f);
-    return lerp(float3(0.09f, 0.08f, 0.07f), float3(0.55f, 0.68f, 0.86f), sky) + key * float3(3.f, 2.8f, 2.5f);
+    return environment + key * float3(3.f, 2.8f, 2.5f);
+#endif
 #else
     // The reference shaderball uses a one-sided 5 x 5 quad rotated 160 degrees about X.
     static const float invPi = 0.31830988618f;
@@ -162,6 +178,22 @@ float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
     return float3(2.5f, 2.5f, 1.5f) * (0.25f * invPi);
 #endif
 }
+
+#if GPIS_SDF_SUN
+bool sunVisible(float3 hit, float3 gradient, uint flightSeed, uint groupIndex)
+{
+    float2 span = float2(0.f, 1.e30f);
+    if (!clipBox(hit, CB.gSunDirection, gField.boundsMin, gField.boundsMax, span)) return true;
+    // Condition a new 1D flight at the exact root using its unnormalized
+    // gradient. An origin offset would invalidate the birth constraint.
+    float distance, cloudWeight;
+    float3 ignoredGradient;
+    SdfMaterialHit ignoredMaterial;
+    return !unifiedGPISIntersect(hit, CB.gSunDirection, span.x, span.y, latticeHash(flightSeed ^ 0x94d049bbu),
+                                CB.gBakedLatticeSpacing, CB.gKernelRadiusInEll, 0.f, true, gradient, groupIndex,
+                                distance, ignoredGradient, cloudWeight, ignoredMaterial);
+}
+#endif
 
 #if GPIS_UNIFIED_FIELD && GPIS_VISUALIZE_CLIPMAP
 #include "ClipmapVoxelView.slang"
@@ -297,7 +329,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         if (!hit)
         {
             if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.f, 0.f, 0.f, CB.gSdfPrimaryDistance != 0u ? -1.f : 0.f); return; }
-            radiance = throughput * light;
+            radiance += throughput * light;
             break;
         }
         origin += distance * direction;
@@ -337,6 +369,14 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
         if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(albedo, hitAlpha); return; }
         throughput *= albedo;
+#if GPIS_SDF_SUN
+        float cosLight = saturate(dot(normal, CB.gSunDirection));
+        if (cosLight > 0.f && any(CB.gSunIrradiance > 0.f))
+        {
+            if (sunVisible(origin, gradient, flightSeed, groupIndex))
+                radiance += throughput * CB.gSunIrradiance * (cosLight * 0.31830988618f);
+        }
+#endif
         direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0x165667b1u));
 #else
         if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.15f, 0.8f, 0.5f, hitAlpha); return; }
