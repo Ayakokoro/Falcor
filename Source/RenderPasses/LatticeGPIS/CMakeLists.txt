@@ -53,6 +53,11 @@ target_sources(LatticeGPISPass PRIVATE
     LatticeGPISPass.h
     LatticeGPISPass.cpp
     LatticeGPIS.cs.slang
+    StatisticalGuides.slang
+    Macrofacet.slang
+    MacrofacetGPIS.cs.slang
+    MacrofacetGPISPass.h
+    MacrofacetGPISPass.cpp
     GPISBSDF.slang
     BakedGPISPass.cpp
     BakedGPISPass.h

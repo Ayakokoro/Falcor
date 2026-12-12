@@ -342,6 +342,22 @@ float statueFbm(float3 p)
     return .5f + .25f * sum;
 }
 
+float3 tabulatedGroundColor(float3 origin, float3 albedo)
+{
+    if (gField.objectCount == 2u)
+    {
+        bool chess = gField.objectCells[0].w == 0;
+        float2 uv = chess ? origin.xz / .1725f : origin.xz / float2(.502f, .2f);
+        int2 tile = int2(floor(uv));
+        float light = float((tile.x + tile.y) & 1);
+        if (chess && all(abs(origin.xz) < .80375f))
+            albedo = any(abs(uv) > 4.f) ? float3(.14f, .062f, .027f)
+                                        : lerp(float3(.08f, .04f, .02f), float3(.78f, .65f, .51f), light);
+        else if (!chess) albedo = lerp(.2f, .8f, light);
+    }
+    return albedo;
+}
+
 float3 sdfHitAlbedo(SdfMaterialHit hit, bool useParameters, uint flightSeed, inout float2 rm)
 {
     int id = hit.objectIndex;

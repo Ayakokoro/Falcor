@@ -1,22 +1,26 @@
 #include "LatticeGPISPass.h"
 #include "BakedGPISPass.h"
+#include "MacrofacetGPISPass.h"
 #include "MeshSDFBake.h"
 #include "MountainGPISBake.h"
 #include "Core/AssetResolver.h"
 #include "RenderGraph/RenderPassStandardFlags.h"
 #include "Scene/Lights/EnvMap.h"
 #include "Utils/Image/Bitmap.h"
+#include "Utils/Timing/Profiler.h"
 
 namespace
 {
 const float3 kReferenceEye(2.f, 3.f, 7.f);
 const float3 kReferenceTarget(0.f, 0.6f, 0.f);
+constexpr const char* kStatOutputs[] = {"statDepth0", "statDepth1", "statNormal", "statDiag", "statCross"};
 } // namespace
 
 extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
 {
     registry.registerClass<RenderPass, LatticeGPISPass>();
     registry.registerClass<RenderPass, BakedGPISPass>();
+    registry.registerClass<RenderPass, MacrofacetGPISPass>();
     ScriptBindings::registerBinding([](pybind11::module& m) {
         m.def("bake_mesh_sdf", [](const std::filesystem::path& mesh, const std::filesystem::path& output, int resolution,
                                   double padding, bool material, std::optional<int> materialResolution,
@@ -609,6 +613,11 @@ RenderPassReflection LatticeGPISPass::reflect(const CompileData& compileData)
     guide("normalDepth", "First-hit world normal and ray distance including ground, -1 on miss", ResourceFormat::RGBA32Float);
     guide("albedoRoughness", "First-hit linear albedo and roughness", ResourceFormat::RGBA32Float);
     guide("hitInfo", "GPIS hit, cloud weight, metallic, diagnostic view flag", ResourceFormat::RGBA16Float);
+    guide("statDepth0", "First-event probabilities in depth bins 0-3", ResourceFormat::RGBA16Float);
+    guide("statDepth1", "First-event probabilities in depth bins 4-7", ResourceFormat::RGBA16Float);
+    guide("statNormal", "Conditional mean normal and log key light response", ResourceFormat::RGBA16Float);
+    guide("statDiag", "Conditional normal second moments xx, yy, zz and ground probability", ResourceFormat::RGBA16Float);
+    guide("statCross", "Conditional normal second moments xy, xz, yz and sky probability", ResourceFormat::RGBA16Float);
     return r;
 }
 
@@ -728,6 +737,12 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     }
     if (!mpTrace)
     {
+        mpStatistics = nullptr;
+        size_t statCount = 0;
+        for (const char* name : kStatOutputs)
+            if (renderData.getTexture(name)) ++statCount;
+        FALCOR_CHECK(!statCount || (tabulated && statCount == std::size(kStatOutputs)),
+                     "Statistical guides require a tabulated .gpis field and all five stat outputs.");
         DefineList defines;
         if (normalDepth) defines.add("GPIS_WRITE_NORMAL_DEPTH", "1");
         if (albedoRoughness) defines.add("GPIS_WRITE_ALBEDO_ROUGHNESS", "1");
@@ -763,6 +778,35 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         if (mOptions.usesDualFieldShader()) defines.add("GPIS_SECOND_FIELD", "1");
         if (mOptions.usesDensityShader()) defines.add("GPIS_DENSITY_CLIPMAP", "1");
         mpTrace = ComputePass::create(mpDevice, "RenderPasses/LatticeGPIS/LatticeGPIS.cs.slang", "main", defines);
+        if (statCount)
+        {
+            defines.add("GPIS_STATISTICAL_GUIDES", "1");
+            mpStatistics = ComputePass::create(mpDevice, "RenderPasses/LatticeGPIS/LatticeGPIS.cs.slang", "statisticalGuides", defines);
+        }
+    }
+    // These graph outputs persist between frames. Recompilation (including a
+    // resize), edits to the field/lighting and camera changes invalidate them.
+    if (mpStatistics && (mReset || any(camera.posW != mStatEye) || any(camera.cameraU != mStatU) ||
+                         any(camera.cameraV != mStatV) || any(camera.cameraW != mStatW)))
+    {
+        FALCOR_PROFILE(context, "StatisticalGuides");
+        auto vars = mpStatistics->getRootVar();
+        mpField->bind(vars["gField"]);
+        auto params = vars["CB"];
+        params["gCameraPosition"] = camera.posW;
+        params["gCameraU"] = camera.cameraU;
+        params["gCameraV"] = camera.cameraV;
+        params["gCameraW"] = camera.cameraW;
+        params["gFrameDim"] = dims;
+        params["gFieldBandSigma"] = mOptions.tabulatedOctree ? mOptions.tabulatedOctreeSigma : 0.f;
+        if (useGround) params["gGroundHalfExtent"] = mOptions.sdfGroundHalfExtent;
+        if (useSun) params["gSunDirection"] = normalize(mOptions.sdfSunDirection);
+        for (const char* name : kStatOutputs) vars[name] = renderData.getTexture(name);
+        mpStatistics->execute(context, uint3(dims, 1));
+        mStatEye = camera.posW;
+        mStatU = camera.cameraU;
+        mStatV = camera.cameraV;
+        mStatW = camera.cameraW;
     }
     if (mReset)
     {

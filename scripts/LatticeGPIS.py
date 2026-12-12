@@ -235,13 +235,17 @@ from falcor import *
 
 
 def render_graph_LatticeGPIS(graph=None, renderer="LatticeGPISPass", denoise="off", denoise_options=None, **field_and_kernel):
-    """Use denoise='guided' for first-hit statistics or 'plain' for the color-only filter.
+    """Use 'guided' for first-hit statistics or 'plain' for the color-only filter.
+    Tabulated .gpis scenes also support stat-depth, stat-normal and stat-specular.
 
     GPISDenoisePass accumulates samples internally. Denoise.raw exposes the
     unfiltered mean of the same samples. Denoise.output feeds the tone mapper.
     """
-    if denoise not in ("off", "plain", "guided"):
-        raise ValueError("Expected denoise='off', 'plain' or 'guided'.")
+    stat_modes = ("stat-depth", "stat-normal", "stat-specular")
+    if denoise not in ("off", "plain", "guided", *stat_modes):
+        raise ValueError(f"Unknown GPIS denoising mode {denoise!r}.")
+    if denoise in stat_modes and not str(field_and_kernel.get("sdfFile", "")).lower().endswith(".gpis"):
+        raise ValueError("Statistical guidance requires a tabulated .gpis scene.")
     if denoise != "off" and renderer != "LatticeGPISPass":
         raise ValueError("GPIS denoising requires first-hit outputs from LatticeGPISPass.")
     if graph is None:
@@ -256,7 +260,10 @@ def render_graph_LatticeGPIS(graph=None, renderer="LatticeGPISPass", denoise="of
         options = dict(denoise_options or {})
         options["mode"] = denoise
         graph.create_pass("Denoise", "GPISDenoisePass", options)
-        for channel in ("color", "normalDepth", "albedoRoughness", "hitInfo"):
+        channels = ("color", "normalDepth", "albedoRoughness", "hitInfo")
+        if denoise in stat_modes:
+            channels += ("statDepth0", "statDepth1", "statNormal", "statDiag", "statCross")
+        for channel in channels:
             graph.add_edge("GPIS." + channel, "Denoise." + channel)
         hdr_output = "Denoise.output"
     graph.create_pass("Filmic", "ToneMapper", {

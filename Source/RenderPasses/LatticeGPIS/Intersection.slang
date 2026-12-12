@@ -1,4 +1,5 @@
 // Include after SdfField.slang. Distances and SDF values are world units.
+#ifndef GPIS_GRID_ONLY
 #include "LatticeNoise.slang"
 
 float latticeInteriorCut(float u)
@@ -277,6 +278,24 @@ bool clipLatticeField(float3 p, float3 d, inout float tNear, inout float tFar)
     return tNear < tFar;
 }
 #endif
+
+#endif // !GPIS_GRID_ONLY
+
+bool clipBox(float3 origin, float3 direction, float3 lower, float3 upper, inout float2 span)
+{
+    [unroll]
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (direction[axis] == 0)
+        {
+            if (origin[axis] < lower[axis] || origin[axis] > upper[axis]) return false;
+            continue;
+        }
+        float2 t = (float2(lower[axis], upper[axis]) - origin[axis]) / direction[axis];
+        span = float2(max(span.x, min(t.x, t.y)), min(span.y, max(t.x, t.y)));
+    }
+    return span.x < span.y;
+}
 
 float3 nextVoxelFaces(int3 cell, int3 step, float3 p, float3 invD)
 {

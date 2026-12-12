@@ -1,0 +1,283 @@
+// Volume path tracing of tabulated GPIS statistics. The grid-only includes
+// expose the trilinear fields, DDA and octree without any noise lattice.
+#define GPIS_GRID_ONLY 1
+#define GPIS_MESH_CLIPMAP 1
+#define GPIS_UNIFIED_FIELD 1
+#define GPIS_TABULATED 1
+#define GPIS_SDF_LOD 1
+#define GPIS_BAKED_MATERIAL 1
+import Utils.Color.ColorHelpers;
+import Utils.Math.MathHelpers;
+#ifdef MACRO_ENV
+import Scene.Lights.EnvMap;
+ParameterBlock<EnvMap> gSceneEnvMap;
+#endif
+#include "GPISCameraRay.slang"
+#include "SdfField.slang"
+#include "Intersection.slang"
+#include "UnifiedGPIS.slang"
+#include "GPISBSDF.slang"
+#include "Macrofacet.slang"
+
+struct Params
+{
+    uint2 gFrameDim;
+    float3 gCameraPosition, gCameraU, gCameraV, gCameraW;
+    uint gSeed;
+    float gFieldBandSigma;
+    float3 gSunDirection, gSunIrradiance;
+    float gSunSkyScale;
+    float3 gGroundAlbedo;
+    float gGroundHalfExtent;
+    uint gSdfPrimaryAlbedo, gUseRussianRoulette, gRussianRouletteStartBounce;
+    uint gMaxBounces, gSdfDirectOnly, gPhase;
+};
+uniform Params CB;
+RWTexture2D<float4> gOutput;
+#ifdef MACRO_COVERAGE
+RWTexture2D<float> gCoverage;
+#endif
+
+float draw(inout uint state)
+{
+    state += 0x9e3779b9u;
+    return (float(latticeHash(state) >> 9) + .5f) / 8388608.f;
+}
+
+float2 normalPair(inout uint state)
+{
+    float radius = sqrt(-2.f*log(draw(state)));
+    float angle = 6.28318530718f*draw(state);
+    return radius * float2(cos(angle), sin(angle));
+}
+
+// Sample x>0 with density x phi(x-u)/A. For u>=0 the envelope in
+// y=x-u is (u+max(y,0))*phi(y). For u<0 use a tilted Gamma(2,lambda).
+float visibleAxis(float u, inout uint state)
+{
+    [loop] for (;;)
+    {
+        if (u >= 0.f)
+        {
+            float y;
+            if (draw(state)*(u+.3989422804f) < u) y = normalPair(state).x;
+            else y = sqrt(-2.f*log(draw(state)));
+            if (draw(state)*(u+max(0.f,y)) < u+y) return u+y;
+        }
+        else
+        {
+            float rate = .5f*(sqrt(u*u+8.f)-u);
+            float r = draw(state);
+            float x = -log(r*draw(state)) / rate;
+            float d = x - 2.f/rate;
+            if (draw(state) < exp(-.5f*d*d)) return x;
+        }
+    }
+}
+
+float3 visibleNormal(float3 m, float3 v, inout uint state)
+{
+    float3 t, b;
+    branchlessONB(v,t,b);
+    float u = dot(m,v);
+    float x = visibleAxis(u,state);
+    float2 tangent = normalPair(state);
+    return normalize(m + (x-u)*v + tangent.x*t + tangent.y*b);
+}
+
+struct Collision
+{
+    float distance;
+    float3 m;
+    float area;
+    SdfMaterialHit material;
+};
+
+// Both ray types integrate exactly the same local hazard. For free flights
+// stop at a unit exponential threshold. For shadows accumulate optical depth
+// up to an opaque cutoff (residual transmittance below 2e-8).
+bool traceMedium(float3 origin, float3 direction, float limit, float target, bool shadow,
+                 out float opticalDepth, out Collision event)
+{
+    event = {};
+    opticalDepth = 0.f;
+    float2 a = statSpan(0, origin, direction, limit);
+    float2 b = statSpan(1, origin, direction, limit);
+    bool useTree = CB.gFieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
+    [loop] for (int i = 0; i < int(gField.objectCount); ++i)
+    {
+        int id = b.x < a.x ? 1-i : i;
+        float2 span = id == 0 ? a : b;
+        if (span.x >= span.y) continue;
+        float lengthInBox = span.y - span.x;
+        ClipRayGrid grid = beginClipRayGrid(origin+span.x*direction, direction, 0.f, lengthInBox, id);
+        float t = 0.f, nextQuery = 0.f;
+        [loop] while (t < lengthInBox)
+        {
+            if (useTree && t >= nextQuery)
+            {
+                float regionEnd;
+                float side = unifiedOctreeRegion(grid, regionEnd);
+                nextQuery = regionEnd;
+                // Negative interiors are not empty in the exponential model.
+                if (side > 0.f && regionEnd > t)
+                {
+                    t = regionEnd;
+                    if (t >= lengthInBox) break;
+                    grid.cell = unifiedCellAfterJump(grid,t);
+                    continue;
+                }
+            }
+            float3 edges = grid.nextFaces();
+            float end = min(lengthInBox, min(edges.x,min(edges.y,edges.z)));
+            if (end > t)
+            {
+                UnifiedFieldCell cell = loadUnifiedCell(grid);
+                float3 f = saturate(grid.p-float3(grid.cell)+(.5f*(t+end))*grid.indexDir);
+                UnifiedFieldSample p = cell.evaluate(f);
+                MacroSegment s;
+                if (macroSegment(p,-direction,grid.voxelWidth,end-t,s))
+                {
+                    if (opticalDepth + s.tau >= target)
+                    {
+                        if (shadow) return true;
+                        float at = lerp(t,end,s.eventFraction(target-opticalDepth));
+                        event.distance = span.x + at;
+                        event.m = s.m;
+                        event.area = s.area;
+                        event.material.objectIndex = id;
+                        event.material.indexPoint = grid.p + at*grid.indexDir;
+                        event.material.localEll = p.value.z;
+                        return true;
+                    }
+                    opticalDepth += s.tau;
+                }
+                t = end;
+            }
+            if (t >= lengthInBox) break;
+            [unroll] for (int k = 0; k < 3; ++k)
+                if (edges[k] <= t) grid.cell[k] += grid.step[k];
+        }
+    }
+    return false;
+}
+
+float groundDistance(float3 origin, float3 direction)
+{
+    if (CB.gGroundHalfExtent <= 0.f || origin.y <= gField.groundY || direction.y >= 0.f) return -1.f;
+    float t = (gField.groundY-origin.y)/direction.y;
+    return all(abs(origin.xz+t*direction.xz) <= CB.gGroundHalfExtent) ? t : -1.f;
+}
+
+float sunTransmission(float3 origin)
+{
+    if (groundDistance(origin,CB.gSunDirection) > 0.f) return 0.f;
+    float tau;
+    Collision unused;
+    if (traceMedium(origin,CB.gSunDirection,1.e30f,18.f,true,tau,unused)) return 0.f;
+    return exp(-tau);
+}
+
+float3 environment(float3 direction, bool fromGround)
+{
+#ifdef MACRO_ENV
+    float lod = fromGround ? max(0.f,log2(float(gSceneEnvMap.getDimensions().x)/32.f)) : 0.f;
+    return CB.gSunSkyScale * gSceneEnvMap.eval(direction,lod);
+#else
+    return CB.gSunSkyScale * lerp(float3(.09f,.08f,.07f),float3(.55f,.68f,.86f),saturate(.5f+.5f*direction.y));
+#endif
+}
+
+[numthreads(8,8,1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 pixel = tid.xy;
+    if (any(pixel >= CB.gFrameDim)) return;
+    uint state;
+    float3 direction = normalize(gpisCameraRay(pixel,CB.gFrameDim,CB.gSeed,CB.gCameraU,CB.gCameraV,CB.gCameraW,state));
+    float3 origin = CB.gCameraPosition;
+    float3 beta = 1.f, radiance = 0.f;
+    bool fromGround = false;
+    [loop] for (uint bounce = 0; bounce <= CB.gMaxBounces; ++bounce)
+    {
+        if (CB.gUseRussianRoulette != 0u && bounce >= CB.gRussianRouletteStartBounce)
+        {
+            float survival = clamp(luminance(beta),.05f,.95f);
+            if (draw(state) >= survival) break;
+            beta /= survival;
+        }
+        float planeT = CB.gSdfPrimaryAlbedo != 0u ? -1.f : groundDistance(origin,direction);
+        float tau;
+        Collision hit;
+        bool volume = traceMedium(origin,direction,planeT > 0.f ? planeT : 1.e30f,-log(draw(state)),false,tau,hit);
+#ifdef MACRO_COVERAGE
+        if (bounce == 0u) gCoverage[pixel] = volume ? 1.f : 0.f;
+#endif
+        if (!volume && planeT <= 0.f)
+        {
+            if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.f); return; }
+            radiance += beta*environment(direction,fromGround);
+            break;
+        }
+        origin += (volume ? hit.distance : planeT)*direction;
+        fromGround = !volume;
+        if (fromGround) origin.y = gField.groundY;
+        float3 v = -direction, l = CB.gSunDirection;
+        float3 response, weight, nextDir;
+        bool scatter = bounce < CB.gMaxBounces && CB.gSdfDirectOnly == 0u;
+        if (volume)
+        {
+            float2 rm = 0.f;
+            float3 albedo = sdfHitAlbedo(hit.material,true,state,rm);
+            if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(albedo,1.f); return; }
+            if (CB.gPhase == 0u)
+            {
+                // Reflection Jacobian cancels v.n in the visible distribution.
+                // The analytic phase and the sampled normal use the same m,A.
+                response = 0.f;
+                if (dot(v+l,v+l) > 1.e-12f)
+                {
+                    float3 h = normalize(v+l);
+                    response = evalFresnelSchlick(albedo,float3(1.f),saturate(dot(v,h))) *
+                               statKeyResponse(hit.m,h,hit.area,0.f);
+                }
+                if (scatter)
+                {
+                    float3 n = visibleNormal(hit.m,v,state);
+                    nextDir = normalize(reflect(direction,n));
+                    weight = evalFresnelSchlick(albedo,float3(1.f),saturate(dot(n,v)));
+                }
+            }
+            else
+            {
+                // Integrate a finite-width material by sampling the conditional
+                // visible normal once and sharing it between NEE and continuation.
+                float3 n = visibleNormal(hit.m,v,state);
+                GPISOpaqueBSDF bsdf = makeGPISBSDF(albedo,rm,saturate(dot(n,v)));
+                float pdf;
+                response = evalGPISBSDF(bsdf,n,v,l,pdf);
+                if (scatter)
+                {
+                    state += 0x9e3779b9u;
+                    scatter = sampleGPISBSDF(bsdf,n,v,latticeHash(state),nextDir,weight);
+                }
+            }
+        }
+        else
+        {
+            weight = tabulatedGroundColor(origin,CB.gGroundAlbedo);
+            response = weight * (saturate(l.y)*.31830988618f);
+            float2 u;
+            u.x = draw(state);
+            u.y = draw(state);
+            float pdf;
+            nextDir = sample_cosine_hemisphere_concentric(u,pdf).xzy;
+        }
+        if (any(response > 0.f) && any(CB.gSunIrradiance > 0.f))
+            radiance += beta * CB.gSunIrradiance * response * sunTransmission(origin);
+        if (!scatter) break;
+        beta *= weight;
+        direction = nextDir;
+    }
+    gOutput[pixel] = float4(radiance,1.f);
+}

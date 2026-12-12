@@ -1,5 +1,8 @@
-// B-spline-like 3-tap kernel with holes. Both modes use identical strides,
-// luminance statistics and spatial weights. Only 'guided' reads hit features.
+// All modes share the same wavelet strides, luminance and spatial weighting.
+// Levels 1..3 use the deterministic statistics instead of random hit features.
+#ifndef GPIS_STAT_LEVEL
+#define GPIS_STAT_LEVEL 0
+#endif
 struct Params
 {
     uint2 size;
@@ -9,12 +12,84 @@ struct Params
 };
 ConstantBuffer<Params> CB;
 Texture2D<float4> raw, source, hitInfo;
-Texture2D<float4> moments, normalCloud, material;
-Texture2D<float2> groundMetal;
+Texture2D<float4> moments;
 RWTexture2D<float4> result;
 
 float sqr(float x) { return x*x; }
 float Y(float3 c) { return dot(c, float3(.2126f, .7152f, .0722f)); }
+
+#if GPIS_STAT_LEVEL
+Texture2D<float4> statDepth0, statDepth1, statDiag, statCross;
+#if GPIS_STAT_LEVEL >= 2
+Texture2D<float4> statNormal;
+#endif
+
+struct Guide
+{
+    float4 nearRoot, farRoot;
+    float2 backgroundRoot; // terminal ground and sky events
+#if GPIS_STAT_LEVEL >= 2
+    float3 mean, diag, crossTerms;
+    float coverage;
+#if GPIS_STAT_LEVEL >= 3
+    float logSpec;
+#endif
+#endif
+};
+
+Guide loadGuide(uint2 p)
+{
+    Guide g;
+    float4 diag = statDiag[p], pairs = statCross[p];
+    float4 lo = saturate(statDepth0[p]), hi = saturate(statDepth1[p]);
+    float2 bg = saturate(float2(diag.w, pairs.w));
+    // Normalize after FP16 storage so identical histograms have affinity one.
+    float cover = dot(lo + hi, float4(1.f));
+    float invMass = rcp(max(cover + bg.x + bg.y, 1.e-8f));
+    g.nearRoot = sqrt(lo * invMass);
+    g.farRoot = sqrt(hi * invMass);
+    g.backgroundRoot = sqrt(bg * invMass);
+#if GPIS_STAT_LEVEL >= 2
+    float4 n = statNormal[p];
+    g.coverage = cover * invMass;
+    g.mean = n.xyz;
+    g.diag = max(0.f, diag.xyz - g.mean * g.mean);
+    g.crossTerms = pairs.xyz - g.mean.xxy * g.mean.yzz; // xy, xz, yz
+#if GPIS_STAT_LEVEL >= 3
+    g.logSpec = n.w;
+#endif
+#endif
+    return g;
+}
+
+float agreement(Guide a, Guide b)
+{
+    // Bhattacharyya coefficient. The fourth power suppresses weak overlap
+    // across silhouettes while preserving most of a nearly identical tap.
+    float bc = dot(a.nearRoot, b.nearRoot) + dot(a.farRoot, b.farRoot)
+             + dot(a.backgroundRoot, b.backgroundRoot);
+    float weight = sqr(sqr(saturate(bc)));
+#if GPIS_STAT_LEVEL >= 2
+    // The normal moments are conditional on a field hit. Fade their effect
+    // at low coverage and tolerate larger mean differences for broad lobes.
+    float3 dn = a.mean - b.mean;
+    float3 dd = a.diag - b.diag;
+    float3 dc = a.crossTerms - b.crossTerms;
+    float spread = dot(a.diag + b.diag, float3(1.f));
+    float meanDist = dot(dn,dn) / (sqr(.16f) + .20f*spread);
+    float covDist = (dot(dd,dd) + 2.f*dot(dc,dc)) / (sqr(.06f) + .25f*sqr(spread));
+    float penalty = min(a.coverage, b.coverage) * (meanDist + covDist);
+#if GPIS_STAT_LEVEL >= 3
+    // The integrated key-light response already includes hit probability.
+    penalty += sqr((a.logSpec - b.logSpec) / .45f);
+#endif
+    weight *= exp(-.5f * penalty);
+#endif
+    return weight;
+}
+#else
+Texture2D<float4> normalCloud, material;
+Texture2D<float2> groundMetal;
 
 struct Guide
 {
@@ -77,6 +152,7 @@ float agreement(Guide a, Guide b)
     float confidence = float(CB.samples) / (float(CB.samples) + prior);
     return lerp(1.f, exp(-.5f * penalty), confidence);
 }
+#endif
 
 float variance(uint2 p, float4 value, float y)
 {

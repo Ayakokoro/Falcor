@@ -9,6 +9,7 @@ struct UnifiedFieldSample
         return dx * indexDir.x + dy * indexDir.y + dz * indexDir.z;
     }
 
+#ifndef GPIS_GRID_ONLY
     LatticeProfile rayProfile(float3 indexDir)
     {
         LatticeProfile p;
@@ -19,6 +20,7 @@ struct UnifiedFieldSample
         p.gradientY = rayDerivative(indexDir).yz;
         return p;
     }
+#endif
 };
 
 #ifdef GPIS_DENSITY_FIRST
@@ -103,6 +105,7 @@ UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
     return cell;
 }
 
+#ifndef GPIS_GRID_ONLY
 #if GPIS_LATTICE_MODE
 #include "TwoLevelLattice.slang"
 #else
@@ -246,6 +249,8 @@ struct UnifiedFlight
 
 #endif
 
+#endif // !GPIS_GRID_ONLY
+
 // Find the leaf containing the current DDA cell, in integer units of the
 // active level. Its exit is capped at the next LOD boundary.
 float unifiedOctreeRegion(ClipRayGrid grid, out float regionEnd)
@@ -321,6 +326,7 @@ int3 unifiedCellAfterJump(ClipRayGrid grid, float t)
     return clamp(cell, int3(0), lastCell);
 }
 
+#ifndef GPIS_GRID_ONLY
 bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tFar, uint seed,
                           float spacing, float radiusInEll, float fieldBandSigma, bool conditioned, float3 birthGradient,
                           uint groupIndex, out float hitDistance, out float3 hitGradient, out float cloudWeight
@@ -658,3 +664,4 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                                 , 0);
 #endif
 }
+#endif // !GPIS_GRID_ONLY

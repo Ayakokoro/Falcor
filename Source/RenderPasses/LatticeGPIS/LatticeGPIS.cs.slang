@@ -164,21 +164,7 @@ void writeEmptyGuides(uint2 pixel)
     writePrimaryGuides(pixel, float3(0.f), -1.f, float3(0.f), float2(0.f), false, 0.f);
 }
 
-bool clipBox(float3 origin, float3 direction, float3 lower, float3 upper, inout float2 span)
-{
-    [unroll]
-    for (int axis = 0; axis < 3; ++axis)
-    {
-        if (direction[axis] == 0)
-        {
-            if (origin[axis] < lower[axis] || origin[axis] > upper[axis]) return false;
-            continue;
-        }
-        float2 t = (float2(lower[axis], upper[axis]) - origin[axis]) / direction[axis];
-        span = float2(max(span.x, min(t.x, t.y)), min(span.y, max(t.x, t.y)));
-    }
-    return span.x < span.y;
-}
+
 
 #if GPIS_SUNRISE_SKY
 #include "SunriseLighting.slang"
@@ -237,6 +223,10 @@ float groundDistance(float3 origin, float3 direction)
     float t = (height - origin.y) / direction.y;
     return all(abs(origin.xz + t * direction.xz) <= CB.gGroundHalfExtent) ? t : -1.f;
 }
+#endif
+
+#ifdef GPIS_STATISTICAL_GUIDES
+#include "StatisticalGuides.slang"
 #endif
 
 #if GPIS_SDF_SUN
@@ -489,17 +479,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #ifdef GPIS_SDF_GROUND
         float3 albedo = CB.gGroundAlbedo;
 #if GPIS_TABULATED
-        if (groundHit && gField.objectCount == 2u)
-        {
-            bool chess = gField.objectCells[0].w == 0;
-            float2 uv = chess ? origin.xz / .1725f : origin.xz / float2(.502f, .2f);
-            int2 tile = int2(floor(uv));
-            float light = float((tile.x + tile.y) & 1);
-            if (chess && all(abs(origin.xz) < .80375f))
-                albedo = any(abs(uv) > 4.f) ? float3(.14f, .062f, .027f)
-                                            : lerp(float3(.08f, .04f, .02f), float3(.78f, .65f, .51f), light);
-            else if (!chess) albedo = lerp(.2f, .8f, light);
-        }
+        if (groundHit) albedo = tabulatedGroundColor(origin, albedo);
 #endif
         if (!groundHit) albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u, flightSeed, rm);
         else rm = float2(1.f, 0.f);

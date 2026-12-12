@@ -22,6 +22,7 @@ public:
     Properties getProperties() const override;
     RenderPassReflection reflect(const CompileData& compileData) override;
     void compile(RenderContext* context, const CompileData& compileData) override;
+    void onHotReload(HotReloadFlags) override { mReset = true; }
     void execute(RenderContext* context, const RenderData& renderData) override;
     void setScene(RenderContext* context, const ref<Scene>& scene) override;
     bool onMouseEvent(const MouseEvent& event) override;
@@ -154,6 +155,8 @@ private:
     std::unique_ptr<MountainGPISVolume> mpFixedVolume;
     std::unique_ptr<DensityClipmap> mpDensityClipmap;
     ref<ComputePass> mpTrace;
+    ref<ComputePass> mpStatistics;
+    float3 mStatEye = {}, mStatU = {}, mStatV = {}, mStatW = {};
     bool mUsingSceneEnvMap = false;
     ref<Buffer> mpStationaryWeights;
     ref<Buffer> mpDensityMeanTable;

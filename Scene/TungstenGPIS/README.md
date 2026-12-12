@@ -30,6 +30,37 @@ python -B Scene/TungstenGPIS/Validate.py
 
 输出位于 `build/TungstenGPIS`。PNG 使用 Filmic，NumPy 文件保留线性 RGBA。添加 `--primary` 可以查看首碰颜色，Alpha 是覆盖率。验证脚本检查首碰覆盖率、黑白棋子的颜色、蒸汽和两座雕像的命中情况。
 
+## 解析统计体渲染
+
+[MacrofacetGPISPass](../../Source/RenderPasses/LatticeGPIS/MacrofacetGPISPass.cpp) 是一个独立的 RenderPass，随 LatticeGPISPass 插件编译和注册。它读取同一份三线性 `.gpis` 以及场景相机和 HDR 环境。默认入口仍然使用 Lattice 求交。使用下面的命令切换到新 pass。
+
+```powershell
+./tools/.packman/cmake/bin/cmake.exe --build build/windows-vs2022 --config Release --target LatticeGPISPass
+python -B Scene/DragonGPIS/RenderGPIS.py --renderer macrofacet --width 512 --samples 16
+python -B Scene/DragonGPIS/RenderGPIS.py --renderer macrofacet --phase ggx --width 512 --samples 16
+```
+
+在 Mogwai 中直接打开 [Dragon 的 RenderMacrofacet.py](../DragonGPIS/RenderMacrofacet.py)。也可以在启动前设置 `$env:FALCOR_GPIS_RENDERER="macrofacet"`，再打开四个 Tungsten 入口之一的 `RenderGPIS.py`。可在面板切换相函数、反弹次数、方向光、地面和八叉树。恢复原入口时设置 `$env:FALCOR_GPIS_RENDERER="lattice"`。图内的 `GPIS.color` 是单样本线性 HDR，`GPIS.coverage` 是可选的单通道体积首碰指示量，地面和天空均为零。接入 AccumulatePass 后再做色调映射。
+
+| 选项 | 含义 |
+|---|---|
+| `--phase conductor` | 默认。将颜色用作理想导体的法向反射率，主光用解析相函数与 Schlick 菲涅耳。忽略额外的材质粗糙度和漫反射。 |
+| `--phase ggx` | 从解析可见法线分布抽一个法线，复用原有 GGX 金属度与粗糙度 BSDF 估计直接光和后续散射。适合对照原材质或渲染含漫反射的 Statue。 |
+| `--max-bounces` | 默认最多 20 次路径延续。第 3 次起使用俄罗斯轮盘赌。设为 0 时只保留首段的直接光或未命中的背景。 |
+| `--direct-only`、`--primary` | 分别用于只看首碰直接光、只看首碰材质与覆盖率。 |
+| `--octree-sigma`、`--no-octree` | 默认用 3σ 八叉树跳过正侧远区。负侧内部仍可能衰减光线。关闭八叉树可检查该截断的影响。 |
+
+输运采用 [Macrofacet Theory §4.2](https://arxiv.org/abs/2603.00280) 的局部独立性近似。方向消光由 [共享统计函数](../../Source/RenderPasses/LatticeGPIS/Macrofacet.slang) 计算，符号和量纲见下方统计引导章节。[体路径追踪器](../../Source/RenderPasses/LatticeGPIS/MacrofacetGPIS.cs.slang) 沿射线对每个相交体素做分段积分，在段内将标准化均值线性化，累积光学厚度至随机阈值 $-\log U$，反演得到散射位置。阴影射线向光源积分，权重为 $\exp(-\tau)$。每次散射后独立采样下一段自由程，不需要构造 GP 噪声格点或求三次多项式的根。
+
+对理想导体，设 $v$ 指向上一个路径顶点，$l$ 指向光源，$h=\mathrm{normalize}(v+l)$。主光相函数含菲涅耳的响应为 $F(v\cdot h)D(h)/(4A)$。后续方向按可见梯度抽样，轴向分量的密度为 $x\phi(x-u)/A$（$x>0$），切向分量保留条件高斯分布。镜面反射后只需把菲涅耳乘入吞吐量。此处的消光与相函数来自连续局部模型，沿程相关性、离散格距、相关长度的空间导数及体素内曲率均会导致它与 Lattice 的结果有差异。当前未接入首碰降噪。
+
+```powershell
+python -B Scene/TungstenGPIS/TestMacrofacet.py
+python -B Scene/TungstenGPIS/ValidateMacrofacet.py
+```
+
+第一个测试比较均匀薄层和正反梯度薄层的解析解。第二个实验在 Dragon 下分别渲染 1、4、16 spp 和独立的高采样参考图。它先检查原 Lattice 参数以及三个低采样检查点的逐像素一致性，再复用此前的 2048 spp 参考图。加 `--fresh` 可强制重算。各 pass 预热后单独测量 GPU 中位耗时，不含累积、加载或读回。两个报告在 `build/TungstenGPIS/macrofacet/DragonGPIS/report.html` 和其子目录 `ggx/report.html`。
+
 ## 静态视角降噪
 
 沿用上面的 PowerShell 环境。默认 `--denoise off` 保留原来的累积管线。使用 `guided` 开启首碰统计引导，`plain` 只用亮度和方差做对照。两者都使用 [GPISDenoisePass](../../Source/RenderPasses/GPISDenoisePass)，在色调映射前累积和滤波。Tungsten 的四个入口和日出场景都支持这三个选项。
@@ -51,6 +82,28 @@ python -B Scene/MountainCloud/RenderSunrise.py --width 512 --height 288 --sample
 | `iterations` | 4 | 1 到 5 层 À-Trous，每层使用 3×3 邻域，默认步长为 1、2、4、8 像素。 |
 | `strength` | 1 | 线性混合系数。0 输出原始均值，1 输出完整滤波结果。 |
 | `luminanceSigma` | 2.5 | 亮度差相对噪声的容许范围，取值 0.1 到 10。越大越容易跨亮度边缘混合。 |
+
+### Dragon 的统计引导降噪
+
+以下三档适用于三线性 `.gpis` 资产。相机、场、主光或渲染选项改变时，LatticeGPISPass 会在独立的 GPU 调度中沿每个像素中心射线积分一次，静态帧复用五张 RGBA16F 纹理。不开启统计引导时不会生成这些纹理。颜色仍由 Lattice 求交及路径追踪给出，滤波后会引入重建偏差。
+
+| 模式 | 引导信号 |
+|---|---|
+| `stat-depth` | 首碰概率投到相机深度的 8 个区间，相邻区间线性分配，另有地面、天空两个终止事件。用归一化分布的 Bhattacharyya 系数四次方调整空间权重。 |
+| `stat-normal` | 再比较条件可见法线的均值和协方差，覆盖率低时减弱约束。 |
+| `stat-specular` | 再比较主光半向量的对数响应。只估计方向变化，未追踪阴影或积分环境光。 |
+
+模型参考 [Huang 等的 Macrofacet Theory §4.2](https://arxiv.org/abs/2603.00280)。令 $v$ 指向相机，$z=\mu/\sigma$，局部各向同性近似下，零等值面上的梯度以 $\sigma/\ell$ 为单位服从 $G\sim N(m,I)$，其中 $m=(\nabla\mu-z\nabla\sigma)\ell/\sigma$。令 $u=m\cdot v$、$A=u\Phi(u)+\phi(u)$，方向消光为 $\chi=\phi(z)A/(\ell\Phi(z))$，每段赋予概率 $T_\mathrm{in}-T_\mathrm{out}$。积分沿用体素 DDA 和正侧八叉树跳空。忽略了相关长度梯度、离散噪声与沿程相关的修正，因此预测的覆盖率可能偏离 Lattice 的实测值。
+
+可见法线矩按 $(G\cdot v)_+$ 加权，再以均方根长度近似归一化。镜面主光引导以 $D(h)/(4A)$ 为基础，其中 $D(h)$ 是梯度沿半向量的径向三阶积分。粗糙度以角宽近似，省略菲涅耳项。代码见 [StatisticalGuides.slang](../../Source/RenderPasses/LatticeGPIS/StatisticalGuides.slang) 和 [Filter.cs.slang](../../Source/RenderPasses/GPISDenoisePass/Filter.cs.slang)。
+
+```powershell
+python -B Scene/DragonGPIS/RenderGPIS.py --width 512 --samples 4 --lattice-mode 2 --denoise stat-specular
+python -B Scene/TungstenGPIS/ValidateDenoise.py --scene DragonGPIS --width 512 --reference-only --reference-samples 2048 --output build/TungstenGPIS/statistical-denoise
+python -B Scene/TungstenGPIS/ValidateStatisticalDenoise.py --frames 12 --repeats 8
+```
+
+在 `build/TungstenGPIS/statistical-denoise/DragonGPIS/report.html` 查看同 SPP 与同稳定帧 GPU 时间的比较。每组共用一次路径追踪。计时为公共追踪加上各自累积或滤波 pass 的 GPU 中位数，重建引导的成本另列。使用 `python -B Scene/TungstenGPIS/AnalyzeStatisticalDenoise.py` 可从现有数据重新生成报告。
 
 ### 与高采样参考图比较
 
