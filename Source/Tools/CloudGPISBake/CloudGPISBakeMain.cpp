@@ -48,6 +48,7 @@ int main(int argc, char** argv)
         nlohmann::json report = {
             {"source", input.string()}, {"grid", args::get(name)}, {"fine_resolution", o.fineResolution},
             {"coarse_resolution", o.coarseResolution}, {"sigma", o.sigma}, {"ell", o.ell}, {"extinction_scale", o.extinctionScale},
+            {"min_ell", r.fine->metaValue<float>("cloud.minEll")}, {"lattice_spacing", r.fine->metaValue<float>("cloud.latticeSpacing")},
             {"transmission_samples", o.transmissionSamples}, {"average_calibrated", bool(r.averageCalibrated)},
             {"bounds_min", vec(lo)}, {"bounds_max", vec(hi)}, {"density_min", vec(r.densityBounds.minPoint)},
             {"density_max", vec(r.densityBounds.maxPoint)}, {"vdb_bytes", fs::file_size(path)}, {"bake_seconds", elapsed.count()}

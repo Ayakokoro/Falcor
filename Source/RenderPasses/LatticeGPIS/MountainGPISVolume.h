@@ -24,6 +24,8 @@ public:
     Falcor::int3 cells() const { return mCells; }
     float voxelSize() const { return mVoxelSize; }
     float latticeSpacing() const { return mLatticeSpacing; }
+    float minEll() const { return mMinEll; }
+    float maxEll() const { return mMaxEll; }
     float kernelRadiusInEll() const { return mKernelRadiusInEll; }
     bool hasSpatialFit() const { return bool(mpSpatialPrecision); }
     bool hasGradientMoments() const { return mGradientMoments; }

@@ -203,9 +203,12 @@ Scene/MountainCloud/ValidateMountainLOD.py compares these levels against the
 fine reference with paired ray samples.
 
 Live kernels default to latticeSpacingInEll=0.5 and kernelRadiusInEll=3.0.
-Native LOD assets use a common spacing of 0.5 times the minimum supported
-correlation length across levels and axes, including when loading older
-assets. Re-bake old transmission-calibrated clouds to update the calibration.
+Native LOD assets default to a common spacing of 0.5 times the minimum
+correlation length across levels and axes. For cloudLODFile only, adjust
+latticeSpacingInEll to change this ratio at render time. The asset's mean,
+kernel and previously fitted transmission correction are held fixed.
+Re-bake old clouds to update the calibration to the default spacing.
+See Scene/MountainCloud/ValidateCloudSpacing.py for the controlled sweep.
 The support radius is measured in units of the local length.
 The stationary support boundary rounds up to the next lattice knot.
 

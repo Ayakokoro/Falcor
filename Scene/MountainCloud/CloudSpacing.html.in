@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>云的 GPIS 采样间距实验</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:1260px;background:#0e151f;color:#eef4fa;padding:32px 4vw;font:16px/1.65 system-ui,sans-serif}
+h1,h2{line-height:1.3}h1{font-weight:600}p,small,caption{color:#aec1d7}a,b{color:#98e1d8}
+select,button{font:inherit;color:inherit;background:#172532;border:1px solid #51677d;padding:5px 12px;border-radius:6px;margin-right:10px;cursor:pointer}
+section{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:22px 0}
+figure{margin:0}img{width:100%;image-rendering:pixelated;border-radius:4px}
+figcaption{color:#ccdeef;font-variant-numeric:tabular-nums}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+th,td{padding:9px;border-bottom:1px solid #2b4052}
+tbody tr{cursor:pointer}tbody tr:hover{background:#1a2b3e}tbody tr.active{background:#1c454a;color:#bdf8e7}
+@media(max-width:650px){section{grid-template-columns:1fr}h1{font-size:24px}}
+</style>
+<small id="meta"></small>
+<h1>放宽噪声格距，云会改变多少？</h1>
+<p id="note"></p>
+<label>场景 <select id="level"></select></label>
+<label>Δ / ℓ<sub>min</sub> <select id="ratio"></select></label>
+<section>
+<figure><img id="before" alt="同层基准"><figcaption id="a"></figcaption></figure>
+<figure><img id="after" alt="当前格距"><figcaption id="b"></figcaption></figure>
+</section>
+<h2 id="title"></h2>
+<div class="scroll">
+<table>
+<thead><tr><th>Δ / ℓ<sub>min</sub></th><th>Δ</th><th>体素宽度 / Δ</th><th>平均透射率</th><th>变化 ± 标准误<br>百分点</th><th>亮度变化</th><th>首碰 ms</th><th>多反弹 ms</th><th>多反弹加速</th></tr></thead>
+<tbody id="rows"></tbody>
+</table></div>
+<p>点击一行查看对应渲染。每层都用本层的 0.5 作为对照。固定参数场、相机和随机种子，更换格距后同一随机系数会影响不同的空间位置。透射率取云区射线未命中的比例。标准误来自各帧配对差值，亮度变化按线性 RGB 的 Rec.709 权重计算。</p>
+<p>透射率校正的粗层沿用烘焙时的校正量。每个分段仍使用三次 Hermite 多项式。GPU 时间为同分辨率下独立测量的 GPIS Pass 中位数，不含图像读回。显示图使用统一的色调映射。</p>
+<a href="metrics.json">测量数据</a> · <a href="images.npz">线性图像与透射率</a>
+<script>
+const report=__REPORT__
+const get=id=>document.getElementById(id)
+const names={fine:'细层 · 固定核',average:'粗层 · 平均密度与固定核',calibrated:'粗层 · 方向核与透射率校正',directional:'粗层 · 方向核'}
+const title=k=>names[k]||k
+const levels=Object.keys(report.levels)
+const options=(keys,label)=>keys.map(k=>'<option value="'+k+'">'+label(k)+'</option>').join('')
+const luminance=x=>x.mean_rgb.reduce((v,c,i)=>v+c*[.2126,.7152,.0722][i],0)
+get('meta').textContent='CloudBand   /   '+report.width+' × '+report.height+'   /   透射率 '+report.transmission_spp+' spp   /   光照 '+report.rgb_spp+' spp'
+get('note').textContent='先验相关长度为 '+report.asset.ell.toFixed(5)+'，资产全局最短相关长度为 '+report.asset.min_ell.toFixed(5)+'。改变格距 Δ 时保持这两项不变。'
+get('level').innerHTML=options(levels,title)
+get('level').value=levels.at(-1)
+function selectRatio(r){
+  get('ratio').value=r
+  const key=get('level').value, data=report.levels[key],base=data['0.5']
+  const label=k=>'Δ = '+data[k].spacing.toFixed(5)+'　·　'+data[k].lit_ms.toFixed(3)+' ms'
+  get('a').textContent='同层基准　'+label('0.5')
+  get('b').textContent='当前选择　'+label(r)
+  get('before').src=key+'-0.5.png'
+  get('after').src=key+'-'+r+'.png'
+  get('title').textContent=title(key)+'　'+base.resolution+'³　·　体素宽度 '+base.voxel_width.toFixed(5)
+  get('rows').innerHTML=Object.entries(data).map(([k,x])=>{
+    const t=x.vs_same_lod.transmission
+    const cols=[k,x.spacing.toFixed(5),x.intervals_per_voxel.toFixed(2),(100*x.mean_t).toFixed(2)+'%',
+      (100*t.bias).toFixed(3)+' ± '+(100*t.se).toFixed(3),(100*(luminance(x)/luminance(base)-1)).toFixed(2)+'%',
+      x.primary_ms.toFixed(3),x.lit_ms.toFixed(3),(base.lit_ms/x.lit_ms).toFixed(2)+'×']
+    return '<tr class="'+(r===k?'active':'')+'" data-ratio="'+k+'"><td>'+cols.join('</td><td>')+'</td></tr>'
+  }).join('')
+  for (const row of get('rows').children)row.onclick=()=>selectRatio(row.dataset.ratio)
+}
+function selectLevel(){
+  const keys=Object.keys(report.levels[get('level').value])
+  const r=get('ratio').value
+  get('ratio').innerHTML=options(keys,x=>x)
+  selectRatio(keys.includes(r)?r:keys.includes('1.0')?'1.0':keys.at(-1))
+}
+get('level').onchange=selectLevel
+get('ratio').onchange=()=>selectRatio(get('ratio').value)
+selectLevel()
+</script>
+</html>

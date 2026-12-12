@@ -279,6 +279,16 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     const auto bounds = newVolume ? newVolume->bounds() : newClipmap ? newClipmap->getBounds() :
                         newField ? newField->getBounds() : getFieldBounds();
     options.validate(bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr, hasLevels);
+    if (bakedCloud)
+    {
+        const auto& volume = newVolume ? *newVolume : *mpFixedVolume;
+        const float spacing = options.latticeSpacingInEll * volume.minEll();
+        FALCOR_CHECK(std::isfinite(spacing) && spacing > 0.f && options.latticeSpacingInEll < volume.kernelRadiusInEll(),
+                     "Cloud lattice spacing must be positive and smaller than the kernel support radius.");
+        const auto e = volume.bounds().extent();
+        const double reach = std::hypot(double(e.x), double(e.y), double(e.z)) + double(volume.kernelRadiusInEll()) * volume.maxEll();
+        FALCOR_CHECK(reach / spacing < 8388608., "Cloud lattice spacing exceeds float index precision.");
+    }
     if (!unified && !sdfLevel) updateStationaryWeights(options);
     const bool spatialChanged = (sdfLevel && sdfLevel->hasSpatialFit()) != (mpSdfLevel && mpSdfLevel->hasSpatialFit()) ||
                                 (sdfLevel && sdfLevel->hasGradientMoments()) != (mpSdfLevel && mpSdfLevel->hasGradientMoments()) ||
@@ -750,7 +760,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gHeightRange"] = mOptions.heightRange;
     cb["gLatticeSpacingInEll"] = mOptions.latticeSpacingInEll;
     cb["gKernelRadiusInEll"] = native ? native->kernelRadiusInEll() : mOptions.kernelRadiusInEll;
-    if (native) cb["gBakedLatticeSpacing"] = native->latticeSpacing();
+    if (native)
+        cb["gBakedLatticeSpacing"] = bakedCloud ? mOptions.latticeSpacingInEll * native->minEll() : native->latticeSpacing();
     if (mOptions.usesBakedMountain()) cb["gMountainPrimaryNormals"] = uint32_t(mOptions.mountainPrimaryNormals);
     if (mOptions.usesUnifiedField() || mpSdfLevel) cb["gFieldBandSigma"] = mpSdfLevel ? 0.f : mOptions.activeBandSigma();
     if (mOptions.decodesDensity())
@@ -823,6 +834,8 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         {
             widget.text(options.cloudLODFile.filename().string());
             changed |= widget.dropdown("Cloud LOD", options.cloudLOD);
+            changed |= widget.var("Noise spacing / min ell", options.latticeSpacingInEll, .1f, 2.5f, .05f);
+            widget.tooltip("Relative to the asset-wide shortest correlation length. Changing this does not refit transmission.");
             changed |= widget.rgbColor("Albedo", options.cloudColor);
             changed |= editSun(options);
             changed |= widget.checkbox("Primary albedo and depth", options.sdfPrimaryDistance);
@@ -840,7 +853,8 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
             try { setOptions(std::move(options), {}); }
             catch (const std::exception& e) { mError = e.what(); }
         }
-        widget.text(fmt::format("Voxel width: {:.5g}, noise spacing: {:.5g}", mpFixedVolume->voxelSize(), mpFixedVolume->latticeSpacing()));
+        const float spacing = mOptions.usesBakedCloud() ? mOptions.latticeSpacingInEll * mpFixedVolume->minEll() : mpFixedVolume->latticeSpacing();
+        widget.text(fmt::format("Voxel width: {:.5g}, noise spacing: {:.5g}", mpFixedVolume->voxelSize(), spacing));
         if (!mError.empty()) widget.textWrapped(mError);
         return;
     }
