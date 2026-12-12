@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>槽板实验 · GPIS 材质噪声</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;padding:32px 4vw 64px;max-width:1360px;background:#101518;color:#edf2f3;font:16px/1.65 system-ui,sans-serif}
+h1,h2{line-height:1.25}h2{margin-top:2em}p,small{color:#bacacf}small{letter-spacing:.06em}
+button{cursor:pointer;color:inherit;border:1px solid #617478;padding:8px 18px;font-size:15px;background:none;border-radius:4px}
+button[aria-pressed=true]{background:#aeeada;color:#102a27;border-color:#aeeada}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+article{background:#1a2327;border-radius:6px;overflow:hidden;padding-bottom:12px}
+img{width:100%;display:block;image-rendering:pixelated;margin:12px 0}
+h3,dl,pre{margin:12px 16px 0}h3{font-size:17px}dl{display:grid;grid-template-columns:auto 1fr;font-size:14px;gap:5px}
+dt{color:#bacacf}dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}pre{font-size:14px;color:#aeeada}
+@media(max-width:1000px){.grid{grid-template-columns:1fr}article{max-width:530px}}
+</style>
+<header><small id="details"></small>
+<h1>材质噪声能恢复多少颜色变化？</h1>
+<p>切换单次首碰和多帧平均，观察同一槽板的反照率。两种 GPIS 模式共用烘焙文件和随机种子，统计均使用全部样本。</p>
+<button id="one" aria-pressed="true">单次首碰</button>
+<button id="avg" aria-pressed="false">累积结果</button>
+<p id="sampling">网格每帧共享一个相机抖动偏移，像素宽度恰好接近一个纹理周期，单帧会大面积采到同一种颜色。GPIS 按像素采样。请用累积结果比较平均外观。</p></header>
+<main></main>
+<footer>
+<h2>如何读这些数值</h2>
+<p>首碰反照率在线性 RGB 中统计，图像转成 sRGB 并按最近邻放大。中间 18 × 10 像素用于比较，避开侧壁。均值误差是三个通道平均值相对网格的平均绝对误差。图像误差在累积后逐像素计算。</p>
+<p>矩阵是 logit 空间中 RGB 的协方差，行列顺序均为 R、G、B。相对误差为协方差差值的 Frobenius 范数除以参考矩阵的范数。纯色通道先截断至 [0.00001, 0.99999]。单个高斯分布只能近似多色纹理，无法复原原始条纹位置。</p>
+<p id="depth"></p><p id="perf"></p><a style="color:#aeeada" href="metrics.json">完整测量数据</a>
+</footer>
+<script>
+const report=__REPORT__
+const el=id=>document.getElementById(id)
+const names={mesh:'三角网格参考',coupled:'几何条件均值',stochastic:'几何条件均值 + 材质噪声'}
+const rgb=v=>v.map(x=>x.toFixed(3)).join('  ')
+el('details').textContent='Lattice GPIS  /  '+report.width+' × '+report.height+'  /  '+report.spp+' spp  /  27³ 几何节点  /  26³ 材质单元'
+function section(key,title,intro){
+  const cards=Object.entries(names).map(([mode,name])=>{
+    const s=report[key][mode]
+    const matrix=s.cov_logit.map(row=>row.map(x=>x.toFixed(3).padStart(9)).join(' ')).join('\n')
+    return `<article><h3>${name}</h3><img data-base="${key}-${mode}" alt="${title}，${name}">
+    <dl><dt>RGB 均值</dt><dd>${rgb(s.mean_rgb)}</dd><dt>RGB 标准差</dt><dd>${rgb(s.std_rgb)}</dd>
+    <dt>均值误差</dt><dd>${s.mean_mae.toFixed(5)}</dd><dt>图像误差</dt><dd>${s.image_mae.toFixed(5)}</dd>
+    <dt>协方差相对误差</dt><dd>${(100*s.relative_cov_error).toFixed(2)}%</dd></dl>
+    <pre>${matrix}</pre></article>`
+  })
+  document.querySelector('main').insertAdjacentHTML('beforeend',`<h2>${title}</h2><p>${intro}</p><div class="grid">${cards.join('')}</div>`)
+}
+section('stripes','同一坡向上的四种颜色','沿槽方向每个粗单元包含一轮四彩条纹。重点看标准差、通道间的正负相关和平均颜色。')
+section('original','左蓝右红的槽板','坡向已经能预测大部分颜色。启用残差采样后，配对样本的线性 RGB 均方根变化为 '+report.original.noise_rgb_rms.toFixed(6)+'。')
+function show(single){
+  document.querySelectorAll('img').forEach(img=>img.src=img.dataset.base+(single?'-single.png':'.png'))
+  el('one').setAttribute('aria-pressed',single)
+  el('avg').setAttribute('aria-pressed',!single)
+  el('sampling').style.visibility=single?'visible':'hidden'
+}
+el('one').onclick=()=>show(true)
+el('avg').onclick=()=>show(false)
+show(true)
+el('depth').textContent='两组场景共核对 '+(report.original.identical_depth_samples+report.stripes.identical_depth_samples).toLocaleString()+' 条主射线，开启和关闭噪声的首碰深度与未命中标记逐项一致。'
+if(report.gpu){
+  const g=report.gpu
+  const ms=x=>x.median_ms.toFixed(4)+' ms'
+  el('perf').textContent='320 × 200 首碰反照率测试中，GPIS GPU 耗时中位数从 '+ms(g.coupled)+' 变为 '+ms(g.stochastic)+'。每种模式测量 '+g.coupled.frames+' 帧，使用同一个带噪声的 VDB。'
+}
+</script>
+</html>

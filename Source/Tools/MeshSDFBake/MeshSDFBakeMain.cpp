@@ -14,6 +14,9 @@ int main(int argc, char** argv)
     args::ValueFlag<double> padding(parser, "fraction", "Padding on each side as a fraction of the longest mesh dimension (default 0.02).",
                                     {"padding-fraction"}, MeshSDF::kDefaultPaddingFraction);
     args::Flag material(parser, "", "Also bake surface-area average albedo and geometry-conditioned RGB material.", {"material"});
+    args::Flag materialNoise(parser, "", "Fit the joint material residual covariance in logit space.", {"material-noise"});
+    args::ValueFlag<std::string> roughness(parser, "texture", "Linear roughness map (R). Requires --metallic-map.", {"roughness-map"});
+    args::ValueFlag<std::string> metallic(parser, "texture", "Linear metallic map (R). Requires --roughness-map.", {"metallic-map"});
     args::ValueFlag<int> materialResolution(parser, "M", "Material cells per axis (default N-1).", {"material-resolution"});
     args::ValueFlag<int> samples(parser, "count", "Target uniform surface samples per occupied cell (default 32).", {"samples-per-cell"});
     args::ValueFlag<std::string> albedo(parser, "texture", "Override the shared UV base-color map.", {"albedo"});
@@ -34,12 +37,15 @@ int main(int argc, char** argv)
         if (material)
         {
             auto& mat = options.material.emplace();
+            mat.noise = bool(materialNoise);
+            if (roughness) mat.roughnessMap = args::get(roughness);
+            if (metallic) mat.metallicMap = args::get(metallic);
             if (materialResolution) mat.resolution = args::get(materialResolution);
             if (samples) mat.samplesPerCell = args::get(samples);
             if (albedo) mat.albedo = args::get(albedo);
             if (layerAxis) mat.layerAxis = args::get(layerAxis);
         }
-        else if (materialResolution || samples || albedo || layerAxis)
+        else if (materialResolution || samples || albedo || layerAxis || materialNoise || roughness || metallic)
             throw std::invalid_argument("Enable --material to use material bake options.");
         if (fitLod)
         {

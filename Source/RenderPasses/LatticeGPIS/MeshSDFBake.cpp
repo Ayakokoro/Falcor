@@ -27,7 +27,8 @@ namespace
 void appendMaterial(openvdb::GridPtrVec& grids, const MeshDistanceField& mesh, const openvdb::FloatGrid& mean,
                     const MaterialOptions& material, int resolution, int layerAxis, const std::string& suffix)
 {
-    auto coefficients = MeshMaterial::bake(mesh, mean, resolution, material.samplesPerCell, material.albedo, layerAxis);
+    auto coefficients = MeshMaterial::bake(mesh, mean, resolution, material.samplesPerCell, material.albedo, layerAxis, material.noise,
+                                           material.roughnessMap, material.metallicMap);
     for (auto& grid : coefficients)
     {
         if (!suffix.empty()) grid->setName(grid->getName() + suffix);
@@ -67,6 +68,10 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
     int layerAxis = -1;
     if (material)
     {
+        FALCOR_CHECK(material->roughnessMap.empty() == material->metallicMap.empty(), "Specify both roughness and metallic maps.");
+        if (!material->roughnessMap.empty())
+            FALCOR_CHECK(std::filesystem::is_regular_file(material->roughnessMap) && std::filesystem::is_regular_file(material->metallicMap),
+                         "Roughness and metallic maps must be readable files.");
         materialResolution = material->resolution.value_or(n - 1);
         FALCOR_CHECK(materialResolution > 0 && material->samplesPerCell > 0, "Material resolution and sample count must be positive.");
         if (material->layerAxis == "x") layerAxis = 0;

@@ -23,7 +23,8 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
                                   std::optional<int> samples, std::optional<std::filesystem::path> albedo, const std::string& axis,
                                   bool fitLod, std::optional<float> fineAmplitude, std::optional<float> fineLength,
                                   std::optional<int> coarseResolution, std::optional<int> coarseMaterialResolution, bool spatialFit,
-                                  const std::string& momentFit) {
+                                  const std::string& momentFit, bool materialNoise,
+                                  std::optional<std::filesystem::path> roughness, std::optional<std::filesystem::path> metallic) {
             MeshSDF::BakeOptions options;
             if (material)
             {
@@ -32,8 +33,12 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
                 mat.samplesPerCell = samples.value_or(mat.samplesPerCell);
                 if (albedo) mat.albedo = *albedo;
                 mat.layerAxis = axis;
+                mat.noise = materialNoise;
+                if (roughness) mat.roughnessMap = *roughness;
+                if (metallic) mat.metallicMap = *metallic;
             }
-            else FALCOR_CHECK(!materialResolution && !samples && !albedo && axis == "none", "Enable material=True to bake albedo.");
+            else FALCOR_CHECK(!materialResolution && !samples && !albedo && axis == "none" && !materialNoise && !roughness && !metallic,
+                              "Enable material=True to bake material maps and noise.");
             if (fitLod)
             {
                 auto& lod = options.lod.emplace();
@@ -55,6 +60,8 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
            pybind11::arg("fine_amplitude") = pybind11::none(), pybind11::arg("fine_correlation_length") = pybind11::none(),
            pybind11::arg("coarse_resolution") = pybind11::none(), pybind11::arg("coarse_material_resolution") = pybind11::none(),
            pybind11::arg("spatial_fit") = false, pybind11::arg("moment_fit") = "none",
+           pybind11::arg("material_noise") = false,
+           pybind11::arg("roughness_map") = pybind11::none(), pybind11::arg("metallic_map") = pybind11::none(),
            "Bake an SDF with optional surface material and a fitted coarse GP level. Returns the fine voxel spacing.");
         m.def("bake_gpis_density", &DensityClipmap::bakeGPIS, pybind11::arg("source"), pybind11::arg("grid"),
               pybind11::arg("output"), pybind11::arg("ell"), pybind11::arg("sigma"),
@@ -97,6 +104,11 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("sdfGroundAlbedo", options.sdfGroundAlbedo);
     props.getTo("sdfGroundHalfExtent", options.sdfGroundHalfExtent);
     props.getTo("sdfMaterialMode", options.sdfMaterialMode);
+    props.getTo("sdfBSDF", options.sdfBSDF);
+    props.getTo("sdfRoughness", options.sdfRoughness);
+    props.getTo("sdfMetallic", options.sdfMetallic);
+    props.getTo("sdfPrimaryRM", options.sdfPrimaryRM);
+    props.getTo("sdfDirectOnly", options.sdfDirectOnly);
     props.getTo("sdfPrimaryAlbedo", options.sdfPrimaryAlbedo);
     props.getTo("sdfPrimaryDistance", options.sdfPrimaryDistance);
     props.getTo("meshFile", options.meshFile);
@@ -333,6 +345,8 @@ AABB LatticeGPISPass::Options::cloudBounds(const DensityClipmap* density) const
 
 void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap* density, bool bakedSdf) const
 {
+    FALCOR_CHECK(sdfRoughness >= 0.f && sdfRoughness <= 1.f && sdfMetallic >= 0.f && sdfMetallic <= 1.f,
+                 "SDF roughness and metallic must be in [0, 1].");
     if (sdfGroundEnabled)
     {
         FALCOR_CHECK(all(sdfGroundAlbedo >= 0.f) && all(sdfGroundAlbedo <= 1.f), "Ground albedo must be in [0, 1].");
@@ -484,6 +498,11 @@ Properties LatticeGPISPass::getProperties() const
     props["sdfGroundAlbedo"] = mOptions.sdfGroundAlbedo;
     props["sdfGroundHalfExtent"] = mOptions.sdfGroundHalfExtent;
     props["sdfMaterialMode"] = mOptions.sdfMaterialMode;
+    props["sdfBSDF"] = mOptions.sdfBSDF;
+    props["sdfRoughness"] = mOptions.sdfRoughness;
+    props["sdfMetallic"] = mOptions.sdfMetallic;
+    props["sdfPrimaryRM"] = mOptions.sdfPrimaryRM;
+    props["sdfDirectOnly"] = mOptions.sdfDirectOnly;
     props["sdfPrimaryAlbedo"] = mOptions.sdfPrimaryAlbedo;
     props["sdfPrimaryDistance"] = mOptions.sdfPrimaryDistance;
     props["meshFile"] = mOptions.meshFile;
@@ -696,7 +715,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gSeed"] = mOptions.seed + mFrameIndex;
     cb["gUseRussianRoulette"] = uint32_t(mOptions.useRussianRoulette);
     cb["gRussianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
-    cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryDistance);
+    cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryDistance || (mpSdfMaterial && mOptions.sdfPrimaryRM));
     cb["gSdfPrimaryDistance"] = uint32_t(mOptions.sdfPrimaryDistance);
     if (useSun)
     {
@@ -713,7 +732,15 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (mpSdfMaterial)
     {
         cb["gSdfCoupled"] = uint32_t(mOptions.sdfMaterialMode != SdfMaterialMode::Mean);
-        mpSdfMaterial->bind(root["gSdfMaterial"]);
+        const auto mode = mOptions.sdfMaterialMode;
+        const auto bsdf = mOptions.sdfBSDF;
+        cb["gSdfUseBSDF"] = uint32_t(bsdf == SdfBSDF::Auto ? mpSdfMaterial->hasPBR() : bsdf != SdfBSDF::Lambert);
+        cb["gSdfRoughness"] = mOptions.sdfRoughness;
+        cb["gSdfMetallic"] = mOptions.sdfMetallic;
+        cb["gSdfPrimaryRM"] = uint32_t(mOptions.sdfPrimaryRM);
+        cb["gSdfDirectOnly"] = uint32_t(mOptions.sdfDirectOnly && useSun);
+        mpSdfMaterial->bind(root["gSdfMaterial"], mode == SdfMaterialMode::Auto || mode == SdfMaterialMode::Stochastic,
+                            bsdf != SdfBSDF::GGXFixed);
     }
     cb["gKernelMode"] = uint32_t(mOptions.kernelMode);
     cb["gCorrelationLength"] = mOptions.correlationLength;
@@ -932,7 +959,22 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         const char* selected = !mCoarseSdf ? "fine" : (mOptions.sdfLOD == SdfLOD::MeanOnly ? "mean only" : "filtered");
         widget.text(fmt::format("Active LOD: {}, voxel width: {:.5g}", selected, mpSdfLevel->voxelSize()));
     }
-    if (mpField && mpField->hasMaterial()) changed |= widget.dropdown("Baked SDF albedo", options.sdfMaterialMode);
+    if (mpField && mpField->hasMaterial())
+    {
+        changed |= widget.dropdown("Baked SDF material", options.sdfMaterialMode);
+        widget.tooltip("Auto samples all baked residuals. Coupled uses the fitted logit mean. Stochastic falls back to coupled on older bakes.");
+        changed |= widget.dropdown("Surface BSDF", options.sdfBSDF);
+        widget.tooltip("Auto uses GGX with baked roughness and metallic, Lambert otherwise. ggxFixed overrides both maps.");
+        if (options.sdfBSDF == SdfBSDF::GGXFixed || (options.sdfBSDF == SdfBSDF::GGX && mpSdfMaterial && !mpSdfMaterial->hasPBR()))
+        {
+            changed |= widget.var("Roughness", options.sdfRoughness, 0.f, 1.f, .01f);
+            changed |= widget.var("Metallic", options.sdfMetallic, 0.f, 1.f, .01f);
+        }
+        changed |= widget.checkbox("Show roughness (R) and metallic (G)", options.sdfPrimaryRM);
+        if (options.sdfSunEnabled) changed |= widget.checkbox("Direct sunlight only", options.sdfDirectOnly);
+        if (mpSdfMaterial && !mpSdfMaterial->hasNoise() && options.sdfMaterialMode == SdfMaterialMode::Stochastic)
+            widget.text("Using coupled albedo. Re-bake with --material-noise to enable noise.");
+    }
     changed |= widget.checkbox("Show primary albedo", options.sdfPrimaryAlbedo);
     changed |= widget.checkbox("Render cloudlike GPIS", options.cloudEnabled);
     if (options.cloudEnabled)

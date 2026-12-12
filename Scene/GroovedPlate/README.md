@@ -15,13 +15,72 @@ python Scene/GroovedPlate/Validate.py --rebake
 
 结果位于 `build/GroovedPlate/compare.html`。可省略 `--rebake` 复用 VDB。修改几何参数后，运行 `python Scene/GroovedPlate/Generate.py` 重新生成 OBJ 和三色反照率贴图。生成器检查每条有向边是否有唯一的反向配对边。
 
-在 Mogwai 中打开 [RenderGPIS.py](RenderGPIS.py) 可直接查看耦合材质的首碰反照率。使用 32 × 20 画幅重现实验。需要切换材质时，在控制台执行
+在 Mogwai 中打开 [RenderGPIS.py](RenderGPIS.py) 可直接查看带噪声材质的首碰反照率。使用 32 × 20 画幅重现实验。需要切换材质时，在控制台执行
 
 ```python
 gp = m.getGraph("GroovedPlate").get_pass("GPIS")
 gp.set_properties({"sdfLOD": "filtered", "sdfMaterialMode": "mean"})
 gp.set_properties({"sdfLOD": "filtered", "sdfMaterialMode": "coupled"})
+gp.set_properties({"sdfLOD": "filtered", "sdfMaterialMode": "stochastic"})
 ```
+
+## 五维联合材质和 GGX
+
+用 Mogwai 打开 [RenderBSDF.py](RenderBSDF.py) 可查看带反弹的槽板。蓝坡为光滑金属，粗糙度为 61/255，金属度为 1。红坡为粗糙非金属，粗糙度为 194/255，金属度为 0。在仓库根目录执行
+
+```powershell
+python Scene/GroovedPlate/ValidateBSDF.py --samples 1024 --rebake
+```
+
+打开 `build/GroovedPlate/bsdf/compare.html` 查看四组相机与光源对照。目录还包含生成的贴图、VDB、线性 HDR 数组和 `metrics.json`。主实验使用 313³/27³ 几何节点和 312³/26³ 材质单元。参考通过 GBufferRT 取得原始三角形首碰法线、位置和 UV，用独立的双精度 GGX 计算方向光响应。光源均高于斜面，槽面之间无遮挡。对比时关闭天空和间接光，在中心 14 × 10 像素统计线性 RGB 误差。
+
+烘焙其他纹理网格时调用
+
+```python
+f.bake_mesh_sdf(mesh, output, 313, material=True, material_noise=True,
+                albedo=base_color, roughness_map=roughness, metallic_map=metallic,
+                samples_per_cell=128, fit_lod=True, coarse_resolution=27, moment_fit="surface")
+```
+
+命令行对应 `--material --material-noise --roughness-map R.png --metallic-map M.png`。两张额外的贴图使用相同 UV，读取 8 位灰度或红通道的线性值。只有基础色做 sRGB 解码。每层以 RGB、粗糙度、金属度为顺序拟合五维 logit 向量与 5 × 5 残差协方差。每个占用单元的下三角因子有 15 个数。GPU 将其打包为四个 `float4`。同一处命中的方向光求值和间接反弹共享一次联合材质采样。独立射线之间不保持残差纹理的位置相关性。
+
+| 参数 | 效果 |
+| --- | --- |
+| `sdfBSDF="auto"` | 带参数贴图的资产用 GGX，旧 RGB 材质用 Lambert |
+| `sdfBSDF="ggx"` | 优先用烘焙参数，缺失时取常量 |
+| `sdfBSDF="ggxFixed"` | 使用 `sdfRoughness` 和 `sdfMetallic` 常量，默认 0.5 和 0 |
+| `sdfBSDF="lambert"` | 仅用基础色做漫反射 |
+| `sdfPrimaryRM=True` | 红、绿通道显示粗糙度、金属度 |
+| `sdfDirectOnly=True` | 为开启方向光的 LOD 资产单独计算直接光，背景黑色另设 `sdfSunSkyScale=0` |
+
+不透明反射模型使用各向同性 GGX、Smith 高度相关遮蔽和 Schlick Fresnel，非金属法向反射率为 0.04。微表面宽度取 `max(roughness², 0.0064)`。漫反射项在入射和出射方向都乘以菲涅耳透过比例。间接反弹使用余弦半球与 GGX 可见法线的混合采样。几何法线直接取 GPIS 随机梯度，避免将几何方差再加进粗糙度。
+
+独立的八种材质条纹实验使用 105³/27³ 几何节点，验证用相同随机种子分别输出 RGB 和两个标量，逐样本核对深度并组装五维向量。参考对一个双线性过滤的纹理周期均匀积分。该实验检验通道相关性，主槽板实验检验高光随视角的变化。
+
+### 槽板实测
+
+1024 spp 的方向光实验得到下列中心区域均值，单位为线性 HDR。联合采样和几何耦合在这块板上非常接近，因为坡向已经解释了绝大部分材质变化。
+
+| 相机与方向光 | 通道 | 三角网格 | 细层 | 粗层平均材质 | 粗层五维联合采样 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 右视右光 | 蓝 | 6.83942 | 6.83003 | 0.13838 | 1.06755 |
+| 左视左光 | 红 | 0.28735 | 0.28730 | 0.13805 | 0.21103 |
+| 俯视右光 | 蓝 | 0.00665 | 0.00666 | 0.08650 | 0.30677 |
+| 右视左光 | 蓝 | 0.00118 | 0.00118 | 0.07848 | 0.09007 |
+
+作为对照，固定两坡为同一紫色金属后，右视右光下蓝通道均值从网格的 3.41975 变为粗层的 0.54644。粗层的首碰几何会显著削弱定向高光，在偏离镜面方向时也会引入额外亮度。八材质条纹在 512 spp 下的五维 logit 协方差相对误差为 0.50%，RGB 与两个标量间的交叉协方差相对误差为 0.59%。因此评估时需要同时看材质统计量和视角相关辐射亮度。
+
+## 局部材质噪声
+
+在上面的 Python 环境中运行 `python Scene/GroovedPlate/ValidateNoise.py --rebake`。打开 `build/GroovedPlate/noise/compare.html` 切换单样本和累积结果。数据在同目录的 `metrics.json`。使用 `--skip-benchmark` 可跳过独立的耗时测试。
+
+- 原始槽板用坡向区分蓝色和红色。另一组使用相同网格，在两个坡面沿槽方向贴相同的四彩条纹，每个粗单元包含一个周期。要在 Mogwai 里看第二组，运行验证后把 `sdfFile` 切换为 `build/GroovedPlate/noise/plate-surface-stripes.vdb` 的绝对路径。
+- 烘焙时对带 UV 贴图的网格指定 `--material --material-noise`，或在 `falcor.bake_mesh_sdf` 中传入 `material=True, material_noise=True`。默认关闭噪声烘焙。每层都用对应的几何均值场独立回归。启用后，即使不拟合位置项，几何项也使用 XYZ 模式的正则化，减小未充分观测的梯度与纹理偶然相关引起的外推误差。比较采样效果应在同一份烘焙上切换模式。
+- 对面积权重为 $w_j$ 的样本，以 $r_j=\operatorname{logit}(A_j)-u_0-WX_j$ 表示拟合后的 RGB 残差。$X_j$ 包含几何场值和梯度残差，也可包含局部位置。由加权中心矩得到 $LL^T=\sum_j w_j r_j r_j^T/\sum_j w_j$。拟合截距使加权残差均值为零。VDB 用 `mat_noise_diag` 和 `mat_noise_lower` 存储下三角因子的六个数，粗层加 `_L1`。GPU 每个有材质的单元增加两个 `float4`，共 32 字节。
+- `coupled` 计算 $\operatorname{sigmoid}(u_0+WX)$。`stochastic` 在同一命中点计算 $\operatorname{sigmoid}(u_0+WX+Lz)$，其中 $z\sim\mathcal N(0,I_3)$。有材质的旧 VDB 自动退回 `coupled`，`auto` 根据烘焙元数据选择是否加入噪声。几何求交与法线采样均保持原样。噪声只描述单次命中的通道协方差，不保留两次命中之间的纹理空间相关性。
+- 验证使用 GBufferRT 的真实三角网格首碰 UV，在线性空间对同一张纹理做双线性取样。协方差误差是 logit RGB 协方差差值的 Frobenius 范数除以网格参考矩阵的范数。图像误差按中心区域的累积线性 RGB 计算。两种 GPIS 模式使用相同种子逐帧核对深度。320 × 200 的 GPU 测量只计首碰反照率 Pass，交替运行两种模式，不包含读回。
+
+在 RTX 4060 Laptop GPU 上用 D3D12 渲染 1024 spp，四彩条纹的 logit RGB 协方差相对误差从 98.87% 降到 0.45%，线性 RGB 图像 MAE 从 0.03928 降到 0.01063。原始红蓝槽板上两种模式的配对 RGB 均方根差为 0.00143，协方差相对误差均约为 48.4%。坡向已经能解释原始纹理的主要变化，额外的材质残差无法修正首碰坡度分布的误差。网格参考在单帧内共享相机抖动，像素宽度接近一个纹理周期时会发生明显的采样混叠，应以累积结果比较平均外观。
 
 ## 比较方法
 

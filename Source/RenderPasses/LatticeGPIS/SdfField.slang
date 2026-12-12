@@ -267,6 +267,8 @@ struct SdfMaterial
     StructuredBuffer<float4> records;
     uint hashMask;
     int resolution, layerAxis;
+    uint noiseOffset;
+    uint pbrOffset;
 };
 ParameterBlock<SdfMaterial> gSdfMaterial;
 
@@ -283,7 +285,7 @@ uint sdfMaterialRecordAt(int3 cell)
     return 0;
 }
 
-float3 sdfHitAlbedo(SdfMaterialHit hit, bool coupled)
+float3 sdfHitAlbedo(SdfMaterialHit hit, bool coupled, uint flightSeed, inout float2 rm)
 {
 #if GPIS_SDF_LOD
     float3 nodeToCell = float(gSdfMaterial.resolution) / float3(gField.mountainCells);
@@ -324,7 +326,13 @@ float3 sdfHitAlbedo(SdfMaterialHit hit, bool coupled)
             if (i != 0) { record = i; cell = candidate; bestDistance2 = d2; }
         }
     }
-    if (!coupled || record == 0) return gSdfMaterial.records[record].rgb;
+    bool hasMaps = gSdfMaterial.pbrOffset != 0u;
+    uint pbr = record + gSdfMaterial.pbrOffset;
+    if (!coupled || record == 0)
+    {
+        if (hasMaps) rm = gSdfMaterial.records[pbr].xy;
+        return gSdfMaterial.records[record].rgb;
+    }
     // Intercept, one (c, bx, by, bz) per channel, then one or three RGB position slopes.
     float4 feature = float4(-hit.mean, hit.residualGradient);
     float3 u = gSdfMaterial.records[record + 1].rgb;
@@ -341,6 +349,43 @@ float3 sdfHitAlbedo(SdfMaterialHit hit, bool coupled)
     }
     else if (axis >= 0)
         u += gSdfMaterial.records[record + 5].rgb * local[axis];
+    float2 uRM = 0.f;
+    if (hasMaps)
+    {
+        uRM = gSdfMaterial.records[pbr].zw + float2(dot(gSdfMaterial.records[pbr + 1u], feature),
+                                                    dot(gSdfMaterial.records[pbr + 2u], feature));
+        if (axis == 3)
+        {
+            float4 xy = gSdfMaterial.records[pbr + 3u];
+            uRM += xy.xy * local.x + xy.zw * local.y + gSdfMaterial.records[pbr + 4u].xy * local.z;
+        }
+        else if (axis >= 0)
+            uRM += gSdfMaterial.records[pbr + 3u].xy * local[axis];
+    }
+    // A flight shades a single hit. Only the residual's marginal at this
+    // position is needed. Keep this stream separate from geometry and BSDF draws.
+    if (gSdfMaterial.noiseOffset != 0u)
+    {
+        uint row = record + gSdfMaterial.noiseOffset;
+        float4 d = gSdfMaterial.records[row];      // L00, L11, L22, L33
+        float4 l = gSdfMaterial.records[row + 1u]; // L10, L20, L21, L43
+        if (hasMaps || any(d.xyz != 0.f) || any(l.xyz != 0.f))
+        {
+            uint noiseSeed = latticeHash(flightSeed ^ 0x35d0a7c9u);
+            float2 z23 = latticeGaussianPair(1, noiseSeed);
+            float3 z = float3(latticeGaussianPair(0, noiseSeed), z23.x);
+            u += d.xyz * z + float3(0.f, l.x * z.x, dot(l.yz, z.xy));
+            if (hasMaps)
+            {
+                // Reuse z0..z2 to preserve cross-channel covariance with base color.
+                float4 r = gSdfMaterial.records[row + 2u]; // L30, L31, L32, L44
+                float3 m = gSdfMaterial.records[row + 3u].xyz;
+                uRM += float2(dot(r.xyz, z) + d.w * z23.y,
+                              dot(m, z) + l.w * z23.y + r.w * latticeGaussianPair(2, noiseSeed).x);
+            }
+        }
+    }
+    if (hasMaps) rm = 1.f / (1.f + exp(-clamp(uRM, -80.f, 80.f)));
     return 1.f / (1.f + exp(-clamp(u, -80.f, 80.f)));
 }
 #endif

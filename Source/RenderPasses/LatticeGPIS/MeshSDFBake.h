@@ -13,6 +13,8 @@ struct MaterialOptions
     int samplesPerCell = 32;
     std::filesystem::path albedo;  // Optional override for the mesh's shared UV base-color texture.
     std::string layerAxis = "none"; // Optional local position terms: x, y, z, or xyz.
+    bool noise = false; // Fit the RGB logit residual covariance after conditioning on geometry.
+    std::filesystem::path roughnessMap, metallicMap; // Optional pair of linear scalar maps sharing the albedo UVs.
 };
 
 struct LODOptions

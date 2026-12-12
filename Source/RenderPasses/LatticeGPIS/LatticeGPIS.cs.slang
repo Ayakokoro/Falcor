@@ -46,6 +46,9 @@ import Utils.Math.MathHelpers;
 #if GPIS_TEXTURED_MESH
 #include "MeshSurfaceUV.slang"
 #endif
+#if GPIS_BAKED_MATERIAL
+#include "GPISBSDF.slang"
+#endif
 
 #if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD || GPIS_BAKED_MATERIAL
 float3 sampleGPISDiffuse(float3 normal, uint key)
@@ -84,6 +87,11 @@ struct PassParameters
     uint gSdfPrimaryDistance;
 #if GPIS_BAKED_MATERIAL
     uint gSdfCoupled;
+    uint gSdfUseBSDF;
+    float gSdfRoughness;
+    float gSdfMetallic;
+    uint gSdfPrimaryRM;
+    uint gSdfDirectOnly;
 #endif
 #if GPIS_SDF_SUN
     float3 gSunDirection;
@@ -148,7 +156,7 @@ float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
     float sky = saturate(0.5f + 0.5f * direction.y);
     float3 environment = lerp(float3(0.09f, 0.08f, 0.07f), float3(0.55f, 0.68f, 0.86f), sky);
 #if GPIS_SDF_SUN
-    // The delta light is sampled explicitly at each diffuse hit.
+    // The delta light is sampled explicitly at each shaded hit.
 #if GPIS_SUNRISE_SKY
     return sunriseIndirect(direction, sky);
 #elif defined(GPIS_SDF_SCENE_ENV)
@@ -411,16 +419,18 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         }
 #endif
 #if GPIS_TEXTURED_MESH || GPIS_BAKED_MATERIAL || GPIS_BAKED_CLOUD
-        // Cosine sampling cancels Lambert's cosine / pi term in the path weight.
 #if GPIS_BAKED_CLOUD
         float3 albedo = CB.gCloudColor;
 #elif GPIS_BAKED_MATERIAL
+        float2 rm = float2(CB.gSdfRoughness, CB.gSdfMetallic);
 #ifdef GPIS_SDF_GROUND
         float3 albedo = CB.gGroundAlbedo;
-        if (!groundHit) albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u);
+        if (!groundHit) albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u, flightSeed, rm);
+        else rm = float2(1.f, 0.f);
 #else
-        float3 albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u);
+        float3 albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u, flightSeed, rm);
 #endif
+        if (CB.gSdfPrimaryRM != 0u) { gOutput[pixel] = float4(rm, 0.f, hitAlpha); return; }
 #elif GPIS_UNIFIED_FIELD && !GPIS_BAKED_MOUNTAIN
         float3 albedo = CB.gCloudColor;
         if (cloudWeight < 1.f)
@@ -429,13 +439,40 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         float3 albedo = sampleMeshAlbedo(meshSurfaceUV(origin), direction, normal, pathLength * pixelAngle);
 #endif
         if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(albedo, hitAlpha); return; }
+#if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
+        // Reuse one material draw for direct light and the continuation ray.
+        bool useBSDF = CB.gSdfUseBSDF != 0u && !groundHit;
+        GPISOpaqueBSDF bsdf = {};
+        if (useBSDF) bsdf = makeGPISBSDF(albedo, rm, dot(normal, -direction));
+        else throughput *= albedo;
+#else
+        // Cosine sampling cancels Lambert's cosine / pi term in the path weight.
         throughput *= albedo;
+#endif
 #if GPIS_SDF_SUN
         float cosLight = saturate(dot(normal, CB.gSunDirection));
         if (cosLight > 0.f && any(CB.gSunIrradiance > 0.f))
         {
             if (sunVisible(origin, gradient, flightSeed, groupIndex, spacing, !groundHit))
-                radiance += throughput * CB.gSunIrradiance * (cosLight * 0.31830988618f);
+            {
+                float3 response = float3(cosLight * 0.31830988618f);
+#if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
+                float ignoredPdf;
+                if (useBSDF) response = evalGPISBSDF(bsdf, normal, -direction, CB.gSunDirection, ignoredPdf);
+#endif
+                radiance += throughput * CB.gSunIrradiance * response;
+            }
+        }
+#endif
+#if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
+        if (CB.gSdfDirectOnly != 0u) break;
+        if (useBSDF)
+        {
+            float3 nextDirection, weight;
+            if (!sampleGPISBSDF(bsdf, normal, -direction, flightSeed, nextDirection, weight)) break;
+            throughput *= weight;
+            direction = nextDirection;
+            continue;
         }
 #endif
         direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0x165667b1u));

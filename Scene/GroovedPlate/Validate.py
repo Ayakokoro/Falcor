@@ -22,11 +22,11 @@ CASES = {
 }
 
 
-def display(name, image):
+def display(name, image, out=OUT):
     rgb = np.clip(image[..., :3], 0., 1.)
     srgb = np.where(rgb <= .0031308, 12.92 * rgb, 1.055 * rgb ** (1 / 2.4) - .055)
     pixels = np.rint(255 * srgb).astype(np.uint8)
-    write_png(OUT / (name + ".png"), pixels)
+    write_png(out / (name + ".png"), pixels)
     if name == "top-coupled":
         write_png(OUT / "top-coupled-16x.png", pixels.repeat(16, axis=0).repeat(16, axis=1))
 
@@ -70,6 +70,23 @@ def preview(app):
         display(name, image)
 
 
+def splat(image, pos, rgba, slope):
+    # Integrate the same unit tent as GPIS by projecting the mesh hits onto the sensor.
+    hit = rgba[..., 3] > 0
+    x, y, z = pos[hit, :3].T.astype(np.float64)
+    s, c = slope / math.hypot(1., slope), 1. / math.hypot(1., slope)
+    scale = (H * 1500. / 24.) / (100. - s*x - c*y)
+    u = (c*x - s*y)*scale + .5*(W - 1)
+    v = z*scale + .5*(H - 1)
+    i, j = np.floor(u).astype(int), np.floor(v).astype(int)
+    if i.min() < 0 or i.max() >= W-1 or j.min() < 0 or j.max() >= H-1:
+        raise ValueError("The board must fit inside the sensor with one pixel of margin")
+    for a in (i, i + 1):
+        for b in (j, j + 1):
+            w = (1. - np.abs(u-a)) * (1. - np.abs(v-b))
+            np.add.at(image, (b, a), w[:, None] * rgba[hit])
+
+
 def mesh_reference(app, samples):
     # The three patches are constant. Use the actual first-hit UV to avoid BSDF terms.
     srgb = np.array(SWATCHES) / 255.
@@ -103,24 +120,10 @@ def mesh_reference(app, samples):
     for key, slope in VIEWS.items():
         print("Tracing mesh", key, flush=True)
         view(app, slope)
-        s, c = slope / math.hypot(1., slope), 1. / math.hypot(1., slope)
         image = np.zeros((H, W, 4), dtype=np.float64)
         for _ in range(samples):
             pos, rgba = trace()
-            # Project hit points back to the sensor and splat each uniform sample
-            # onto adjoining pixel centers. This integrates the same unit tent as GPIS.
-            hit = rgba[..., 3] > 0
-            x, y, z = pos[hit, :3].T.astype(np.float64)
-            scale = (H * 1500. / 24.) / (100. - s*x - c*y)
-            u = (c*x - s*y)*scale + .5*(W - 1)
-            v = z*scale + .5*(H - 1)
-            i, j = np.floor(u).astype(int), np.floor(v).astype(int)
-            if i.min() < 0 or i.max() >= W-1 or j.min() < 0 or j.max() >= H-1:
-                raise ValueError("The board must fit inside the sensor with one pixel of margin")
-            for a in (i, i + 1):
-                for b in (j, j + 1):
-                    w = (1. - np.abs(u-a)) * (1. - np.abs(v-b))
-                    np.add.at(image, (b, a), w[:, None] * rgba[hit])
+            splat(image, pos, rgba, slope)
         result[key] = image / samples
     return result
 

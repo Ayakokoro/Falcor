@@ -135,7 +135,7 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
     auto read = [&](std::string name) {
         if (coarse) name += "_L1";
         auto grid = file.hasGrid(name) ? openvdb::gridPtrCast<Grid>(file.readGrid(name)) : nullptr;
-        FALCOR_CHECK(grid, "Missing RGB material grid '{}' in '{}'.", name, path);
+        FALCOR_CHECK(grid, "Missing SDF material grid '{}' in '{}'.", name, path);
         return grid;
     };
 
@@ -170,6 +170,32 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
         grids.insert(grids.end(), {read("mat_px"), read("mat_py"), read("mat_pz")});
     else if (mLayerAxis >= 0)
         grids.push_back(read("mat_layer"));
+    // Base color uses one float4 of (c,bx,by,bz) per channel.
+    const uint32_t colorGrids = uint32_t(grids.size());
+    uint32_t rowsPerRecord = colorGrids - 1u;
+    if ((*area)["material_pbr_version"])
+    {
+        FALCOR_CHECK(area->metaValue<int32_t>("material_pbr_version") == 1, "Unsupported PBR material version in '{}'.", path);
+        mPbrOffset = rowsPerRecord;
+        grids.insert(grids.end(), {read("mat_rm"), read("mat_rm_u0"), read("mat_rm_c"),
+                                    read("mat_rm_bx"), read("mat_rm_by"), read("mat_rm_bz")});
+        if (xyz)
+            grids.insert(grids.end(), {read("mat_rm_px"), read("mat_rm_py"), read("mat_rm_pz")});
+        else if (mLayerAxis >= 0)
+            grids.push_back(read("mat_rm_layer"));
+        // One float4 for mean and intercept, two for geometry, up to two for positions.
+        rowsPerRecord += 3u + (xyz ? 2u : mLayerAxis >= 0 ? 1u : 0u);
+    }
+    const uint32_t noiseGrid = uint32_t(grids.size());
+    if ((*area)["material_noise_version"])
+    {
+        FALCOR_CHECK(area->metaValue<int32_t>("material_noise_version") == 1, "Unsupported material noise version in '{}'.", path);
+        mNoiseOffset = rowsPerRecord;
+        grids.insert(grids.end(), {read("mat_noise_diag"), read("mat_noise_lower")});
+        if (hasPBR())
+            grids.insert(grids.end(), {read("mat_noise_r"), read("mat_noise_m"), read("mat_noise_rm")});
+        rowsPerRecord += hasPBR() ? 4u : 2u;
+    }
     std::vector<Grid::ConstAccessor> accessors;
     for (const auto& grid : grids)
     {
@@ -179,17 +205,16 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
     }
     // A compact hash table only indexes occupied cells. Record zero holds the asset-wide fallback.
     const auto count = area->activeVoxelCount();
-    const uint32_t rowsPerRecord = xyz ? 8u : 6u;
     FALCOR_CHECK(count < (1u << 29) && (count + 1) * rowsPerRecord <= UINT32_MAX, "Too many surface material cells for GPU addressing.");
     uint32_t tableSize = 2;
     while (tableSize < 2 * count) tableSize *= 2;
     mHashMask = tableSize - 1;
     std::vector<uint4> entries(tableSize, uint4(0));
-    // Hash entries address float4 rows. Only XYZ records need the two extra position slopes.
+    // Hash entries address float4 rows directly, independent of the optional channels.
     std::vector<float4> records;
     records.reserve((size_t(count) + 1) * rowsPerRecord);
+    std::vector<float3> v(grids.size());
     auto pack = [&](const openvdb::Coord* cell) {
-        float3 v[9]{};
         for (size_t i = 0; i < grids.size(); ++i)
         {
             const auto rgb = cell ? accessors[i].getValue(*cell) : grids[i]->background();
@@ -197,10 +222,35 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
                          "Non-finite SDF material coefficient in '{}'.", path);
             v[i] = float3(rgb.x(), rgb.y(), rgb.z());
         }
-        auto slopes = [&](int ch) { return float4(v[2][ch], v[3][ch], v[4][ch], v[5][ch]); };
-        records.insert(records.end(), {float4(v[0], 0.f), float4(v[1], 0.f), slopes(0), slopes(1), slopes(2), float4(v[6], 0.f)});
-        if (xyz)
-            records.insert(records.end(), {float4(v[7], 0.f), float4(v[8], 0.f)});
+        auto slopes = [&](uint32_t i, int ch) { return float4(v[i+2][ch], v[i+3][ch], v[i+4][ch], v[i+5][ch]); };
+        records.insert(records.end(), {float4(v[0], 0.f), float4(v[1], 0.f), slopes(0, 0), slopes(0, 1), slopes(0, 2)});
+        for (uint32_t i = 6; i < colorGrids; ++i) records.emplace_back(v[i], 0.f);
+        if (hasPBR())
+        {
+            const uint32_t i = colorGrids;
+            records.emplace_back(v[i].x, v[i].y, v[i+1].x, v[i+1].y);
+            records.push_back(slopes(i, 0));
+            records.push_back(slopes(i, 1));
+            if (xyz)
+            {
+                records.emplace_back(v[i+6].x, v[i+6].y, v[i+7].x, v[i+7].y);
+                records.emplace_back(v[i+8], 0.f);
+            }
+            else if (mLayerAxis >= 0)
+                records.emplace_back(v[i+6], 0.f);
+        }
+        if (hasNoise())
+        {
+            // The last column stores L33,L43,L44 in the spare components of the first three rows.
+            const auto tail = hasPBR() ? v[noiseGrid+4] : float3(0.f);
+            records.emplace_back(v[noiseGrid], tail.x);
+            records.emplace_back(v[noiseGrid+1], tail.y);
+            if (hasPBR())
+            {
+                records.emplace_back(v[noiseGrid+2], tail.z);
+                records.emplace_back(v[noiseGrid+3], 0.f);
+            }
+        }
     };
     pack(nullptr);
     for (auto it = area->cbeginValueOn(); it; ++it)
@@ -222,11 +272,13 @@ SdfField::Material::Material(ref<Device> device, const std::filesystem::path& pa
                                                MemoryType::DeviceLocal, records.data());
 }
 
-void SdfField::Material::bind(const ShaderVar& var) const
+void SdfField::Material::bind(const ShaderVar& var, bool enableNoise, bool enableMaps) const
 {
     var["entries"] = mpEntries;
     var["records"] = mpRecords;
     var["hashMask"] = mHashMask;
     var["resolution"] = mResolution;
     var["layerAxis"] = mLayerAxis;
+    var["noiseOffset"] = enableNoise ? mNoiseOffset : 0u;
+    var["pbrOffset"] = enableMaps ? mPbrOffset : 0u;
 }

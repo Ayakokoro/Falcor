@@ -28,13 +28,23 @@ SurfaceMomentMap collectSurfaceMoments(const MeshDistanceField& mesh, const open
     samplesPerCell is an area-stratified target; every positive-area fragment gets a sample.
     layerAxis selects no position (-1), one coordinate (0..2), or all three (3).
     The three-coordinate fit uses the area-weighted position covariance in each
-    material cell to regularize slopes along poorly sampled directions. */
+    material cell to regularize slopes along poorly sampled directions.
+    Pass both scalar maps to fit roughness and metallic with RGB. Their gray
+    or red channel is linear. mat_rm* grids store the two fits in x and y.
+    materialNoise stores a lower triangular factor of the joint logit residual
+    covariance in RGB, roughness, metallic order. mat_noise_diag (00,11,22)
+    and mat_noise_lower (10,20,21) hold the RGB block. With both maps, the
+    remaining rows use mat_noise_r (30,31,32), mat_noise_m (40,41,42) and
+    mat_noise_rm (33,43,44). */
 openvdb::GridPtrVec bake(
     const MeshDistanceField& mesh,
     const openvdb::FloatGrid& sdf,
     int materialResolution,
     int samplesPerCell,
     const std::filesystem::path& albedoOverride = {},
-    int layerAxis = -1
+    int layerAxis = -1,
+    bool materialNoise = false,
+    const std::filesystem::path& roughnessMap = {},
+    const std::filesystem::path& metallicMap = {}
 );
 } // namespace MeshMaterial

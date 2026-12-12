@@ -6,7 +6,9 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <tbb/parallel_for.h>
+#include <type_traits>
 
 namespace MeshMaterial
 {
@@ -24,19 +26,24 @@ double logit(double x)
     return std::log(x / (1. - x));
 }
 
+// Scalar maps are linear data. The albedo map is sRGB. Both are filtered
+// in linear space and may use different resolutions on the same UV atlas.
+template<bool Scalar>
 class Texture
 {
+    using Sample = std::conditional_t<Scalar, double, V3>;
+
 public:
     explicit Texture(const std::filesystem::path& path)
     {
         using namespace Falcor;
         auto bitmap = Bitmap::createFromFile(path, true);
-        FALCOR_CHECK(bitmap, "Could not read albedo texture '{}'.", path);
+        FALCOR_CHECK(bitmap, "Could not read material texture '{}'.", path);
         const ResourceFormat format = bitmap->getFormat();
         const bool gray = format == ResourceFormat::R8Unorm;
         const bool bgra = format == ResourceFormat::BGRX8Unorm || format == ResourceFormat::BGRA8Unorm;
         FALCOR_CHECK(
-            gray || bgra || format == ResourceFormat::RGBA8Unorm, "Expected an 8-bit grayscale or RGB(A) sRGB albedo texture: '{}'.", path
+            gray || bgra || format == ResourceFormat::RGBA8Unorm, "Expected an 8-bit grayscale or RGB(A) material texture: '{}'.", path
         );
         width = int(bitmap->getWidth());
         height = int(bitmap->getHeight());
@@ -44,33 +51,43 @@ public:
         for (int i = 0; i < 256; ++i)
         {
             const double x = i / 255.;
-            linear[i] = float(x <= .04045 ? x / 12.92 : std::pow((x + .055) / 1.055, 2.4));
+            linear[i] = float(Scalar ? x : (x <= .04045 ? x / 12.92 : std::pow((x + .055) / 1.055, 2.4)));
         }
         pixels.resize(size_t(width) * height);
         for (int y = 0; y < height; ++y)
             for (int x = 0; x < width; ++x)
             {
                 const uint8_t* p = bitmap->getData() + size_t(y) * bitmap->getRowPitch() + size_t(x) * (gray ? 1 : 4);
-                pixels[size_t(y) * width + x] =
-                    gray ? openvdb::Vec3s(linear[*p]) : openvdb::Vec3s(linear[p[bgra ? 2 : 0]], linear[p[1]], linear[p[bgra ? 0 : 2]]);
+                auto& pixel = pixels[size_t(y) * width + x];
+                const float red = linear[p[bgra ? 2 : 0]];
+                if constexpr (Scalar)
+                    pixel = red;
+                else
+                    pixel = gray ? openvdb::Vec3s(red) : openvdb::Vec3s(red, linear[p[1]], linear[p[bgra ? 0 : 2]]);
             }
     }
 
-    V3 sample(const V2& uv) const
+    Sample sample(const V2& uv) const
     {
         // Assimp has already flipped V. Match a top-down texture, mip 0, bilinear wrap.
         const double x = (uv.x() - std::floor(uv.x())) * width - .5;
         const double y = (uv.y() - std::floor(uv.y())) * height - .5;
         const int ix = int(std::floor(x)), iy = int(std::floor(y));
         const double fx = x - ix, fy = y - iy;
-        auto fetch = [&](int i, int j) { return V3(pixels[size_t((j + height) % height) * width + (i + width) % width]); };
+        auto fetch = [&](int i, int j) { return Sample(pixels[size_t((j + height) % height) * width + (i + width) % width]); };
         return (fetch(ix, iy) * (1. - fx) + fetch(ix + 1, iy) * fx) * (1. - fy) +
                (fetch(ix, iy + 1) * (1. - fx) + fetch(ix + 1, iy + 1) * fx) * fy;
     }
 
 private:
     int width = 0, height = 0;
-    std::vector<openvdb::Vec3s> pixels;
+    std::vector<std::conditional_t<Scalar, float, openvdb::Vec3s>> pixels;
+};
+
+struct MaterialMaps
+{
+    Texture<false> albedo;
+    std::optional<Texture<true>> roughness, metallic;
 };
 
 struct Vertex
@@ -156,10 +173,13 @@ struct Piece
     V3 normal;
     double area; // material-cell units squared
 };
+template<int Channels>
 struct Cell
 {
     Coord ijk;
-    std::array<V3, 2 + kFeatures> value;
+    // One RGB block, an optional RM block, then the optional residual factor.
+    static constexpr int blocks = Channels == 5 ? 2 : 1;
+    std::array<V3, blocks * (2 + kFeatures) + (Channels == 5 ? 5 : 2)> value;
     double area = 0.;
     int64_t count = 0;
 };
@@ -219,24 +239,37 @@ void regularizePosition(double (&matrix)[kFeatures][kFeatures])
     }
 }
 
+template<int Channels>
 struct Moments
 {
-    explicit Moments(int layerAxis) : featureCount(layerAxis == 3 ? 7 : (layerAxis < 0 ? 4 : 5)) {}
+    using Output = std::array<double, Channels>;
+    using Slopes = std::array<Output, kFeatures>;
+    Moments(int layerAxis, bool materialNoise) : featureCount(layerAxis == 3 ? 7 : (layerAxis < 0 ? 4 : 5)), fitNoise(materialNoise) {}
     const int featureCount;
-    double mass = 0., meanX[kFeatures] = {}, xx[kFeatures][kFeatures] = {}, xu[kFeatures][3] = {};
-    V3 rgb{0.}, u{0.};
+    const bool fitNoise;
+    double mass = 0., meanX[kFeatures] = {}, xx[kFeatures][kFeatures] = {};
+    Slopes xu{};
+    double uu[Channels][Channels] = {};
+    Output mean{}, u{};
 
-    void add(const std::array<double, kFeatures>& feature, V3 albedo, double w)
+    void add(const std::array<double, kFeatures>& feature, const Output& sample, double w)
     {
-        const V3 latent(logit(albedo.x()), logit(albedo.y()), logit(albedo.z()));
         // Weighted, centered moments avoid cancellation for nearly constant regressors.
         const double previousMass = mass;
         mass += w;
         const double fraction = w / mass;
         const double update = previousMass * fraction;
-        rgb += (albedo - rgb) * fraction;
-        const V3 deltaU = latent - u;
-        u += deltaU * fraction;
+        Output deltaU;
+        for (int i = 0; i < Channels; ++i)
+        {
+            mean[i] += (sample[i] - mean[i]) * fraction;
+            deltaU[i] = logit(sample[i]) - u[i];
+            u[i] += deltaU[i] * fraction;
+        }
+        if (fitNoise)
+            for (int i = 0; i < Channels; ++i)
+                for (int j = 0; j <= i; ++j)
+                    uu[i][j] += update * deltaU[i] * deltaU[j];
         double delta[kFeatures];
         for (int j = 0; j < featureCount; ++j)
         {
@@ -244,36 +277,89 @@ struct Moments
             meanX[j] += delta[j] * fraction;
             for (int k = 0; k <= j; ++k)
                 xx[j][k] += update * delta[j] * delta[k];
-            for (int channel = 0; channel < 3; ++channel)
+            for (int channel = 0; channel < Channels; ++channel)
                 xu[j][channel] += update * delta[j] * deltaU[channel];
         }
     }
 
-    void solve(Cell& cell, double sdfSpacing) const
+    void solveNoise(Cell<Channels>& cell, const Slopes& slopes) const
+    {
+        // Centered population covariance of U - W X. With regularized slopes,
+        // Cov(X, U - W X) is generally nonzero, so keep both cross terms.
+        Slopes xr = xu;
+        for (int a = 0; a < featureCount; ++a)
+            for (int b = 0; b < featureCount; ++b)
+                for (int i = 0; i < Channels; ++i)
+                    xr[a][i] -= slopes[b][i] * xx[std::max(a, b)][std::min(a, b)];
+        double cov[Channels][Channels] = {};
+        for (int i = 0; i < Channels; ++i)
+            for (int j = 0; j <= i; ++j)
+            {
+                double s = uu[i][j];
+                for (int a = 0; a < featureCount; ++a)
+                    s -= slopes[a][i] * xu[a][j] + xr[a][i] * slopes[a][j];
+                cov[i][j] = s / mass;
+            }
+
+        // Semidefinite Cholesky. Constant colors and perfectly correlated
+        // channels need zero pivots, not diagonal jitter. Clamp only roundoff
+        // beyond the Cauchy-Schwarz bound on each remaining column.
+        double scale = 1.;
+        for (int i = 0; i < Channels; ++i)
+            scale = std::max(scale, uu[i][i] / mass);
+        const double tolerance = 64. * std::numeric_limits<double>::epsilon() * scale;
+        double l[Channels][Channels] = {};
+        for (int k = 0; k < Channels; ++k)
+        {
+            if (cov[k][k] <= tolerance) continue;
+            l[k][k] = std::sqrt(cov[k][k]);
+            for (int i = k + 1; i < Channels; ++i)
+            {
+                const double bound = std::sqrt(std::max(0., cov[i][i]));
+                l[i][k] = std::clamp(cov[i][k] / l[k][k], -bound, bound);
+                for (int j = k + 1; j <= i; ++j)
+                    cov[i][j] -= l[i][k] * l[j][k];
+            }
+        }
+        const int offset = Cell<Channels>::blocks * (2 + featureCount);
+        cell.value[offset] = V3(l[0][0], l[1][1], l[2][2]);
+        cell.value[offset + 1] = V3(l[1][0], l[2][0], l[2][1]);
+        if constexpr (Channels == 5)
+        {
+            cell.value[offset + 2] = V3(l[3][0], l[3][1], l[3][2]);
+            cell.value[offset + 3] = V3(l[4][0], l[4][1], l[4][2]);
+            cell.value[offset + 4] = V3(l[3][3], l[4][3], l[4][4]);
+        }
+    }
+
+    void solve(Cell<Channels>& cell, double sdfSpacing) const
     {
         cell.value.fill(V3(0.));
-        cell.value[0] = rgb;
-        cell.value[1] = u;
         double matrix[kFeatures][kFeatures] = {};
-        std::array<V3, kFeatures> rhs;
+        Slopes rhs;
         for (int i = 0; i < featureCount; ++i)
         {
-            rhs[i] = V3(xu[i][0], xu[i][1], xu[i][2]) / mass;
+            for (int c = 0; c < Channels; ++c)
+                rhs[i][c] = xu[i][c] / mass;
             for (int j = 0; j <= i; ++j)
                 matrix[i][j] = xx[i][j] / mass;
         }
-        if (featureCount == kFeatures)
+        if (featureCount == kFeatures) regularizePosition(matrix);
+        else if (featureCount == 5) matrix[4][4] += 1.e-6;
+        if (featureCount == kFeatures || fitNoise)
         {
-            regularizePosition(matrix);
+            // Reuse the XYZ fit's geometry ridge for stochastic materials.
+            // Weakly observed gradients otherwise amplify accidental correlations
+            // with the texture when sampled away from the training surface.
             // The mean residual may span many geometry cells.
             matrix[0][0] += 1.e-3 * std::max(1., matrix[0][0]);
             for (int i = 1; i < 4; ++i)
                 matrix[i][i] += 1.e-3;
         }
         else
-            for (int i = 0; i < featureCount; ++i)
+            for (int i = 0; i < 4; ++i)
                 matrix[i][i] += 1.e-6;
-        // One Cholesky solve with three RHS (linear RGB channels in logit space).
+        // One Cholesky factorization for all channels in logit space.
         for (int i = 0; i < featureCount; ++i)
         {
             for (int j = 0; j <= i; ++j)
@@ -283,19 +369,34 @@ struct Moments
                     s -= matrix[i][k] * matrix[j][k];
                 matrix[i][j] = i == j ? std::sqrt(s) : s / matrix[j][j];
             }
-            for (int k = 0; k < i; ++k)
-                rhs[i] -= rhs[k] * matrix[i][k];
-            rhs[i] /= matrix[i][i];
+            for (int c = 0; c < Channels; ++c)
+            {
+                for (int k = 0; k < i; ++k)
+                    rhs[i][c] -= rhs[k][c] * matrix[i][k];
+                rhs[i][c] /= matrix[i][i];
+            }
         }
+        Output intercept = u;
         for (int i = featureCount - 1; i >= 0; --i)
+            for (int c = 0; c < Channels; ++c)
+            {
+                for (int j = i + 1; j < featureCount; ++j)
+                    rhs[i][c] -= rhs[j][c] * matrix[j][i];
+                rhs[i][c] /= matrix[i][i];
+                intercept[c] -= rhs[i][c] * meanX[i];
+            }
+        if (fitNoise) solveNoise(cell, rhs);
+        for (double& c : rhs[0]) c /= sdfSpacing; // Stored c multiplies a world-distance residual.
+        auto store = [&](int index, const Output& v)
         {
-            for (int j = i + 1; j < featureCount; ++j)
-                rhs[i] -= rhs[j] * matrix[j][i];
-            rhs[i] /= matrix[i][i];
-            cell.value[2 + i] = rhs[i];
-            cell.value[1] -= rhs[i] * meanX[i];
-        }
-        cell.value[2] /= sdfSpacing; // Stored c multiplies a world-distance residual.
+            cell.value[index] = V3(v[0], v[1], v[2]);
+            if constexpr (Channels == 5)
+                cell.value[2 + featureCount + index] = V3(v[3], v[4], 0.);
+        };
+        store(0, mean);
+        store(1, intercept);
+        for (int i = 0; i < featureCount; ++i)
+            store(2 + i, rhs[i]);
     }
 };
 
@@ -360,19 +461,21 @@ SampleStats sampleCell(const Coord& ijk, const std::vector<Piece>& pieces, int s
     return stats;
 }
 
-Cell fitCell(
+template<int Channels>
+Cell<Channels> fitCell(
     const Coord ijk,
     const std::vector<Piece>& pieces,
-    const Texture& texture,
+    const MaterialMaps& maps,
     const openvdb::FloatGrid::ConstAccessor& access,
     double sdfSpacing,
     int sdfResolution,
     int materialResolution,
     int samplesPerCell,
-    int layerAxis
+    int layerAxis,
+    bool materialNoise
 )
 {
-    Moments sums(layerAxis);
+    Moments<Channels> sums(layerAxis, materialNoise);
     auto add = [&](const Piece& piece, const V3& p, double b, double c, double weight)
     {
         const V2 uv = piece.a.uv + (piece.b.uv - piece.a.uv) * b + (piece.c.uv - piece.a.uv) * c;
@@ -382,10 +485,17 @@ Cell fitCell(
         const V3 local = p - (ijk.asVec3d() + V3(.5));
         const double q = layerAxis >= 0 && layerAxis < 3 ? local[layerAxis] : local.x();
         const std::array<double, kFeatures> features = {-coarse.mu / sdfSpacing, d.x(), d.y(), d.z(), q, local.y(), local.z()};
-        sums.add(features, texture.sample(uv), weight);
+        const V3 rgb = maps.albedo.sample(uv);
+        std::array<double, Channels> sample = {rgb.x(), rgb.y(), rgb.z()};
+        if constexpr (Channels == 5)
+        {
+            sample[3] = maps.roughness->sample(uv);
+            sample[4] = maps.metallic->sample(uv);
+        }
+        sums.add(features, sample, weight);
     };
     const auto stats = sampleCell(ijk, pieces, samplesPerCell, add);
-    Cell cell;
+    Cell<Channels> cell;
     cell.ijk = ijk;
     cell.area = stats.area;
     cell.count = stats.count;
@@ -397,7 +507,6 @@ struct Tile
 {
     Coord origin;
     std::vector<size_t> triangles;
-    std::vector<Cell> results;
 };
 
 template<typename Visitor>
@@ -436,23 +545,59 @@ void visitTileCells(const Tile& tile, const std::vector<Face>& faces, int resolu
         }
 }
 
+template<int Channels>
 void fitTile(
-    Tile& tile,
+    const Tile& tile,
+    std::vector<Cell<Channels>>& results,
     const std::vector<Face>& faces,
-    const Texture& texture,
+    const MaterialMaps& maps,
     const openvdb::FloatGrid& sdf,
     double sdfSpacing,
     int sdfResolution,
     int materialResolution,
     int samplesPerCell,
-    int layerAxis
+    int layerAxis,
+    bool materialNoise
 )
 {
     const auto access = sdf.getConstAccessor();
     visitTileCells(tile, faces, materialResolution, [&](const Coord& ijk, const std::vector<Piece>& pieces)
     {
-        tile.results.push_back(fitCell(ijk, pieces, texture, access, sdfSpacing, sdfResolution, materialResolution, samplesPerCell, layerAxis));
+        results.push_back(fitCell<Channels>(ijk, pieces, maps, access, sdfSpacing, sdfResolution, materialResolution, samplesPerCell,
+                                            layerAxis, materialNoise));
     });
+}
+
+template<int Channels, typename Commit>
+void fitTiles(
+    std::vector<Tile>& tiles,
+    const std::vector<Face>& faces,
+    const MaterialMaps& maps,
+    const openvdb::FloatGrid& sdf,
+    double sdfSpacing,
+    int sdfResolution,
+    int materialResolution,
+    int samplesPerCell,
+    int layerAxis,
+    bool materialNoise,
+    Commit commit
+)
+{
+    for (size_t first = 0; first < tiles.size(); first += 64)
+    {
+        const size_t end = std::min(first + 64, tiles.size());
+        std::vector<std::vector<Cell<Channels>>> results(end - first);
+        tbb::parallel_for(first, end, [&](size_t i)
+        {
+            fitTile(tiles[i], results[i - first], faces, maps, sdf, sdfSpacing, sdfResolution, materialResolution, samplesPerCell,
+                    layerAxis, materialNoise);
+        });
+        for (size_t i = first; i < end; ++i)
+        {
+            commit(results[i - first]);
+            tiles[i] = {};
+        }
+    }
 }
 
 std::vector<Tile> makeTiles(
@@ -495,7 +640,7 @@ std::vector<Tile> makeTiles(
     std::vector<Tile> tiles;
     tiles.reserve(bins.size());
     for (auto& [tile, triangles] : bins)
-        tiles.push_back({Coord(tile.x() * tileSize, tile.y() * tileSize, tile.z() * tileSize), std::move(triangles), {}});
+        tiles.push_back({Coord(tile.x() * tileSize, tile.y() * tileSize, tile.z() * tileSize), std::move(triangles)});
     return tiles;
 }
 
@@ -592,7 +737,10 @@ openvdb::GridPtrVec bake(
     int materialResolution,
     int samplesPerCell,
     const std::filesystem::path& albedoOverride,
-    int layerAxis
+    int layerAxis,
+    bool materialNoise,
+    const std::filesystem::path& roughnessMap,
+    const std::filesystem::path& metallicMap
 )
 {
     FALCOR_CHECK(
@@ -605,7 +753,14 @@ openvdb::GridPtrVec bake(
         mesh.hasTexCoords() && !texturePath.empty(),
         "Material baking needs UVs and one shared external albedo texture (or a texture override)."
     );
-    const Texture texture(texturePath);
+    FALCOR_CHECK(roughnessMap.empty() == metallicMap.empty(), "Supply both roughness and metallic maps to bake PBR materials.");
+    const bool pbr = !roughnessMap.empty();
+    MaterialMaps maps{Texture<false>(texturePath), {}, {}};
+    if (pbr)
+    {
+        maps.roughness.emplace(roughnessMap);
+        maps.metallic.emplace(metallicMap);
+    }
     const auto box = sdf.evalActiveVoxelBoundingBox();
     const int sdfResolution = box.dim().x();
     FALCOR_CHECK(
@@ -617,53 +772,74 @@ openvdb::GridPtrVec bake(
     std::vector<Face> faces;
     auto tiles = makeTiles(mesh, origin, width, materialResolution, faces);
 
-    const char* names[] = {"mat_albedo", "mat_u0", "mat_c", "mat_bx", "mat_by", "mat_bz",
-                           layerAxis == 3 ? "mat_px" : "mat_layer", "mat_py", "mat_pz"};
+    std::vector<const char*> names = {"mat_albedo", "mat_u0", "mat_c", "mat_bx", "mat_by", "mat_bz"};
+    if (layerAxis == 3)
+        names.insert(names.end(), {"mat_px", "mat_py", "mat_pz"});
+    else if (layerAxis >= 0)
+        names.push_back("mat_layer");
+    const size_t rmOffset = names.size();
+    if (pbr)
+    {
+        names.insert(names.end(), {"mat_rm", "mat_rm_u0", "mat_rm_c", "mat_rm_bx", "mat_rm_by", "mat_rm_bz"});
+        if (layerAxis == 3)
+            names.insert(names.end(), {"mat_rm_px", "mat_rm_py", "mat_rm_pz"});
+        else if (layerAxis >= 0)
+            names.push_back("mat_rm_layer");
+    }
+    if (materialNoise)
+    {
+        names.insert(names.end(), {"mat_noise_diag", "mat_noise_lower"});
+        if (pbr)
+            names.insert(names.end(), {"mat_noise_r", "mat_noise_m", "mat_noise_rm"});
+    }
     std::vector<openvdb::Vec3SGrid::Ptr> grids;
     auto transform = openvdb::math::Transform::createLinearTransform(width);
     transform->postTranslate(origin + V3(.5 * width));
-    const int channels = layerAxis == 3 ? 9 : (layerAxis < 0 ? 6 : 7);
-    for (int j = 0; j < channels; ++j)
+    for (const auto* name : names)
     {
         auto g = openvdb::Vec3SGrid::create(openvdb::Vec3s(0.f));
-        g->setName(names[j]);
+        g->setName(name);
         g->setTransform(transform);
         grids.push_back(g);
     }
     double area = 0.;
-    V3 totalColor(0.);
+    V3 totalColor(0.), totalRM(0.);
     int64_t sampleCount = 0;
-    for (size_t first = 0; first < tiles.size(); first += 64)
+    auto commit = [&](const auto& cells)
     {
-        const size_t end = std::min(first + 64, tiles.size());
-        tbb::parallel_for(
-            first,
-            end,
-            [&](size_t i)
-            { fitTile(tiles[i], faces, texture, sdf, sdfSpacing, sdfResolution, materialResolution, samplesPerCell, layerAxis); }
-        );
-        for (size_t i = first; i < end; ++i)
+        for (const auto& c : cells)
         {
-            for (const auto& c : tiles[i].results)
-            {
-                area += c.area;
-                totalColor += c.area * c.value[0];
-                sampleCount += c.count;
-            }
-            for (size_t j = 0; j < grids.size(); ++j)
-            {
-                auto access = grids[j]->getAccessor();
-                for (const auto& c : tiles[i].results)
-                    access.setValueOn(c.ijk, openvdb::Vec3s(c.value[j]));
-            }
-            tiles[i] = {}; // Discard the temporary statistics when this tile has been committed.
+            area += c.area;
+            totalColor += c.area * c.value[0];
+            if (pbr) totalRM += c.area * c.value[rmOffset];
+            sampleCount += c.count;
         }
-    }
+        for (size_t j = 0; j < grids.size(); ++j)
+        {
+            auto access = grids[j]->getAccessor();
+            for (const auto& c : cells)
+                access.setValueOn(c.ijk, openvdb::Vec3s(c.value[j]));
+        }
+    };
+    // Specialize the per-sample loops and temporary cell storage for RGB-only bakes.
+    if (pbr)
+        fitTiles<5>(tiles, faces, maps, sdf, sdfSpacing, sdfResolution, materialResolution, samplesPerCell, layerAxis, materialNoise, commit);
+    else
+        fitTiles<3>(tiles, faces, maps, sdf, sdfSpacing, sdfResolution, materialResolution, samplesPerCell, layerAxis, materialNoise, commit);
     FALCOR_CHECK(area > 0., "Mesh has no positive-area surface inside the baked domain.");
     const V3 mean = totalColor / area;
     grids[0]->tree().root().setBackground(openvdb::Vec3s(mean), true);
     grids[1]->tree().root().setBackground(openvdb::Vec3s(logit(mean.x()), logit(mean.y()), logit(mean.z())), true);
     grids[0]->insertMeta("material_version", openvdb::Int32Metadata(layerAxis == 3 ? 2 : 1));
+    if (pbr)
+    {
+        const V3 rm = totalRM / area;
+        grids[rmOffset]->tree().root().setBackground(openvdb::Vec3s(rm), true);
+        grids[rmOffset + 1]->tree().root().setBackground(openvdb::Vec3s(logit(rm.x()), logit(rm.y()), 0.f), true);
+        grids[0]->insertMeta("material_pbr_version", openvdb::Int32Metadata(1));
+    }
+    if (materialNoise)
+        grids[0]->insertMeta("material_noise_version", openvdb::Int32Metadata(1));
     grids[0]->insertMeta("material_resolution", openvdb::Int32Metadata(materialResolution));
     grids[0]->insertMeta("material_layer_axis", openvdb::Int32Metadata(layerAxis));
     grids[0]->insertMeta("material_surface_area", openvdb::DoubleMetadata(area * width * width));

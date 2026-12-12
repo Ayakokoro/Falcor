@@ -19,11 +19,15 @@ public:
     {
     public:
         Material(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, Falcor::int3 indexMax, bool coarse);
-        void bind(const Falcor::ShaderVar& var) const;
+        bool hasNoise() const { return mNoiseOffset != 0; }
+        bool hasPBR() const { return mPbrOffset != 0; }
+        void bind(const Falcor::ShaderVar& var, bool enableNoise, bool enableMaps) const;
 
     private:
         Falcor::ref<Falcor::Buffer> mpEntries, mpRecords;
         uint32_t mHashMask;
+        uint32_t mNoiseOffset = 0; // float4 offset from the start of a material record.
+        uint32_t mPbrOffset = 0;
         int32_t mResolution, mLayerAxis;
     };
     std::shared_ptr<Material> material(Falcor::ref<Falcor::Device> device, bool coarse);

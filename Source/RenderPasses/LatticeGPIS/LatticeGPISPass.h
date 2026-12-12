@@ -35,9 +35,13 @@ public:
         Spatial
     };
     FALCOR_ENUM_INFO(KernelMode, {{KernelMode::Stationary, "stationary"}, {KernelMode::Linear, "linear"}, {KernelMode::Spatial, "spatial"}});
-    enum class SdfMaterialMode : uint32_t { Auto, Legacy, Mean, Coupled };
+    enum class SdfBSDF : uint32_t { Auto, Lambert, GGX, GGXFixed };
+    FALCOR_ENUM_INFO(SdfBSDF, {{SdfBSDF::Auto, "auto"}, {SdfBSDF::Lambert, "lambert"},
+                              {SdfBSDF::GGX, "ggx"}, {SdfBSDF::GGXFixed, "ggxFixed"}});
+    enum class SdfMaterialMode : uint32_t { Auto, Legacy, Mean, Coupled, Stochastic };
     FALCOR_ENUM_INFO(SdfMaterialMode, {{SdfMaterialMode::Auto, "auto"}, {SdfMaterialMode::Legacy, "legacy"},
-                                      {SdfMaterialMode::Mean, "mean"}, {SdfMaterialMode::Coupled, "coupled"}});
+                                      {SdfMaterialMode::Mean, "mean"}, {SdfMaterialMode::Coupled, "coupled"},
+                                      {SdfMaterialMode::Stochastic, "stochastic"}});
     enum class SdfLOD : uint32_t { Auto, Fine, MeanOnly, Filtered };
     FALCOR_ENUM_INFO(SdfLOD, {{SdfLOD::Auto, "auto"}, {SdfLOD::Fine, "fine"}, {SdfLOD::MeanOnly, "meanOnly"}, {SdfLOD::Filtered, "filtered"}});
 
@@ -58,6 +62,10 @@ private:
         float3 sdfGroundAlbedo = float3(.33f, .305f, .255f);
         float sdfGroundHalfExtent = 600.f; // Square centered at world origin on y = 0.
         SdfMaterialMode sdfMaterialMode = SdfMaterialMode::Auto;
+        SdfBSDF sdfBSDF = SdfBSDF::Auto;
+        float sdfRoughness = .5f, sdfMetallic = 0.f;
+        bool sdfPrimaryRM = false;
+        bool sdfDirectOnly = false;
         bool sdfPrimaryAlbedo = false;
         bool sdfPrimaryDistance = false;
         std::filesystem::path meshFile;
@@ -158,4 +166,5 @@ private:
 
 FALCOR_ENUM_REGISTER(LatticeGPISPass::KernelMode);
 FALCOR_ENUM_REGISTER(LatticeGPISPass::SdfMaterialMode);
+FALCOR_ENUM_REGISTER(LatticeGPISPass::SdfBSDF);
 FALCOR_ENUM_REGISTER(LatticeGPISPass::SdfLOD);

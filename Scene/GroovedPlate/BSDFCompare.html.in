@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>V 形槽板 · 五维材质与 GGX</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:1480px;padding:36px 4vw 60px;background:#101519;color:#ecf3f6;font:16px/1.65 system-ui,sans-serif}
+small,p{color:#aec0c9}h1,h2{line-height:1.25}h2{margin-top:1.8em}small{letter-spacing:.07em}
+button{color:inherit;background:#19232a;padding:8px 15px;border:1px solid #4b6672;border-radius:5px;cursor:pointer;font-size:15px}
+button[aria-pressed=true]{background:#aeeada;color:#122426;border-color:#aeeada}
+.grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
+article{background:#1b242b;padding-bottom:12px;border-radius:5px}
+img{width:100%;image-rendering:pixelated;display:block;margin-bottom:10px}
+h3{font-size:16px;padding:0 12px}strong,span{display:block;padding:0 12px;font-size:14px;font-variant-numeric:tabular-nums}
+strong{color:#aeeada}span{color:#cad9e1}
+#buttons{display:flex;flex-wrap:wrap;gap:8px}#matrices{grid-template-columns:repeat(3,1fr)}
+table{width:96%;margin:auto;border-spacing:3px;font-size:14px;text-align:center;font-variant-numeric:tabular-nums}
+td,th{padding:4px 0;border-radius:2px}td{width:17%}a{color:#aeeada}
+@media(max-width:1100px){.grid{grid-template-columns:repeat(2,1fr)}#matrices{grid-template-columns:1fr}}
+@media(max-width:550px){.grid{grid-template-columns:1fr}}
+</style>
+<small id="meta"></small>
+<h1>槽板的高光能保留多少？</h1>
+<p>蓝坡为光滑金属，粗糙度 0.239。红坡为粗糙非金属，粗糙度 0.761。相机和方向光分别向左右倾斜约 42°，选择下方组合来观察反射变化。</p>
+<div id="buttons"></div>
+<div id="gallery"></div>
+<p>全部图像采用相同的显示映射 2L / (1 + 2L)，再编码为 sRGB。数值为中心 14 × 10 像素的线性 HDR 均值及相对网格的逐像素 RGB 平均绝对误差。误差越小越好。点击图像可打开未做显示映射的 NumPy 数据。</p>
+<p>参考使用真实网格的首碰位置、面法线与 UV，独立计算与 GPIS 相同的 GGX 直接光照。这里的光线仰角高于槽面坡度，槽面之间没有几何遮挡。所有图像均关闭天空光和间接光。</p>
+<p id="control"></p>
+<h2>五维材质协方差</h2>
+<p>在另一组网格上，沿同一坡向放置八种材质，每个粗体素覆盖完整周期。下表为 logit 空间的协方差。前三行为 RGB，后两行为粗糙度和金属度。蓝绿色表示正值，橙色表示负值。</p>
+<div class="grid" id="matrices"></div>
+<p>总误差按整个矩阵的 Frobenius 范数计算。交叉误差只看 RGB 与粗糙度、金属度之间的 3 × 2 子矩阵。二者均相对参考矩阵归一化。</p>
+<a href="metrics.json">完整数据</a>
+<script>
+const report=__REPORT__
+const get=id=>document.getElementById(id)
+const modes={mesh:'三角网格',fine:'细层 GPIS',mean:'粗层 · 平均材质',coupled:'粗层 · 几何耦合',stochastic:'粗层 · 五维联合采样'}
+const views={blue:'右视 · 右光',away:'右视 · 左光',top:'俯视 · 右光',red:'左视 · 左光'}
+get('meta').textContent='Lattice GPIS   /   313³ → 27³   /   32 × 20   /   '+report.spp+' spp'
+const fmt=x=>x.toFixed(5)
+get('control').textContent='固定材质对照 · 两个坡面都使用相同的紫色金属，粗糙度为 0.239。右视右光下，网格的蓝通道均值为 '+fmt(report.uniform_blue.mesh)+'，粗层为 '+fmt(report.uniform_blue.filtered)+'。该对照隔离了材质变化对高光的影响。'
+function select(key){
+  get('gallery').innerHTML=Object.entries(views).filter(([k])=>k===key||key==='all').map(([k,name])=>{
+    const images=Object.entries(modes).map(([mode,label])=>{
+      const s=report.views[k][mode],file=k+'-'+mode
+      return `<article><h3>${label}</h3><a href="${file}.npy"><img src="${file}.png" alt="${name} ${label}"></a>
+      <strong>MAE　${fmt(s.mae)}</strong><span>R　${fmt(s.mean_rgb[0])}</span><span>G　${fmt(s.mean_rgb[1])}</span><span>B　${fmt(s.mean_rgb[2])}</span></article>`
+    })
+    return '<h2>'+name+'</h2><div class="grid">'+images.join('')+'</div>'
+  }).join('')
+  for(const b of get('buttons').children)b.setAttribute('aria-pressed',b.id===key)
+}
+for(const [k,name] of Object.entries({...views,all:'全部对照'})){
+  const b=document.createElement('button')
+  b.id=k;b.textContent=name;b.onclick=()=>select(k);get('buttons').appendChild(b)
+}
+select('blue')
+const m=report.material
+const channels=['R','G','B','粗糙','金属']
+const scale=Math.max(...m.target_cov.flat().map(Math.abs))
+for(const [key,name] of Object.entries({reference:'原始材质',coupled:'几何耦合',stochastic:'五维联合采样'})){
+  const s=m[key],matrix=s?s.cov:m.target_cov
+  const rows=matrix.map((row,i)=>'<tr><th>'+channels[i]+'</th>'+row.map(x=>{
+    const c=x>=0?'66,182,159':'230,118,56'
+    return '<td style="background:rgba('+c+','+Math.min(.73,Math.abs(x)/scale)+')">'+x.toFixed(2)+'</td>'
+  }).join('')+'</tr>').join('')
+  const err=s?'<strong>总误差 '+(s.relative_error*100).toFixed(2)+'%　交叉误差 '+(s.cross_error*100).toFixed(2)+'%</strong>':''
+  get('matrices').insertAdjacentHTML('beforeend','<article><h3>'+name+'</h3><table><tr><th></th>'+channels.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+rows+'</table>'+err+'</article>')
+}
+</script>
+</html>

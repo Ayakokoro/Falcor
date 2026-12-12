@@ -24,11 +24,35 @@ or z. The default is none.
 In Python, falcor.bake_mesh_sdf accepts material=True, material_resolution=M,
 samples_per_cell=64, albedo=path, and material_layer_axis="xyz".
 
-Load layers.vdb with sdfFile as above. sdfMaterialMode="auto" uses the fitted
-material when present. Choose "mean" for the surface-area average, "coupled"
-for geometry-conditioned albedo, or "legacy" for the original shading.
+Add --material-noise (Python material_noise=True) to fit a local RGB residual
+covariance at each material level. This enables the XYZ fit's geometry ridge
+even without position terms. Each occupied cell stores a lower triangular
+factor in mat_noise_diag and mat_noise_lower. At a shaded hit the renderer
+adds L*z to the fitted logit RGB, using three standard normals independent of
+the geometry stream. No extra lattice or intersection evaluations are needed.
+The samples have no material residual correlation between different flights.
+
+Load layers.vdb with sdfFile as above. sdfMaterialMode="auto" samples the
+residual when present. Choose "mean" for the surface-area average, "coupled"
+for the fitted logit prediction, "stochastic" for that prediction plus the
+residual, or "legacy" for the original shading. With no residual grids,
+"stochastic" and "auto" use "coupled" on files with fitted material.
 sdfPrimaryAlbedo=True outputs linear first-hit RGB and hit coverage in alpha.
 Open Scene/PerforatedLayers/RenderGPIS.py for the two-layer example.
+Run Scene/GroovedPlate/ValidateNoise.py for paired RGB and depth tests.
+
+For opaque GGX reflection with a diffuse lobe, supply --roughness-map R.png
+and --metallic-map M.png together with --material (Python roughness_map and
+metallic_map). Both maps share the base color UVs. Grayscale and red channels
+are linear, and only the base color is decoded from sRGB. --material-noise
+fits the joint 5D logit residual including RGB/roughness/metallic cross terms.
+sdfBSDF="auto" selects GGX for those assets and Lambert for RGB-only assets.
+"ggx" uses the baked parameters if available, falling back to sdfRoughness
+and sdfMetallic (defaults 0.5 and 0). "ggxFixed" always uses these constants.
+"lambert" uses only the base color. These modes operate on baked SDF materials.
+sdfPrimaryRM=True outputs roughness and metallic in R and G. sdfDirectOnly=True
+stops after direct sunlight with sdfSunEnabled=True on fitted LOD assets.
+Open Scene/GroovedPlate/RenderBSDF.py or run Scene/GroovedPlate/ValidateBSDF.py.
 
 Add --fit-lod to produce two geometry levels in one bake. The fine level uses
 N SDF nodes per axis. The coarse level defaults to floor(N/2)+1 over the same
