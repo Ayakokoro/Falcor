@@ -1,0 +1,97 @@
+# Tungsten GPIS 场景
+
+在 Mogwai 中打开对应目录的 `RenderGPIS.py`。它会加载同名的 `.gpis` 网格与 `.pyscene`，并创建 LatticeGPISPass、累积和色调映射。单独打开 `.pyscene` 时只能看到相机、环境和辅助网格。原来的 `Scene/Dragon` 仍可用于三角形网格渲染。
+
+| 入口 | 隐式对象 | 均值网格节点数 | 世界步长 | 最短与最长相关长度 |
+|---|---|---|---|---|
+| [ChessSet](../ChessSet/RenderGPIS.py) | 黑棋 | 462 × 115 × 114 | 0.003 | 0.13997 – 0.18210 |
+| 同上 | 白棋 | 462 × 115 × 113 | 0.003 | 0.002433 – 0.015981 |
+| [CoffeeMug](../CoffeeMug/RenderGPIS.py) | 杯子、碟子和蒸汽 | 213 × 213 × 213 | 0.008962 | 0.0025 – 0.005 |
+| [DragonGPIS](../DragonGPIS/RenderGPIS.py) | 龙 | 1709 × 737 × 1173 | 0.00125 | 0.0316 – 0.223 |
+| [Statue](../Statue/RenderGPIS.py) | Rhino | 442 × 646 × 679 | 0.002950 | 0.032 – 0.09883 |
+| 同上 | Bressant | 513 × 749 × 788 | 0.002542 | 0.07 – 0.31539 |
+
+默认预览长边为 320 像素。改变画面分辨率不会改变体素间距。Dragon 的均值纹理约占 2.75 GiB 显存。大画幅下单帧计算量较高。
+
+## 命令行渲染
+
+在仓库根目录，使用 Falcor 对应的 Python 环境和 VS 2022 Release 构建。以下命令在 PowerShell 中运行。
+
+```powershell
+$release = (Resolve-Path build/windows-vs2022/bin/Release).Path
+$env:PATH = "$release;$env:PATH"
+$env:PYTHONPATH = "$release/python"
+python -B Scene/ChessSet/RenderGPIS.py --width 384 --samples 96
+python -B Scene/CoffeeMug/RenderGPIS.py --width 240 --samples 160
+python -B Scene/DragonGPIS/RenderGPIS.py --width 320 --samples 80
+python -B Scene/Statue/RenderGPIS.py --width 352 --samples 128
+python -B Scene/TungstenGPIS/Validate.py
+```
+
+输出位于 `build/TungstenGPIS`。PNG 使用 Filmic，NumPy 文件保留线性 RGBA。添加 `--primary` 可以查看首碰颜色，Alpha 是覆盖率。验证脚本检查首碰覆盖率、黑白棋子的颜色、蒸汽和两座雕像的命中情况。
+
+## 每个场景的格点缓存
+
+各场景的 `RenderGPIS.py` 用 `PAIR_CAPACITY` 指定每条射线可复用的高斯系数对数。同一场景的多个物体共用容量设置，每条射线独立缓存系数。直接创建 `LatticeGPISPass` 时，属性 `latticePairCapacity` 默认是 16。
+
+| 场景脚本 | 默认容量（对） | 每个线程组的共享内存 |
+|---|---:|---:|
+| ChessSet | 64 | 32 KiB |
+| CoffeeMug | 16 | 8 KiB |
+| DragonGPIS | 64 | 32 KiB |
+| Statue | 32 | 16 KiB |
+
+Mogwai 中的 `Lattice cache (pairs)` 可选 16、32、64 对。第一次切换可能需要编译着色器，切换后重新累积图像。网格和八叉树可以继续复用。
+
+格距和核支撑范围保持不变。当某个采样位置的核支撑超过容量时，该次求值重新生成全部所需系数。较大的缓存可以减少重复生成，也会占用更多共享内存。可用以下命令临时覆盖场景设置或测量三种容量。
+
+```powershell
+python -B Scene/ChessSet/RenderGPIS.py --pair-capacity 32 --width 320 --samples 4
+python -B Scene/TungstenGPIS/ValidatePairCache.py --scene ChessSet --width 320 --samples 4 --frames 16
+```
+
+验证脚本对相同随机种子的完整光照逐帧比较线性 RGBA，并测量预热后的 GPIS 通道 GPU 耗时，结果保存到 `build/TungstenGPIS/pair-cache/<场景名>.json`。
+
+## 稀疏八叉树
+
+四个场景默认启用 `tabulatedOctree`。每个物体使用独立的静态八叉树。首次启用时，GPU 从现有均值和振幅纹理读取每个 4 × 4 × 4 体素块的全部 5 × 5 × 5 个节点，包含共享边界。CPU 读取压缩后的符号分类，合并相同的叶节点并生成每 16 × 16 × 16 个体素的查询入口。切换视角和累积帧会复用树，改变带宽会重建树。已有 `.gpis` 文件无需重新烘焙。
+
+默认 `tabulatedOctreeSigma=3`。只有块内所有节点都满足 μ > 3σ，或全部满足 μ < −3σ，才会跳过整块。σ 是该节点的局部标准差。这个条件保证插值均值在统计带外，但高斯扰动仍可能产生穿越。减小带宽会增加漏交风险。遇到未判定块或处于条件采样的影响范围时，求交器继续逐格处理。首碰、反弹和阴影射线都使用该逻辑，沿射线的格距、随机序列和三次 Hermite 求交保持原有设置。
+
+八叉树只在内存中构建，磁盘上的 `.gpis` 保留原有的均值、标准差和相关长度网格。GPU 常驻两份 `uint32` 数组。每个物体独立建树，合用两份数组，按物体的入口偏移和三轴尺寸索引。
+
+| 数组 | 每项含义 |
+|---|---|
+| `octreeNodes` | 0 表示需逐格求交，1 和 2 分别表示可跳过的正区和负区。值 ≥ 3 时，减 3 得到连续八个子节点的首地址。 |
+| `octreeEntries` | 每个 16³ 体素区域一个入口。低 5 位存所指节点边长的以 2 为底的对数，高 27 位存节点编码。最多再向下查两层到 4³ 体素块。 |
+
+可以在 Mogwai 的 `Sparse octree` 和 `Octree band (sigma)` 控件中调整，也可以在命令行对照。
+
+```powershell
+python -B Scene/DragonGPIS/RenderGPIS.py --width 128 --samples 6 --no-octree --output build/TungstenGPIS/dragon-full.png
+python -B Scene/DragonGPIS/RenderGPIS.py --width 128 --samples 6 --octree-sigma 3 --output build/TungstenGPIS/dragon-tree.png
+python -B Scene/TungstenGPIS/ValidateOctree.py --width 128 --samples 6 --frames 9
+```
+
+`ValidateOctree.py` 对相同相机和随机种子逐帧比较命中遮罩、首碰距离、反照率和光照 RGB。它正序和反序各测一轮，报告 GPIS 通道的 GPU 耗时中位数，排除加载、建树、着色器编译和读回。结果在 `build/TungstenGPIS/octree/*.json`。可用 `--scene DragonGPIS` 单独测试。
+
+## 重新烘焙
+
+每个场景的本地 `.gpis` 保存在各自的 Scene 目录中。四个生成文件合计约 1.50 GB，已单独列入 Git 忽略规则。现有文件可以直接渲染。新检出或清理了这些资产时，可从 `sparse-conv-gpis-tungsten/gpis-scenes` 下的原始 VDB 重新生成。
+
+```powershell
+./tools/.packman/cmake/bin/cmake.exe --build build/windows-vs2022 --config Release --target LatticeGPISPass
+python -B Scene/TungstenGPIS/Bake.py
+```
+
+`Bake.py` 默认在相邻的 Tungsten 仓库中查找 VDB。可以用 `--source D:/path/to/gpis-scenes` 覆盖路径，用可重复的 `--scene ChessSet` 等参数限制重烘焙范围。它使用已配置的 VS 环境和 Falcor 的 OpenVDB、TBB、Imath、Blosc 依赖。生成器针对这四个场景固定了原始 JSON 中的几何变换、核公式、材质参数和采样范围。修改源 JSON 后需要同步更新 `SourceField.h`、`Bake.cpp` 和相机脚本。
+
+## 采样与近似
+
+- 源场来自 `chess-set-function-space.json`、`coffee-mug-spatial-average.json`、`dragon-function-space.json` 和 `statue-function-space.json`。转换器在世界坐标中反查原始 VDB，遵循线性或二次插值和各自的均值偏移。单轴参数按原始 log(1+p) 曲线求值。振幅表示标准差。
+- 棋子保留原始节点范围，场在有效网格外终止。两座雕像先应用原旋转和平移，再按各自的介质包围盒重采样。这样避免存储大量不会进入渲染的空白区域。包围盒取整可能增加不到一个体素的边缘。
+- 杯体均值源网格为 225 × 171 × 225，振幅源网格为 81 × 80 × 81。先分别按两份变换求值，再按 0.05 阈值缩放振幅和相关长度。保留覆盖蒸汽的完整介质包围盒。节点间三线性插值会平滑阈值边界。
+- Dragon 使用 `dragon.vdb` 中的活动细节和 `dragon-sdf.vdb` 的宽带数据。采样范围包含细节区及周围的宽带，裁掉较远的背景。采样间距处在细网格 0.001 和宽带网格 0.002 之间。
+- 每个对象的均值采用 FP16，振幅和相关长度采用 FP32。只沿一个轴变化的参数只存这一轴的节点，另外两轴在读取时广播。咖啡杯保存完整三维参数。每个节点装配后使用相同的三线性插值和空间导数。文件按连续 8 个 Z 切片分块压缩及上传，格式见 `Source/RenderPasses/LatticeGPIS/TabulatedGPISFormat.h`。
+- 每个独立介质使用自己的单层一维噪声序列，格距默认是该介质最短相关长度的 0.5 倍。射线在各自的包围盒内求交，返回最近的命中。每段保持三次 Hermite 求交。没有复现 Tungsten 的全局三维 realization 或双层噪声混合。
+- GPIS 使用原始相机的针孔近似、原环境贴图、近似方向光与简化地面，漫反射地面使用过滤后的环境光。材质采用 GGX 及近似金属反射率，雕像使用移植的砂岩和锈迹程序颜色。GPIS 通道不追踪 `.pyscene` 中的任意网格和局部光源。明亮小光源在有限样本数下仍有噪声。

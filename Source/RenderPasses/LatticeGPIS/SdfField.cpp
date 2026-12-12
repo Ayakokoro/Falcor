@@ -45,6 +45,12 @@ SdfField::SdfField(ref<Device> device, const std::filesystem::path& path, const 
         return;
     }
 
+    if (hasExtension(path, "gpis"))
+    {
+        mpTabulated = std::make_unique<TabulatedGPIS>(device, path);
+        mBounds = mpTabulated->bounds();
+        return;
+    }
     openvdb::initialize();
     openvdb::io::File file(path.string());
     file.open();
@@ -97,6 +103,7 @@ SdfField::SdfField(ref<Device> device, const std::filesystem::path& path, const 
 
 void SdfField::bind(const ShaderVar& var) const
 {
+    if (mpTabulated) return mpTabulated->bind(var);
     var["values"] = mpValues;
     var["boundsMin"] = mBounds.minPoint;
     var["boundsMax"] = mBounds.maxPoint;

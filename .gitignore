@@ -54,6 +54,18 @@
 !/Scene/GroovedPlate/GroovedPlate.obj
 !/Scene/isBayCedar/
 /Scene/isBayCedar/geometry/
+!/Scene/ChessSet/
+!/Scene/ChessSet/chess-set-bottom.obj
+!/Scene/CoffeeMug/
+!/Scene/DragonGPIS/
+!/Scene/DragonGPIS/background.obj
+!/Scene/Statue/
+!/Scene/TungstenGPIS/
+# Regenerate the large, local grid payloads with Scene/TungstenGPIS/Bake.py.
+/Scene/ChessSet/ChessSet.gpis
+/Scene/CoffeeMug/CoffeeMug.gpis
+/Scene/DragonGPIS/DragonGPIS.gpis
+/Scene/Statue/Statue.gpis
 
 /plans/
 

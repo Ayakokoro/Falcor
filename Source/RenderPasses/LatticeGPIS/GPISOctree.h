@@ -13,6 +13,11 @@ public:
     bool update(const std::vector<Falcor::int3>& origins, int firstLevel, float bandSigma);
     const std::vector<uint32_t>& nodes() const { return mNodes; }
 
+    // Independent rectangular grid. Each 8^3 block contains eight packed
+    // two-bit brick signs. Return the path-cache dimensions and base offset.
+    static Falcor::int4 appendGrid(Falcor::int3 cells, const std::vector<uint32_t>& signs,
+                                   std::vector<uint32_t>& nodes, std::vector<uint32_t>& entries);
+
 private:
     struct Brick
     {
@@ -32,7 +37,7 @@ private:
     uint32_t brickNode(int level, Falcor::int3 node, int size);
     void buildMasks(Level& level, Brick& brick);
     uint32_t maskNode(const Brick& brick, int bit, int cellCount);
-    uint32_t makeBranch(const uint32_t (&children)[8]);
+    static uint32_t makeBranch(std::vector<uint32_t>& nodes, const uint32_t (&children)[8]);
     size_t brickSlot(Falcor::int3 coordinate) const;
 
     int mResolution, mBrickSlots;

@@ -151,9 +151,12 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("amplitudeEnd", options.amplitudeEnd);
     props.getTo("heightRange", options.heightRange);
     props.getTo("latticeSpacingInEll", options.latticeSpacingInEll);
+    props.getTo("latticePairCapacity", options.latticePairCapacity);
     props.getTo("kernelRadiusInEll", options.kernelRadiusInEll);
     props.getTo("fieldBlendWidth", options.fieldBlendWidth);
     props.getTo("fieldBandSigma", options.fieldBandSigma);
+    props.getTo("tabulatedOctree", options.tabulatedOctree);
+    props.getTo("tabulatedOctreeSigma", options.tabulatedOctreeSigma);
     props.getTo("randomLatticePhase", options.randomLatticePhase);
     props.getTo("densityFirst", options.densityFirst);
     props.getTo("refineDensityRoots", options.refineDensityRoots);
@@ -262,7 +265,10 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     }
     auto* field = useMesh || baked ? nullptr : (newField ? newField.get() : mpField.get());
     const bool hasLevels = field && field->hasLevels();
-    FALCOR_CHECK(!field || options.kernelMode != KernelMode::Spatial || hasLevels,
+    const bool tabulated = field && field->tabulated();
+    if (tabulated) field->tabulated()->validateLattice(options.latticeSpacingInEll, options.kernelRadiusInEll);
+    FALCOR_CHECK(!tabulated || (options.surfaceEnabled && !options.cloudEnabled), "A tabulated GPIS scene contains its own objects.");
+    FALCOR_CHECK(!field || options.kernelMode != KernelMode::Spatial || hasLevels || tabulated,
                  "A spatial SDF kernel requires an SDF asset baked with fitted LODs.");
     const bool coarse = hasLevels && (wantCoarse || (options.sdfLOD == SdfLOD::Auto && !newField && mCoarseSdf));
     const auto* sdfLevel = field ? field->level(mpDevice, coarse) : nullptr;
@@ -278,7 +284,7 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     const bool frameDensity = newDensity && options.cloudEnabled && (!mpDensityClipmap || props.has("cloudDensityFile"));
     const auto bounds = newVolume ? newVolume->bounds() : newClipmap ? newClipmap->getBounds() :
                         newField ? newField->getBounds() : getFieldBounds();
-    options.validate(bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr, hasLevels);
+    options.validate(bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr, hasLevels || tabulated);
     if (bakedCloud)
     {
         const auto& volume = newVolume ? *newVolume : *mpFixedVolume;
@@ -289,11 +295,14 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         const double reach = std::hypot(double(e.x), double(e.y), double(e.z)) + double(volume.kernelRadiusInEll()) * volume.maxEll();
         FALCOR_CHECK(reach / spacing < 8388608., "Cloud lattice spacing exceeds float index precision.");
     }
-    if (!unified && !sdfLevel) updateStationaryWeights(options);
+    if (tabulated && options.tabulatedOctree) field->tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma);
+    if (!unified && !sdfLevel && !tabulated) updateStationaryWeights(options);
     const bool spatialChanged = (sdfLevel && sdfLevel->hasSpatialFit()) != (mpSdfLevel && mpSdfLevel->hasSpatialFit()) ||
                                 (sdfLevel && sdfLevel->hasGradientMoments()) != (mpSdfLevel && mpSdfLevel->hasGradientMoments()) ||
                                 (newVolume && mpFixedVolume && newVolume->hasSpatialFit() != mpFixedVolume->hasSpatialFit());
-    if (modeChanged || spatialChanged || options.sdfSkyLighting != mOptions.sdfSkyLighting || options.sdfSunEnabled != mOptions.sdfSunEnabled ||
+    if (modeChanged || spatialChanged || tabulated != bool(mpField && mpField->tabulated()) ||
+        options.latticePairCapacity != mOptions.latticePairCapacity ||
+        options.sdfSkyLighting != mOptions.sdfSkyLighting || options.sdfSunEnabled != mOptions.sdfSunEnabled ||
         options.sdfGroundEnabled != mOptions.sdfGroundEnabled ||
         options.sunriseSky != mOptions.sunriseSky || options.randomLatticePhase != mOptions.randomLatticePhase ||
         options.decodesDensity() != mOptions.decodesDensity() || options.refineDensityRoots != mOptions.refineDensityRoots ||
@@ -355,6 +364,10 @@ AABB LatticeGPISPass::Options::cloudBounds(const DensityClipmap* density) const
 
 void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap* density, bool bakedSdf) const
 {
+    // The ring uses signed indices masked by capacity - 1. At 8x8 threads
+    // per group, 64 pairs of floats per ray consume 32 KiB of shared memory.
+    FALCOR_CHECK(latticePairCapacity == 16 || latticePairCapacity == 32 || latticePairCapacity == 64,
+                 "latticePairCapacity must be 16, 32 or 64 Gaussian pairs per ray.");
     FALCOR_CHECK(sdfRoughness >= 0.f && sdfRoughness <= 1.f && sdfMetallic >= 0.f && sdfMetallic <= 1.f,
                  "SDF roughness and metallic must be in [0, 1].");
     if (sdfGroundEnabled)
@@ -377,6 +390,7 @@ void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap
     if (usesFixedVolume()) return;
     FALCOR_CHECK(std::isfinite(clipmapUpdateBudgetMs) && clipmapUpdateBudgetMs >= 0.f,
                  "Clipmap update budget must be finite and nonnegative.");
+    FALCOR_CHECK(std::isfinite(tabulatedOctreeSigma) && tabulatedOctreeSigma > 0.f, "Tabulated octree band must be finite and positive.");
     FALCOR_CHECK(std::isfinite(fieldBandSigma) && fieldBandSigma >= 0.f, "Field band width in sigma must be finite and nonnegative.");
     FALCOR_CHECK(std::isfinite(cloudExtinctionScale) && cloudExtinctionScale >= 0.f, "Cloud extinction scale must be finite and nonnegative.");
     FALCOR_CHECK(std::isfinite(cloudDensityWorldScale) && cloudDensityWorldScale > 0.f && std::isfinite(1.f / cloudDensityWorldScale),
@@ -533,9 +547,12 @@ Properties LatticeGPISPass::getProperties() const
     props["amplitudeEnd"] = mOptions.amplitudeEnd;
     props["heightRange"] = mOptions.heightRange;
     props["latticeSpacingInEll"] = mOptions.latticeSpacingInEll;
+    props["latticePairCapacity"] = mOptions.latticePairCapacity;
     props["kernelRadiusInEll"] = mOptions.kernelRadiusInEll;
     props["fieldBlendWidth"] = mOptions.fieldBlendWidth;
     props["fieldBandSigma"] = mOptions.fieldBandSigma;
+    props["tabulatedOctree"] = mOptions.tabulatedOctree;
+    props["tabulatedOctreeSigma"] = mOptions.tabulatedOctreeSigma;
     props["randomLatticePhase"] = mOptions.randomLatticePhase;
     props["densityFirst"] = mOptions.densityFirst;
     props["refineDensityRoots"] = mOptions.refineDensityRoots;
@@ -670,9 +687,11 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     const auto* native = mpSdfLevel ? mpSdfLevel : mpFixedVolume.get();
     const bool bakedCloud = mOptions.usesBakedCloud();
     const bool unifiedTerrain = mpClipmap && mpBaseColor && mOptions.usesUnifiedField() && !mOptions.showsClipmapVoxels();
-    const bool useSun = mOptions.sdfSunEnabled && (unifiedTerrain || bakedCloud || (mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader()));
-    const bool useGround = useSun && mpSdfLevel && mOptions.sdfGroundEnabled;
-    const bool useSceneEnvMap = useSun && mpSdfLevel && mOptions.sdfUseSceneEnvMap && mpScene && mpScene->getEnvMap();
+    const bool tabulated = mpField && mpField->tabulated();
+    const bool useSun = mOptions.sdfSunEnabled &&
+                        (tabulated || unifiedTerrain || bakedCloud || (mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader()));
+    const bool useGround = useSun && (mpSdfLevel || tabulated) && mOptions.sdfGroundEnabled;
+    const bool useSceneEnvMap = useSun && (mpSdfLevel || tabulated) && mOptions.sdfUseSceneEnvMap && mpScene && mpScene->getEnvMap();
     if (useSceneEnvMap != mUsingSceneEnvMap)
     {
         mUsingSceneEnvMap = useSceneEnvMap;
@@ -682,19 +701,24 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (!mpTrace)
     {
         DefineList defines;
-        if (mpClipmap || native) defines.add("GPIS_MESH_CLIPMAP", "1");
+        if (mpClipmap || native || tabulated) defines.add("GPIS_MESH_CLIPMAP", "1");
+        if (tabulated) defines.add("GPIS_TABULATED", "1");
         if (mOptions.usesBakedMountain()) defines.add("GPIS_BAKED_MOUNTAIN", "1");
         if (bakedCloud) defines.add("GPIS_BAKED_CLOUD", "1");
-        if (mpSdfLevel) defines.add("GPIS_SDF_LOD", "1");
+        if (mpSdfLevel || tabulated) defines.add("GPIS_SDF_LOD", "1");
         if (useSun) defines.add("GPIS_SDF_SUN", "1");
-        else if (mpSdfLevel && mOptions.sdfSkyLighting) defines.add("GPIS_SDF_SKY", "1");
+        else if ((mpSdfLevel || tabulated) && mOptions.sdfSkyLighting) defines.add("GPIS_SDF_SKY", "1");
         if (useGround) defines.add("GPIS_SDF_GROUND", "1");
         if (useSceneEnvMap) defines.add("GPIS_SDF_SCENE_ENV", "1");
         if (useSun && unifiedTerrain && mOptions.sunriseSky) defines.add("GPIS_SUNRISE_SKY", "1");
         if (native && native->hasSpatialFit()) defines.add("GPIS_SPATIAL_FIT", "1");
         if (native && native->hasGradientMoments()) defines.add("GPIS_GRADIENT_MOMENTS", "1");
-        if (mpSdfMaterial) defines.add("GPIS_BAKED_MATERIAL", "1");
-        if (mOptions.usesUnifiedField() || mpSdfLevel) defines.add("GPIS_UNIFIED_FIELD", "1");
+        if (mpSdfMaterial || tabulated) defines.add("GPIS_BAKED_MATERIAL", "1");
+        if (mOptions.usesUnifiedField() || mpSdfLevel || tabulated)
+        {
+            defines.add("GPIS_UNIFIED_FIELD", "1");
+            defines.add("GPIS_LATTICE_PAIR_CAPACITY", std::to_string(mOptions.latticePairCapacity));
+        }
         if (mpClipmap && mOptions.usesUnifiedField() && mOptions.randomLatticePhase)
             defines.add("GPIS_RANDOM_LATTICE_PHASE", "1");
         if (mOptions.decodesDensity()) defines.add("GPIS_DENSITY_FIRST", "1");
@@ -725,7 +749,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gSeed"] = mOptions.seed + mFrameIndex;
     cb["gUseRussianRoulette"] = uint32_t(mOptions.useRussianRoulette);
     cb["gRussianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
-    cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryDistance || (mpSdfMaterial && mOptions.sdfPrimaryRM));
+    cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryDistance || ((mpSdfMaterial || tabulated) && mOptions.sdfPrimaryRM));
     cb["gSdfPrimaryDistance"] = uint32_t(mOptions.sdfPrimaryDistance);
     if (useSun)
     {
@@ -739,18 +763,19 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         cb["gGroundHalfExtent"] = mOptions.sdfGroundHalfExtent;
     }
     if (useSceneEnvMap) mpScene->getEnvMap()->bindShaderData(root["gSceneEnvMap"]);
-    if (mpSdfMaterial)
+    if (mpSdfMaterial || tabulated)
     {
-        cb["gSdfCoupled"] = uint32_t(mOptions.sdfMaterialMode != SdfMaterialMode::Mean);
+        cb["gSdfCoupled"] = uint32_t(tabulated ? mOptions.sdfBSDF != SdfBSDF::GGXFixed : mOptions.sdfMaterialMode != SdfMaterialMode::Mean);
         const auto mode = mOptions.sdfMaterialMode;
         const auto bsdf = mOptions.sdfBSDF;
-        cb["gSdfUseBSDF"] = uint32_t(bsdf == SdfBSDF::Auto ? mpSdfMaterial->hasPBR() : bsdf != SdfBSDF::Lambert);
+        cb["gSdfUseBSDF"] = uint32_t(bsdf == SdfBSDF::Auto ? (tabulated || mpSdfMaterial->hasPBR()) : bsdf != SdfBSDF::Lambert);
         cb["gSdfRoughness"] = mOptions.sdfRoughness;
         cb["gSdfMetallic"] = mOptions.sdfMetallic;
         cb["gSdfPrimaryRM"] = uint32_t(mOptions.sdfPrimaryRM);
         cb["gSdfDirectOnly"] = uint32_t(mOptions.sdfDirectOnly && useSun);
-        mpSdfMaterial->bind(root["gSdfMaterial"], mode == SdfMaterialMode::Auto || mode == SdfMaterialMode::Stochastic,
-                            bsdf != SdfBSDF::GGXFixed);
+        if (mpSdfMaterial)
+            mpSdfMaterial->bind(root["gSdfMaterial"], mode == SdfMaterialMode::Auto || mode == SdfMaterialMode::Stochastic,
+                                bsdf != SdfBSDF::GGXFixed);
     }
     cb["gKernelMode"] = uint32_t(mOptions.kernelMode);
     cb["gCorrelationLength"] = mOptions.correlationLength;
@@ -763,7 +788,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (native)
         cb["gBakedLatticeSpacing"] = bakedCloud ? mOptions.latticeSpacingInEll * native->minEll() : native->latticeSpacing();
     if (mOptions.usesBakedMountain()) cb["gMountainPrimaryNormals"] = uint32_t(mOptions.mountainPrimaryNormals);
-    if (mOptions.usesUnifiedField() || mpSdfLevel) cb["gFieldBandSigma"] = mpSdfLevel ? 0.f : mOptions.activeBandSigma();
+    if (tabulated) cb["gFieldBandSigma"] = mOptions.tabulatedOctree ? mOptions.tabulatedOctreeSigma : 0.f;
+    else if (mOptions.usesUnifiedField() || mpSdfLevel) cb["gFieldBandSigma"] = mpSdfLevel ? 0.f : mOptions.activeBandSigma();
     if (mOptions.decodesDensity())
     {
         if (!mpDensityMeanTable) mpDensityMeanTable = UnifiedGPISField::createMeanTable(mpDevice);
@@ -796,7 +822,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         cb["gDensityWorldScale"] = mOptions.cloudDensityWorldScale;
         mpDensityClipmap->bind(root["gDensity"]);
     }
-    if (!mOptions.usesUnifiedField() && !mpSdfLevel) root["gStationaryWeights"] = mpStationaryWeights;
+    if (!mOptions.usesUnifiedField() && !mpSdfLevel && !tabulated) root["gStationaryWeights"] = mpStationaryWeights;
     if (native) native->bind(root["gField"], mpSdfLevel && mOptions.sdfLOD == SdfLOD::MeanOnly, bakedCloud || mOptions.sdfDirectionalKernel);
     else if (mpClipmap) mpClipmap->bind(root["gField"]);
     else mpField->bind(root["gField"]);
@@ -815,6 +841,13 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
 
 void LatticeGPISPass::renderUI(Gui::Widgets& widget)
 {
+    auto editPairCapacity = [&](Options& options)
+    {
+        static const Gui::DropdownList capacities = {{16, "16"}, {32, "32"}, {64, "64"}};
+        bool changed = widget.dropdown("Lattice cache (pairs)", capacities, options.latticePairCapacity);
+        widget.tooltip("Gaussian pairs cached per ray. Wider supports fall back to full evaluation. Changing capacity selects a shader variant.");
+        return changed;
+    };
     auto editSun = [&](Options& options)
     {
         bool changed = widget.checkbox("Directional sunlight", options.sdfSunEnabled);
@@ -847,6 +880,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
             changed |= widget.checkbox("Primary hit normals and depth", options.mountainPrimaryNormals);
             widget.tooltip("RGB stores the unit world normal facing the incoming ray. Alpha stores the hit distance in world units, or -1 for a miss.");
         }
+        changed |= editPairCapacity(options);
         changed |= widget.var("Seed", options.seed);
         if (changed)
         {
@@ -859,18 +893,19 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         return;
     }
     widget.textbox("Geometry file", mFileInput);
-    widget.tooltip("Choose a closed triangle mesh or an OpenVDB field. Leave empty for the reference shaderball.");
+    widget.tooltip("Choose a mesh, an OpenVDB field or a tabulated GPIS scene. Leave empty for the reference shaderball.");
     bool load = widget.button("Browse...");
     if (load)
     {
         std::filesystem::path file;
         load = openFileDialog({{"obj", "Wavefront mesh"}, {"ply", "PLY mesh"}, {"gltf", "glTF mesh"}, {"glb", "Binary glTF mesh"},
-                               {"vdb", "OpenVDB field"}}, file);
+                               {"vdb", "OpenVDB field"}, {"gpis", "Tabulated GPIS scene"}}, file);
         if (load) mFileInput = file.string();
     }
     load |= widget.button("Load geometry", true);
-    const bool meshInput = !mFileInput.empty() && !hasExtension(mFileInput, "vdb");
-    if (!meshInput) widget.textbox("Grid name", mGridInput);
+    const bool tabulatedInput = hasExtension(mFileInput, "gpis");
+    const bool meshInput = !mFileInput.empty() && !hasExtension(mFileInput, "vdb") && !tabulatedInput;
+    if (!meshInput && !tabulatedInput) widget.textbox("Grid name", mGridInput);
     if (load)
     {
         Properties props;
@@ -945,6 +980,38 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
 
     if (mOptions.cloudEnabled) renderDensitySourceUI(widget);
     Options options = mOptions;
+    if (mpField && mpField->tabulated())
+    {
+        bool changed = editSun(options);
+        changed |= widget.checkbox("Sparse octree", options.tabulatedOctree);
+        widget.tooltip("Skip same-sign GPIS regions outside the statistical band. Disable for full cell traversal.");
+        if (options.tabulatedOctree)
+        {
+            changed |= widget.var("Octree band (sigma)", options.tabulatedOctreeSigma, 1.f, 32.f, 0.5f);
+            widget.tooltip("Smaller widths can miss more crossings. Changing this value rebuilds the tree.");
+            widget.text(fmt::format("Octree nodes: {}", mpField->tabulated()->octreeNodeCount()));
+        }
+        changed |= widget.checkbox("Use scene environment", options.sdfUseSceneEnvMap);
+        changed |= widget.checkbox("Ground", options.sdfGroundEnabled);
+        changed |= widget.dropdown("Surface BSDF", options.sdfBSDF);
+        if (options.sdfBSDF == SdfBSDF::GGXFixed)
+        {
+            changed |= widget.var("Roughness", options.sdfRoughness, 0.f, 1.f, .01f);
+            changed |= widget.var("Metallic", options.sdfMetallic, 0.f, 1.f, .01f);
+        }
+        changed |= widget.checkbox("Show primary albedo", options.sdfPrimaryAlbedo);
+        changed |= widget.checkbox("Primary distance", options.sdfPrimaryDistance);
+        changed |= widget.var("Lattice spacing (in ell)", options.latticeSpacingInEll, .1f, 2.f, .05f);
+        changed |= editPairCapacity(options);
+        changed |= widget.checkbox("Russian roulette", options.useRussianRoulette);
+        if (changed)
+        {
+            try { setOptions(std::move(options), {}); }
+            catch (const std::exception& e) { mError = e.what(); }
+        }
+        if (!mError.empty()) widget.textWrapped(mError);
+        return;
+    }
     bool changed = widget.checkbox("Render surface", options.surfaceEnabled);
     if (mpClipmap && mpBaseColor && options.usesUnifiedField())
     {
@@ -1058,6 +1125,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     }
     if (!options.showsClipmapVoxels())
     {
+        if (options.usesUnifiedField() || mpSdfLevel) changed |= editPairCapacity(options);
         changed |= widget.checkbox("Russian roulette", options.useRussianRoulette);
         widget.tooltip("Randomly terminate paths based on their throughput and reweight surviving paths.");
         if (options.useRussianRoulette)

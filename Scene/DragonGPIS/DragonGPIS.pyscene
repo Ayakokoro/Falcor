@@ -1,0 +1,37 @@
+"""Open RenderGPIS.py to include the DragonGPIS implicit field."""
+import math
+
+# Tungsten measures azimuth from +X and Falcor measures it from -Z.
+# Convert the source rotation and map basis into Falcor XYZ angles.
+sky = EnvMap("FlowCheck.hdr")
+sky.rotation = float3(0, -22.7386, 0)
+sky.intensity = 0.7
+sceneBuilder.envMap = sky
+
+camera = Camera()
+camera.position = float3(-1, 1, 3)
+camera.target = float3(0, 0.4, 0)
+camera.up = float3(0, 1, 0)
+camera.aspectRatio = 2.0
+camera.frameWidth = 36.0
+camera.focalLength = 18.0 / math.tan(math.radians(45/2))
+sceneBuilder.addCamera(camera)
+
+# Background geometry and area emitters are available to native mesh passes.
+floor = StandardMaterial("Backdrop")
+floor.baseColor = float4(0.2, 0.2, 0.2, 1)
+floor.doubleSided = True
+floor.roughness = 1.0
+sceneBuilder.addMeshInstance(
+    sceneBuilder.addNode("Backdrop", Transform(translation=float3(0, -0.01, 0), rotationEulerDeg=float3(0, -65, 0))),
+    sceneBuilder.addTriangleMesh(TriangleMesh.createFromFile("background.obj", True), floor),
+)
+
+key = StandardMaterial("Quad light")
+key.emissiveColor = float3(1, 1, 1)
+key.emissiveFactor = 300.0 / (math.pi * 1.00**2)
+sceneBuilder.addMeshInstance(
+    sceneBuilder.addNode("Quad light", Transform(translation=float3(0, 5, 0), rotationEulerDeg=float3(180, 0, 0))),
+    sceneBuilder.addTriangleMesh(TriangleMesh.createQuad(float2(1.00, 1.00)), key),
+)
+

@@ -193,8 +193,13 @@ float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
 #ifdef GPIS_SDF_GROUND
 float groundDistance(float3 origin, float3 direction)
 {
-    if (origin.y <= 0.f || direction.y >= 0.f) return -1.f;
-    float t = -origin.y / direction.y;
+#if GPIS_TABULATED
+    float height = gField.groundY;
+#else
+    float height = 0.f;
+#endif
+    if (origin.y <= height || direction.y >= 0.f) return -1.f;
+    float t = (height - origin.y) / direction.y;
     return all(abs(origin.xz + t * direction.xz) <= CB.gGroundHalfExtent) ? t : -1.f;
 }
 #endif
@@ -242,7 +247,9 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
 
 #if GPIS_UNIFIED_FIELD
-#if GPIS_NATIVE_GRID
+#if GPIS_TABULATED
+    float spacing = CB.gLatticeSpacingInEll; // Scaled by each independent medium's minimum length.
+#elif GPIS_NATIVE_GRID
     float spacing = CB.gBakedLatticeSpacing;
 #else
     float spacing = CB.gLatticeSpacingInEll * min(CB.gCorrelationLength, CB.gCloudCorrelationLength);
@@ -285,6 +292,15 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         }
         float lightDistance;
         float3 light = incidentLight(origin, direction, lightDistance);
+#if GPIS_TABULATED && defined(GPIS_SDF_SCENE_ENV) && defined(GPIS_SDF_GROUND)
+        // Filter only the diffuse ground's incoming environment. Small hot
+        // luminaires otherwise dominate the noise when sampled by cosine alone.
+        if (previousGround)
+        {
+            float lod = max(0.f, log2(float(gSceneEnvMap.getDimensions().x) / 32.f));
+            light = CB.gSunSkyScale * gSceneEnvMap.eval(direction, lod);
+        }
+#endif
         if (CB.gSdfPrimaryAlbedo != 0u) lightDistance = 1.e30f;
         float2 span = float2(0.f, lightDistance);
         bool hit = false;
@@ -393,7 +409,11 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
         origin += distance * direction;
 #ifdef GPIS_SDF_GROUND
+#if GPIS_TABULATED
+        if (groundHit) origin.y = gField.groundY;
+#else
         if (groundHit) origin.y = 0.f;
+#endif
 #endif
         float n2 = dot(gradient, gradient);
         if (!(n2 > 0.f) && CB.gSdfPrimaryAlbedo == 0u) break;
@@ -425,6 +445,19 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         float2 rm = float2(CB.gSdfRoughness, CB.gSdfMetallic);
 #ifdef GPIS_SDF_GROUND
         float3 albedo = CB.gGroundAlbedo;
+#if GPIS_TABULATED
+        if (groundHit && gField.objectCount == 2u)
+        {
+            bool chess = gField.objectCells[0].w == 0;
+            float2 uv = chess ? origin.xz / .1725f : origin.xz / float2(.502f, .2f);
+            int2 tile = int2(floor(uv));
+            float light = float((tile.x + tile.y) & 1);
+            if (chess && all(abs(origin.xz) < .80375f))
+                albedo = any(abs(uv) > 4.f) ? float3(.14f, .062f, .027f)
+                                            : lerp(float3(.08f, .04f, .02f), float3(.78f, .65f, .51f), light);
+            else if (!chess) albedo = lerp(.2f, .8f, light);
+        }
+#endif
         if (!groundHit) albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u, flightSeed, rm);
         else rm = float2(1.f, 0.f);
 #else

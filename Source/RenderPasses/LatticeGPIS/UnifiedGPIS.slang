@@ -103,8 +103,12 @@ UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
     return cell;
 }
 
-// Each thread owns a column in these rings. No other thread reads or writes its slots.
-static const int kUnifiedPairCapacity = 16; // Power of two for signed pair index wrapping.
+// Each thread owns a column in these rings. Specialize the allocation per pass
+// so smaller windows leave more group memory for concurrent workgroups.
+#ifndef GPIS_LATTICE_PAIR_CAPACITY
+#define GPIS_LATTICE_PAIR_CAPACITY 16
+#endif
+static const int kUnifiedPairCapacity = GPIS_LATTICE_PAIR_CAPACITY;
 static const uint kUnifiedGroupSize = kGPISGroupWidth * kGPISGroupWidth;
 groupshared float gUnifiedPairX[kUnifiedPairCapacity * kUnifiedGroupSize];
 groupshared float gUnifiedPairY[kUnifiedPairCapacity * kUnifiedGroupSize];
@@ -241,6 +245,17 @@ struct UnifiedFlight
 // active level. Its exit is capped at the next LOD boundary.
 float unifiedOctreeRegion(ClipRayGrid grid, out float regionEnd)
 {
+#if GPIS_TABULATED
+    // Each object has a local rectangular cache over its own tree. Entries
+    // point to a uniform ancestor or to two levels of 8- and 4-cell nodes.
+    const int leafShift = 2;
+    int3 clipOrigin = 0;
+    int3 cell = grid.cell;
+    int4 tiles = gField.objectTiles[grid.level];
+    int3 tile = cell >> 4;
+    uint entry = gField.octreeEntries[tiles.w + tile.x + tiles.x * (tile.y + tiles.y * tile.z)];
+#else
+    const int leafShift = 0;
     int3 clipOrigin = gField.octreeClipOrigins[grid.level].xyz;
     int3 cell = clipOrigin + grid.cell;
     // Front-cache the shared tree at world-aligned 4^3 tiles. Uniform entries
@@ -248,19 +263,19 @@ float unifiedOctreeRegion(ClipRayGrid grid, out float regionEnd)
     int3 tile = (cell >> 2) - (clipOrigin >> 2);
     int dim = (gField.clipResolution - 1) / 4 + 1;
     uint entry = gField.octreeEntries[tile.x + dim * (tile.y + dim * (tile.z + dim * grid.level))];
+#endif
     int shift = int(entry & 31u);
     uint node = entry >> 5;
     if (node >= 3u)
     {
-        // The tile cache follows every branch down to side four.
-        int3 octant = (cell >> 1) & 1;
+        int3 octant = (cell >> (leafShift + 1)) & 1;
         node = gField.octreeNodes[node - 3u + uint(octant.x + 2 * octant.y + 4 * octant.z)];
-        shift = 1;
+        shift = leafShift + 1;
         if (node >= 3u)
         {
-            octant = cell & 1;
+            octant = (cell >> leafShift) & 1;
             node = gField.octreeNodes[node - 3u + uint(octant.x + 2 * octant.y + 4 * octant.z)];
-            shift = 0;
+            shift = leafShift;
         }
     }
     // A deeper split can intersect a coarse cell near a fine window. Keep the
@@ -269,6 +284,9 @@ float unifiedOctreeRegion(ClipRayGrid grid, out float regionEnd)
     // The last cell along each axis has exactly the node's outward face.
     // Reuse the DDA arithmetic and its canonical LOD boundary handling.
     grid.cell = (cell & -size) - clipOrigin + max(grid.step, 0) * (size - 1);
+#if GPIS_TABULATED
+    grid.cell = min(grid.cell, clipCellCount(grid.level) - 1);
+#endif
     float3 faces = grid.nextFaces();
     regionEnd = min(grid.end, min(faces.x, min(faces.y, faces.z)));
     return node == 1u ? 1.f : (node == 2u ? -1.f : 0.f);
@@ -278,7 +296,7 @@ float unifiedOctreeRegion(ClipRayGrid grid, out float regionEnd)
 // evaluate its Hermite pieces. At a face the downstream cell owns the ray.
 int3 unifiedCellAfterJump(ClipRayGrid grid, float t)
 {
-    int lastCell = gField.clipResolution - 2;
+    int3 lastCell = clipCellCount(grid.level) - 1;
     float3 p = grid.p + (t - grid.begin) * grid.indexDir;
     int3 face = int3(round(p));
     grid.cell = face - max(grid.step, 0);
@@ -295,16 +313,16 @@ int3 unifiedCellAfterJump(ClipRayGrid grid, float t)
             cell[k] = face[k] - int(lower);
         }
     }
-    return clamp(cell, int3(0), int3(lastCell));
+    return clamp(cell, int3(0), lastCell);
 }
 
-bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tFar, uint seed,
+bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tFar, uint seed,
                           float spacing, float radiusInEll, float fieldBandSigma, bool conditioned, float3 birthGradient,
                           uint groupIndex, out float hitDistance, out float3 hitGradient, out float cloudWeight
 #if GPIS_BAKED_MATERIAL
                           , out SdfMaterialHit materialHit
 #endif
-                          )
+                          , int objectIndex)
 {
 #if GPIS_BAKED_MATERIAL
     materialHit = {};
@@ -326,11 +344,11 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
     // octree jumps and level changes, including the partial piece at birth.
     flight.phase = (float(latticeHash(seed ^ 0xb5297a4du) >> 9) + 0.5f) / 8388608.f;
 #endif
-    ClipRayGrid grid = beginClipRayGrid(origin, direction, 0.f, limit);
+    ClipRayGrid grid = beginClipRayGrid(origin, direction, 0.f, limit, objectIndex);
     bool positiveOnLeft = !conditioned;
     float orientation = 1.f;
     float t = 0.f;
-    bool useOctree = !GPIS_NATIVE_GRID && fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
+    bool useOctree = (GPIS_TABULATED != 0 || !GPIS_NATIVE_GRID) && fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
     float unknownEnd = 0.f;
     float birthEnd = conditioned ? 0.f : -1.f;
     float cachedT = -1.f;
@@ -355,7 +373,7 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                 positiveOnLeft = orientation * side > 0.f;
                 t = nodeEnd;
                 if (t >= limit) return false;
-                if (t >= grid.end) grid = beginClipRayGrid(origin, direction, t, limit);
+                if (t >= grid.end) grid = beginClipRayGrid(origin, direction, t, limit, objectIndex);
                 else grid.cell = unifiedCellAfterJump(grid, t);
             }
         }
@@ -382,7 +400,14 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                 float2 target = float2(-p.value.x, outgoingSlope - p.rayDerivative(grid.indexDir).x);
                 flight.birth = varyBirth(p.rayProfile(grid.indexDir), spacing, radiusInEll, 1.f, seed, target, flight.phase);
                 if (flight.birth.active)
-                    birthEnd = radiusInEll * (flight.birth.profile.ell + gField.octreeMaxLength) + spacing;
+                {
+#if GPIS_TABULATED
+                    float maxEll = gField.objectParams[objectIndex].z;
+#else
+                    float maxEll = gField.octreeMaxLength;
+#endif
+                    birthEnd = radiusInEll * (flight.birth.profile.ell + maxEll) + spacing;
+                }
                 left = float2(0.f, outgoingSlope);
                 orientation = outgoingSlope < 0.f ? -1.f : 1.f;
             }
@@ -464,6 +489,10 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                     materialHit.mean = h.value.x;
                     materialHit.meanGradient = float3(h.dx.x, h.dy.x, h.dz.x) / grid.voxelWidth;
                     materialHit.residualGradient = raw - materialHit.meanGradient;
+#if GPIS_TABULATED
+                    materialHit.objectIndex = objectIndex;
+                    materialHit.localEll = h.value.z;
+#endif
 #endif
                     hitDistance = tNear + at;
                     cloudWeight = saturate(h.value.w);
@@ -482,7 +511,7 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
             }
         }
         if (t >= limit) break;
-        if (t >= grid.end) grid = beginClipRayGrid(origin, direction, t, limit);
+        if (t >= grid.end) grid = beginClipRayGrid(origin, direction, t, limit, objectIndex);
         else
         {
             [unroll] for (int k = 0; k < 3; ++k)
@@ -490,4 +519,51 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
         }
     }
     return false;
+}
+
+bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tFar, uint seed,
+                          float spacing, float radiusInEll, float fieldBandSigma, bool conditioned, float3 birthGradient,
+                          uint groupIndex, out float hitDistance, out float3 hitGradient, out float cloudWeight
+#if GPIS_BAKED_MATERIAL
+                          , out SdfMaterialHit materialHit
+#endif
+                          )
+{
+#if GPIS_TABULATED
+    // These media have disjoint boxes. Clip and condition in each object's
+    // own ray frame, and restrict the next test to the nearest hit so far.
+    hitDistance = tFar;
+    cloudWeight = 0.f;
+    hitGradient = 0.f;
+    materialHit = {};
+    bool found = false;
+    [loop] for (int id = 0; id < int(gField.objectCount); ++id)
+    {
+        float4 layout = gField.clipLevels[id];
+        float3 upper = layout.xyz + layout.w * float3(gField.objectCells[id].xyz);
+        float2 span = float2(tNear, hitDistance);
+        if (!clipBox(origin, direction, layout.xyz, upper, span)) continue;
+        float distance, unused;
+        float3 gradient;
+        SdfMaterialHit candidate;
+        float localSpacing = spacing * gField.objectParams[id].x;
+        if (intersectUnifiedGrid(origin, direction, span.x, span.y, seed ^ (uint(id) * 0x915f77f5u),
+                                 localSpacing, radiusInEll, fieldBandSigma, conditioned, birthGradient, groupIndex,
+                                 distance, gradient, unused, candidate, id))
+        {
+            found = true;
+            hitGradient = gradient;
+            hitDistance = distance;
+            materialHit = candidate;
+        }
+    }
+    return found;
+#else
+    return intersectUnifiedGrid(origin, direction, tNear, tFar, seed, spacing, radiusInEll, fieldBandSigma,
+                                conditioned, birthGradient, groupIndex, hitDistance, hitGradient, cloudWeight
+#if GPIS_BAKED_MATERIAL
+                                , materialHit
+#endif
+                                , 0);
+#endif
 }

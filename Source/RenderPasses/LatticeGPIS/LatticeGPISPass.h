@@ -86,9 +86,12 @@ private:
         float amplitudeEnd = 0.0016f;
         float2 heightRange = {0.f, 0.6f};
         float latticeSpacingInEll = 0.5f;
+        uint32_t latticePairCapacity = 16; // Gaussian pairs per ray in the unified field shader.
         float kernelRadiusInEll = 3.f;
         float fieldBlendWidth = 0.04f;
         float fieldBandSigma = 0.f;
+        bool tabulatedOctree = true;
+        float tabulatedOctreeSigma = 3.f;
         bool randomLatticePhase = false; // Shift the one-dimensional lattice once per spatial clipmap flight.
         bool densityFirst = false;
         bool refineDensityRoots = false;

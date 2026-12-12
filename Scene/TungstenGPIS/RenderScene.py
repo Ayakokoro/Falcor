@@ -1,0 +1,89 @@
+"""Shared Mogwai and headless entry for the converted Tungsten GPIS scenes."""
+
+import argparse
+from pathlib import Path
+from runpy import run_path
+
+import falcor as f
+
+
+ROOT = Path(__file__).resolve().parents[2]
+make_graph = run_path(str(ROOT / "scripts" / "LatticeGPIS.py"))["render_graph_LatticeGPIS"]
+
+
+def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_albedo, ground_half_extent, pair_capacity=16):
+    name = folder.name
+    scene = folder / (name + ".pyscene")
+    asset = folder / (name + ".gpis")
+    # Keep the source aspect ratio. Frame size does not change the native volume.
+    scale = min(1.0, 320 / max(resolution))
+    preview_size = tuple(round(d * scale) for d in resolution)
+
+    def setup(graph, primary=False, **traversal):
+        if not asset.is_file():
+            raise FileNotFoundError(f"Missing {asset}. Run python Scene/TungstenGPIS/Bake.py --scene {name} from the Falcor root.")
+        traversal.setdefault("latticePairCapacity", pair_capacity)
+        # GPIS traces the fields from the binary. The .pyscene supplies the camera
+        # and HDR environment. Approximate the local emitters by one distant key.
+        return make_graph(
+            graph=graph, sdfFile=str(asset.resolve(strict=True)), sdfBSDF="ggx",
+            sdfUseSceneEnvMap=True, sdfSkyLighting=True, sdfSunEnabled=True,
+            sdfSunDirection=f.float3(*sun_direction), sdfSunIrradiance=f.float3(*sun_irradiance),
+            sdfSunSkyScale=1.0, sdfGroundEnabled=not primary,
+            sdfGroundAlbedo=f.float3(*ground_albedo), sdfGroundHalfExtent=ground_half_extent,
+            useRussianRoulette=True, russianRouletteStartBounce=3, sdfPrimaryAlbedo=primary,
+            **traversal,
+        )
+
+    if mogwai is not None:
+        mogwai.resizeFrameBuffer(*preview_size)
+        graph = setup(f.RenderGraph(name))
+        mogwai.addGraph(graph)
+        mogwai.setActiveGraph(graph)
+        mogwai.loadScene(str(scene))
+        return
+
+    import numpy as np
+
+    parser = argparse.ArgumentParser(description=f"Render {name} with LatticeGPISPass.")
+    parser.add_argument("--width", type=int, help="Preview width. Defaults to 320 pixels on the longer side.")
+    parser.add_argument("--height", type=int, help="Defaults to the width divided by the source aspect ratio.")
+    parser.add_argument("--samples", type=int, default=32, help="Samples per pixel.")
+    parser.add_argument("--primary", action="store_true", help="Show first-hit albedo and save linear coverage in alpha.")
+    parser.add_argument("--no-octree", action="store_true", help="Trace every cell without octree skipping.")
+    parser.add_argument("--pair-capacity", type=int, choices=(16, 32, 64), default=pair_capacity,
+                        help="Gaussian pairs cached per ray (scene default: %(default)s).")
+    parser.add_argument("--octree-sigma", type=float, help="Statistical half-band for octree skipping in local sigma.")
+    parser.add_argument("--output", type=Path, help="Output PNG file. Linear RGBA is saved next to it as NumPy data.")
+    args = parser.parse_args()
+    aspect = resolution[0] / resolution[1]
+    width = args.width if args.width is not None else (preview_size[0] if args.height is None else round(args.height * aspect))
+    height = args.height if args.height is not None else round(width / aspect)
+    if min(width, height, args.samples) < 1:
+        parser.error("Choose a positive width, height and sample count.")
+    stem = name + ("-primary" if args.primary else "")
+    output = args.output or ROOT / "build" / "TungstenGPIS" / (stem + ".png")
+    if output.suffix.lower() != ".png":
+        parser.error("Use a .png extension for --output.")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    device = f.Device(type=f.DeviceType.D3D12)
+    app = f.Testbed(width=width, height=height, create_window=False, device=device)
+    traversal = {"tabulatedOctree": not args.no_octree, "latticePairCapacity": args.pair_capacity}
+    if args.octree_sigma is not None:
+        traversal["tabulatedOctreeSigma"] = args.octree_sigma
+    graph = setup(app.create_render_graph(name), args.primary, **traversal)
+    graph.mark_output("Accumulate.output")
+    app.render_graph = graph
+    app.load_scene(scene)
+    app.scene.camera.aspectRatio = width / height
+    for _ in range(args.samples):
+        app.frame()
+    rgba = graph.get_output("Accumulate.output").to_numpy().reshape(height, width, 4)
+    if not np.isfinite(rgba).all():
+        raise RuntimeError(f"{name} produced non-finite pixel values.")
+    np.save(output.with_suffix(".npy"), rgba)
+    preview = graph.get_output("Filmic.dst").to_numpy().reshape(height, width, 4)
+    write_png = run_path(str(ROOT / "Scene" / "MountainCloud" / "RenderSunrise.py"))["write_png"]
+    write_png(output, preview)
+    print(f"{output} ({width} x {height}, {args.samples} spp)", flush=True)
+

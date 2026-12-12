@@ -1,0 +1,39 @@
+"""Open RenderGPIS.py to include the CoffeeMug implicit field."""
+import math
+
+# Tungsten measures azimuth from +X and Falcor measures it from -Z.
+# Convert the source rotation and map basis into Falcor XYZ angles.
+sky = EnvMap("christmas_photo_studio_07_1k.exr")
+sky.rotation = float3(-159.693566, -61.953236, 177.802601)
+sky.intensity = 0.8
+sceneBuilder.envMap = sky
+
+camera = Camera()
+camera.position = float3(0, 1.1, 3.3)
+camera.target = float3(0.1, 1.1, 0)
+camera.up = float3(0, 1, 0)
+camera.aspectRatio = 0.75
+camera.frameWidth = 36.0
+camera.focalLength = 18.0 / math.tan(math.radians(45/2))
+# Record the thin lens for Falcor passes that support depth of field.
+camera.focalDistance = 3.0
+camera.apertureRadius = 0.05
+sceneBuilder.addCamera(camera)
+
+# Background geometry and area emitters are available to native mesh passes.
+desk = StandardMaterial("Desk")
+desk.loadTexture(MaterialTextureSlot.BaseColor, "white-wood-textured-mobile-wallpaper.jpg")
+desk.roughness = 1.0
+sceneBuilder.addMeshInstance(
+    sceneBuilder.addNode("Desk", Transform(translation=float3(0, 0, 0))),
+    sceneBuilder.addTriangleMesh(TriangleMesh.createQuad(float2(20, 20)), desk),
+)
+
+key = StandardMaterial("Sphere light")
+key.emissiveColor = float3(1, 160/192, 120/192)
+key.emissiveFactor = 2 * 192 / (4 * math.pi**2 * 0.5**2)
+sceneBuilder.addMeshInstance(
+    sceneBuilder.addNode("Sphere light", Transform(translation=float3(0.1, 3.98, 0.1))),
+    sceneBuilder.addTriangleMesh(TriangleMesh.createSphere(0.5), key),
+)
+

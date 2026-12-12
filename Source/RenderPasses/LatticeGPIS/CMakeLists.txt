@@ -61,6 +61,10 @@ target_sources(LatticeGPISPass PRIVATE
     DensityGPIS.slang
     SdfField.h
     SdfField.cpp
+    TabulatedGPIS.h
+    TabulatedGPIS.cpp
+    TabulatedGPISFormat.h
+    ClassifyTabulatedGPIS.cs.slang
     BakeShaderball.cs.slang
 )
 

@@ -1,0 +1,55 @@
+"""Open RenderGPIS.py to include the Statue implicit field."""
+import math
+
+# Tungsten measures azimuth from +X and Falcor measures it from -Z.
+# Convert the source rotation and map basis into Falcor XYZ angles.
+sky = EnvMap("studio_small_08_4k.hdr")
+sky.rotation = float3(0, -22.7386, 0)
+sky.intensity = 0.5
+sceneBuilder.envMap = sky
+
+camera = Camera()
+camera.position = float3(0.65, 1.435066223, 4.5)
+camera.target = float3(0.45, 0.8, 0)
+camera.up = float3(0, 1, 0)
+camera.aspectRatio = 2.0
+camera.frameWidth = 36.0
+camera.focalLength = 18.0 / math.tan(math.radians(48/2))
+sceneBuilder.addCamera(camera)
+
+# Background geometry and area emitters are available to native mesh passes.
+for name, center, rot, size, albedo in (
+    ("Ceiling", (0, 2, 0), (180, 0, 0), (5.02, 2), (0.725, 0.71, 0.68)),
+    ("Back wall", (0, 1, -1), (90, 0, 0), (5.02, 2), (0.084642,)*3),
+    ("Left wall", (-2.51, 1, 0), (0, 0, -90), (2, 2), (0.084642,)*3),
+    ("Right wall", (2.51, 1, 0), (0, 0, 90), (2, 2), (0.084642,)*3),
+):
+    wall = StandardMaterial(name)
+    wall.roughness = 1.0
+    wall.baseColor = float4(*albedo, 1)
+    sceneBuilder.addMeshInstance(
+        sceneBuilder.addNode(name, Transform(translation=float3(*center), rotationEulerDeg=float3(*rot))),
+        sceneBuilder.addTriangleMesh(TriangleMesh.createQuad(float2(*size)), wall),
+    )
+
+tiles = []
+for value in (0.8, 0.2):
+    tile = StandardMaterial("Floor " + str(value))
+    tile.baseColor = float4(value, value, value, 1)
+    tile.roughness = 1.0
+    tiles.append(sceneBuilder.addTriangleMesh(TriangleMesh.createQuad(float2(0.502, 0.2)), tile))
+for i in range(10):
+    for j in range(10):
+        position = float3((i-4.5)*0.502, 0, (j-4.5)*0.2)
+        node = sceneBuilder.addNode(f"Tile {i} {j}", Transform(translation=position))
+        sceneBuilder.addMeshInstance(node, tiles[(i+j)%2])
+
+for x, rgb in ((-0.5, (600.66667, 200.0, 1500.0)), (0.5, (1500.0, 600.66667, 200.0))):
+    key = StandardMaterial("Sphere light " + str(x))
+    key.emissiveColor = float3(*(c/1500.0 for c in rgb))
+    key.emissiveFactor = 1500.0
+    sceneBuilder.addMeshInstance(
+        sceneBuilder.addNode(key.name, Transform(translation=float3(x, 0.599999, 4.5))),
+        sceneBuilder.addTriangleMesh(TriangleMesh.createSphere(0.1), key),
+    )
+

@@ -1,0 +1,47 @@
+"""Open RenderGPIS.py to include the ChessSet implicit field."""
+import math
+
+# Tungsten measures azimuth from +X and Falcor measures it from -Z.
+# Convert the source rotation and map basis into Falcor XYZ angles.
+sky = EnvMap("mosaic_tunnel_1k.exr")
+sky.rotation = float3(0, -22.7386, 0)
+sky.intensity = 3.0
+sceneBuilder.envMap = sky
+
+camera = Camera()
+camera.position = float3(-1.4, 2.35, 4.5)
+camera.target = float3(0.1, 0.45, 0)
+camera.up = float3(0, 1, 0)
+camera.aspectRatio = 2.0
+camera.frameWidth = 36.0
+camera.focalLength = 18.0 / math.tan(math.radians(25/2))
+sceneBuilder.addCamera(camera)
+
+# Background geometry and area emitters are available to native mesh passes.
+board = StandardMaterial("Chessboard")
+board.loadTexture(MaterialTextureSlot.BaseColor, "textures/chess_set_board_diff_1k.png")
+board.loadTexture(MaterialTextureSlot.Normal, "textures/chess_set_board_nor_gl_1k.png", False)
+board.metallic = 1.0
+board.roughness = 0.35
+board.doubleSided = True
+sceneBuilder.addMeshInstance(
+    sceneBuilder.addNode("Chessboard", Transform(translation=float3(0, 0.5, 0), scaling=3)),
+    sceneBuilder.addTriangleMesh(TriangleMesh.createFromFile("chess-set-bottom.obj", True), board),
+)
+
+desk = StandardMaterial("Desk")
+desk.loadTexture(MaterialTextureSlot.BaseColor, "rm187-nunny-110.jpg")
+desk.roughness = 1.0
+sceneBuilder.addMeshInstance(
+    sceneBuilder.addNode("Desk", Transform(translation=float3(0, 0.49, 0))),
+    sceneBuilder.addTriangleMesh(TriangleMesh.createQuad(float2(12, 12)), desk),
+)
+
+key = StandardMaterial("Quad light")
+key.emissiveColor = float3(1, 1, 1)
+key.emissiveFactor = 100.0 / (math.pi * 0.05**2)
+sceneBuilder.addMeshInstance(
+    sceneBuilder.addNode("Quad light", Transform(translation=float3(0, 5, 0), rotationEulerDeg=float3(180, 0, 0))),
+    sceneBuilder.addTriangleMesh(TriangleMesh.createQuad(float2(0.05, 0.05)), key),
+)
+

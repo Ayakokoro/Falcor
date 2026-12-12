@@ -129,13 +129,68 @@ void GPISOctree::buildMasks(Level& level, Brick& brick)
     brick.maskBand = mBand;
 }
 
-uint32_t GPISOctree::makeBranch(const uint32_t (&children)[8])
+uint32_t GPISOctree::makeBranch(std::vector<uint32_t>& nodes, const uint32_t (&children)[8])
 {
     if (children[0] <= 2 && std::all_of(children + 1, children + 8, [&](uint32_t v) { return v == children[0]; }))
         return children[0];
-    const uint32_t base = uint32_t(mNodes.size());
-    mNodes.insert(mNodes.end(), children, children + 8);
+    const uint32_t base = uint32_t(nodes.size());
+    nodes.insert(nodes.end(), children, children + 8);
     return base + 3;
+}
+
+int4 GPISOctree::appendGrid(int3 cells, const std::vector<uint32_t>& signs,
+                             std::vector<uint32_t>& nodes, std::vector<uint32_t>& entries)
+{
+    const int3 blocks = (cells + 7) / 8;
+    FALCOR_CHECK(signs.size() == size_t(blocks.x) * blocks.y * blocks.z, "Invalid GPIS octree brick count.");
+    int rootShift = 4;
+    while (any(cells > int3(1 << rootShift))) ++rootShift;
+
+    // Only visit the real rectangular extent of the virtual power-of-two
+    // cube. Missing octants can inherit child zero when coalescing leaves.
+    const auto build = [&](auto&& self, int3 p, int shift) -> uint32_t
+    {
+        uint32_t children[8] = {};
+        if (shift == 3)
+        {
+            const int3 b = p / 8;
+            uint32_t mask = signs[b.x + blocks.x * (b.y + blocks.y * b.z)];
+            for (int i = 0; i < 8; ++i) children[i] = (mask >> (2 * i)) & 3u;
+        }
+        else
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                const int3 q = p + (1 << (shift - 1)) * childOffset(i);
+                children[i] = any(q >= cells) ? children[0] : self(self, q, shift - 1);
+            }
+        }
+        return makeBranch(nodes, children);
+    };
+    const uint32_t root = build(build, int3(0), rootShift);
+    nodes.push_back(root);
+    FALCOR_CHECK(nodes.size() + 3 <= (std::numeric_limits<uint32_t>::max() >> 5), "GPIS octree exceeds packed entry range.");
+
+    // Cache the path down to 16-cell tiles. Descending to a 4-cell brick
+    // then takes at most two more reads, just as for a clipmap entry.
+    const int3 tiles = (cells + 15) / 16;
+    const int base = int(entries.size());
+    for (int z = 0; z < tiles.z; ++z)
+    for (int y = 0; y < tiles.y; ++y)
+    for (int x = 0; x < tiles.x; ++x)
+    {
+        uint32_t word = root;
+        int shift = rootShift;
+        while (word >= 3 && shift > 4)
+        {
+            --shift;
+            const int bit = shift - 4;
+            int child = ((x >> bit) & 1) | (((y >> bit) & 1) << 1) | (((z >> bit) & 1) << 2);
+            word = nodes[word - 3 + child];
+        }
+        entries.push_back((word << 5) | uint32_t(shift));
+    }
+    return int4(tiles, base);
 }
 
 uint32_t GPISOctree::maskNode(const Brick& brick, int bit, int cellCount)
@@ -147,7 +202,7 @@ uint32_t GPISOctree::maskNode(const Brick& brick, int bit, int cellCount)
     uint32_t children[8];
     const int childCount = cellCount / 8;
     for (int i = 0; i < 8; ++i) children[i] = maskNode(brick, bit + i * childCount, childCount);
-    return makeBranch(children);
+    return makeBranch(mNodes, children);
 }
 
 uint32_t GPISOctree::brickNode(int index, int3 node, int size)
@@ -186,7 +241,7 @@ uint32_t GPISOctree::buildNode(int3 p, int side, int firstLevel)
         uint32_t children[8];
         for (int child = 0; child < 8; ++child)
             children[child] = buildNode(p + half * childOffset(child), half, i);
-        return makeBranch(children);
+        return makeBranch(mNodes, children);
     }
     return 0;
 }

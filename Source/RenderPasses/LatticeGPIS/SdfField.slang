@@ -1,3 +1,6 @@
+#ifndef GPIS_TABULATED
+#define GPIS_TABULATED 0
+#endif
 #ifndef GPIS_MESH_CLIPMAP
 #define GPIS_MESH_CLIPMAP 0
 #endif
@@ -70,6 +73,14 @@ struct SdfField
     // (0,0,0) maps to the ring offset, so moving a window reuses old nodes.
     Texture3D<ClipNodeValue> clipValues;
 #if GPIS_NATIVE_GRID
+#if GPIS_TABULATED
+    uint objectCount;
+    float groundY;
+    int4 objectCells[2], sigmaMask[2], ellMask[2];
+    int4 objectTiles[2]; // 16-cell octree cache dimensions and base index per object
+    float4 objectColor[2], objectParams[2];
+    Texture3D<float> mean0, sigma0, ell0, mean1, sigma1, ell1;
+#endif
     int3 mountainCells;
     Texture3D<float> mountainMean, mountainSigma, mountainEll;
     float2 mountainParameters;
@@ -172,9 +183,11 @@ float spatialRayLength(int3 node, float3 direction)
 }
 #endif
 
-int3 clipCellCount()
+int3 clipCellCount(int level = 0)
 {
-#if GPIS_NATIVE_GRID
+#if GPIS_TABULATED
+    return gField.objectCells[level].xyz;
+#elif GPIS_NATIVE_GRID
     return gField.mountainCells;
 #else
     return int3(gField.clipResolution - 1);
@@ -183,7 +196,13 @@ int3 clipCellCount()
 
 ClipNodeValue clipNode(int level, int3 node)
 {
-#if GPIS_NATIVE_GRID
+#if GPIS_TABULATED
+    int3 s = node & gField.sigmaMask[level].xyz;
+    int3 l = node & gField.ellMask[level].xyz;
+    float3 values = level == 0 ? float3(gField.mean0[node], gField.sigma0[s], gField.ell0[l])
+                               : float3(gField.mean1[node], gField.sigma1[s], gField.ell1[l]);
+    return float4(values, 0.f);
+#elif GPIS_NATIVE_GRID
     float mean = gField.mountainMean.Load(int4(node, 0));
     float2 parameters = gField.mountainParameters;
     if (gField.mountainFitted != 0u)
@@ -259,8 +278,96 @@ struct SdfMaterialHit
     float mean;
     float3 meanGradient; // World derivative of the rendered mean before normalization.
     float3 residualGradient;
+#if GPIS_TABULATED
+    int objectIndex;
+    float localEll;
+#endif
 };
 
+#if GPIS_TABULATED
+// Adapted from Tungsten's SdfFunctions.cpp and GPFunctions.cpp, for the two
+// statue materials. Evaluate at the world-space hit, independent of the noise lattice.
+// Copyright (c) 2014 Benedikt Bitterli <benedikt.bitterli (at) gmail (dot) com>
+//
+// This software is provided 'as-is', without any express or implied warranty.
+// In no event will the authors be held liable for any damages arising from
+// the use of this software.
+//
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute
+// it freely, subject to the following restrictions:
+//
+//    1. The origin of this software must not be misrepresented; you
+//       must not claim that you wrote the original software. If you
+//       use this software in a product, an acknowledgment in the
+//       product documentation would be appreciated but is not required.
+//    2. Altered source versions must be plainly marked as such, and
+//       must not be misrepresented as being the original software.
+//    3. This notice may not be removed or altered from any source
+//       distribution.
+float statueSurflet(float3 cell, float3 offset)
+{
+    float j = 4096.f * sin(dot(cell, float3(17.f, 59.4f, 15.f)));
+    float3 gradient = frac(j * float3(64.f, 8.f, 512.f)) - .5f;
+    float w = max(0.f, .6f - dot(offset, offset));
+    return w * w * w * w * dot(gradient, offset);
+}
+
+float statueSimplex(float3 p)
+{
+    float3 cell = floor(p + dot(p, float3(.3333333f)));
+    float3 d = p - cell + dot(cell, float3(.1666667f));
+    float3 order = step(d.yzx, d);
+    float3 a = order * (1.f - order.zxy);
+    float3 b = 1.f - order.zxy * (1.f - order);
+    return 52.f * (statueSurflet(cell, d) +
+                   statueSurflet(cell + a, d - a + .1666667f) +
+                   statueSurflet(cell + b, d - b + .3333334f) +
+                   statueSurflet(cell + 1.f, d - .4999999f));
+}
+
+float statueFbm(float3 p)
+{
+    p *= 5.f;
+    float sum = statueSimplex(p);
+    float gain = .65f;
+    p *= .5f;
+    [loop] for (int octave = 0; octave < 10; ++octave)
+    {
+        sum += gain * statueSimplex(p);
+        p *= 2.1042f;
+        gain *= .65f;
+    }
+    return .5f + .25f * sum;
+}
+
+float3 sdfHitAlbedo(SdfMaterialHit hit, bool useParameters, uint flightSeed, inout float2 rm)
+{
+    int id = hit.objectIndex;
+    int material = gField.objectCells[id].w;
+    float4 tint = gField.objectColor[id];
+    if (useParameters) rm = float2(tint.w, gField.objectParams[id].y);
+    // The original cup uses two mirror phases separated by the same variance
+    // threshold as its two length scales. Classify the interpolated length.
+    if (material == 1 && hit.localEll >= .5f * (gField.objectParams[id].x + gField.objectParams[id].z))
+        return float3(1.f);
+    float4 layout = gField.clipLevels[id];
+    float3 world = layout.xyz + hit.indexPoint * layout.w;
+    if (material == 2)
+    {
+        float3 p = .3f * world;
+        float a = statueFbm(p + statueFbm(p + statueFbm(p)));
+        return saturate(.2f * (sqrt(max(0.f, 1.2f * a) * float3(1.9f, .7f, .25f)) - .35f));
+    }
+    if (material == 3)
+    {
+        float3 p = 2.f * world;
+        float a = statueFbm(p + .4f * statueFbm(.1f * p)) + .1f * statueFbm(25.f * p);
+        return tint.rgb * lerp(float3(.278f, .212f, .141f), float3(1.f), smoothstep(.4f, .6f, a));
+    }
+    return tint.rgb;
+}
+#else
 struct SdfMaterial
 {
     StructuredBuffer<uint4> entries;
@@ -388,4 +495,5 @@ float3 sdfHitAlbedo(SdfMaterialHit hit, bool coupled, uint flightSeed, inout flo
     if (hasMaps) rm = 1.f / (1.f + exp(-clamp(uRM, -80.f, 80.f)));
     return 1.f / (1.f + exp(-clamp(u, -80.f, 80.f)));
 }
+#endif
 #endif

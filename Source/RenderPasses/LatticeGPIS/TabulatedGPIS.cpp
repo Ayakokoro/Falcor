@@ -1,0 +1,244 @@
+#include "TabulatedGPIS.h"
+#include "GPISOctree.h"
+#include <blosc.h>
+#include <slang-gfx.h>
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <type_traits>
+#include <vector>
+
+using namespace Falcor;
+
+namespace
+{
+using namespace TabulatedFormat;
+
+void readExact(std::ifstream& input, void* dest, size_t bytes)
+{
+    FALCOR_CHECK(input.read(static_cast<char*>(dest), std::streamsize(bytes)), "Truncated tabulated GPIS file.");
+}
+
+AABB validateObject(const ObjectHeader& h, uint32_t maxDim)
+{
+    float3 origin(h.origin[0], h.origin[1], h.origin[2]);
+    float3 end;
+    FALCOR_CHECK(std::isfinite(h.voxelWidth) && h.voxelWidth > 0.f && h.minEll > 0.f &&
+                 h.maxEll >= h.minEll && std::isfinite(h.maxEll), "Invalid tabulated GPIS voxel width or kernel bounds.");
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        uint32_t n = h.size[0][axis];
+        FALCOR_CHECK(n >= 2 && n <= maxDim, "Invalid tabulated GPIS mean dimension {} on axis {}.", n, axis);
+        for (int grid = 1; grid < 3; ++grid)
+            FALCOR_CHECK(h.size[grid][axis] == n || h.size[grid][axis] == 1,
+                         "Tabulated GPIS parameter grid {} is incompatible on axis {}.", grid, axis);
+        end[axis] = origin[axis] + float(n - 1) * h.voxelWidth;
+        FALCOR_CHECK(std::isfinite(origin[axis]) && std::isfinite(end[axis]) && end[axis] > origin[axis],
+                     "Invalid tabulated GPIS world bounds on axis {}.", axis);
+        FALCOR_CHECK(h.color[axis] >= 0.f && h.color[axis] <= 1.f, "Invalid tabulated GPIS color.");
+    }
+    FALCOR_CHECK(h.material <= 3 && h.roughness >= 0.f && h.roughness <= 1.f && h.metallic >= 0.f && h.metallic <= 1.f,
+                 "Invalid tabulated GPIS material.");
+    return AABB(origin, end);
+}
+
+// A regular updateSubresourceData() uses the current frame's transient heap.
+// Keep uploads in a private heap so staging storage can be recycled after each
+// slab, without advancing the render graph's frame or resetting its resources.
+class SlabUploader
+{
+public:
+    explicit SlabUploader(Device* device) : mpDevice(device)
+    {
+        gfx::ITransientResourceHeap::Desc desc = {};
+        desc.flags = gfx::ITransientResourceHeap::Flags::AllowResizing;
+        desc.constantBufferSize = 65536;
+        desc.samplerDescriptorCount = 16;
+        desc.srvDescriptorCount = desc.uavDescriptorCount = desc.constantBufferDescriptorCount = 16;
+        FALCOR_CHECK(SLANG_SUCCEEDED(device->getGfxDevice()->createTransientResourceHeap(desc, mpHeap.writeRef())) &&
+                     SLANG_SUCCEEDED(mpHeap->synchronizeAndReset()),
+                     "Could not allocate the GPIS texture upload heap.");
+    }
+
+    template<typename T>
+    ref<Texture> readGrid(std::ifstream& input, const ObjectHeader& header, int channel)
+    {
+        const uint32_t* size = header.size[channel];
+        const size_t slice = size_t(size[0]) * size[1];
+        const size_t slab = slice * std::min(kSlabDepth, size[2]);
+        FALCOR_CHECK(slab <= BLOSC_MAX_BUFFERSIZE / sizeof(T), "Tabulated GPIS slab exceeds the Blosc limit.");
+        const auto format = channel == 0 ? ResourceFormat::R16Float : ResourceFormat::R32Float;
+        auto texture = mpDevice->createTexture3D(size[0], size[1], size[2], format, 1, nullptr, ResourceBindFlags::ShaderResource);
+        auto context = mpDevice->getRenderContext();
+        context->resourceBarrier(texture.get(), Resource::State::CopyDest);
+        context->submit();
+
+        std::vector<T> samples(slab);
+        for (uint32_t z = 0; z < size[2]; z += kSlabDepth)
+        {
+            const uint32_t depth = std::min(kSlabDepth, size[2] - z);
+            const size_t count = slice * depth;
+            const size_t bytes = count * sizeof(T);
+            uint32_t packedBytes;
+            readExact(input, &packedBytes, sizeof(packedBytes));
+            FALCOR_CHECK(packedBytes >= BLOSC_MIN_HEADER_LENGTH && packedBytes <= bytes + BLOSC_MAX_OVERHEAD,
+                         "Invalid GPIS slab size in grid {} at z={}.", channel, z);
+            mPacked.resize(packedBytes);
+            readExact(input, mPacked.data(), packedBytes);
+            size_t decodedBytes = 0;
+            FALCOR_CHECK(blosc_cbuffer_validate(mPacked.data(), packedBytes, &decodedBytes) == 0 && decodedBytes == bytes,
+                         "Invalid GPIS Blosc frame in grid {} at z={}.", channel, z);
+            FALCOR_CHECK(blosc_decompress_ctx(mPacked.data(), samples.data(), bytes, 4) == int(bytes),
+                         "Cannot decode GPIS grid {} at z={}.", channel, z);
+            const auto valid = [&](T x)
+            {
+                if constexpr (std::is_same_v<T, uint16_t>) return (x & 0x7c00u) != 0x7c00u; // finite FP16
+                else return channel == 1 ? x >= 0.f && std::isfinite(x) : x >= header.minEll && x <= header.maxEll;
+            };
+            FALCOR_CHECK(std::all_of(samples.data(), samples.data() + count, valid),
+                         "Invalid tabulated GPIS samples in grid {} at z={}.", channel, z);
+            upload(texture.get(), samples.data(), size, z, depth, sizeof(T));
+        }
+        return texture;
+    }
+
+private:
+    void upload(Texture* texture, const void* data, const uint32_t* size, uint32_t z, uint32_t depth, size_t texelBytes)
+    {
+        auto commands = mpHeap->createCommandBuffer();
+        FALCOR_CHECK(commands, "Could not create GPIS upload command buffer.");
+        auto encoder = commands->encodeResourceCommands();
+        gfx::SubresourceRange range = {};
+        range.mipLevelCount = range.layerCount = 1;
+        gfx::ITextureResource::SubresourceData src = {data, texelBytes * size[0], texelBytes * size[0] * size[1]};
+        encoder->uploadTextureData(texture->getGfxTextureResource(), range, {0, 0, int(z)},
+                                   {int(size[0]), int(size[1]), int(depth)}, &src, 1);
+        encoder->endEncoding();
+        commands->close();
+        mpDevice->getGfxCommandQueue()->executeCommandBuffer(commands.get());
+        FALCOR_CHECK(SLANG_SUCCEEDED(mpHeap->finish()) && SLANG_SUCCEEDED(mpHeap->synchronizeAndReset()),
+                     "Could not complete GPIS texture upload.");
+    }
+
+    Device* mpDevice;
+    Slang::ComPtr<gfx::ITransientResourceHeap> mpHeap;
+    std::vector<uint8_t> mPacked;
+};
+
+int4 axisMask(const uint32_t* size)
+{
+    return int4(size[0] == 1 ? 0 : -1, size[1] == 1 ? 0 : -1, size[2] == 1 ? 0 : -1, 0);
+}
+}
+
+TabulatedGPIS::TabulatedGPIS(ref<Device> device, const std::filesystem::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    FALCOR_CHECK(input, "Cannot open tabulated GPIS '{}'.", path);
+    readExact(input, &mHeader, sizeof(mHeader));
+    FALCOR_CHECK(mHeader.magic == TabulatedFormat::kMagic && mHeader.objectCount >= 1 && mHeader.objectCount <= 2 &&
+                 std::isfinite(mHeader.groundY), "Invalid tabulated GPIS header in '{}'.", path);
+
+    SlabUploader uploader(device.get());
+    const uint32_t maxDim = device->getGfxDevice()->getDeviceInfo().limits.maxTextureDimension3D;
+    for (uint32_t i = 0; i < mHeader.objectCount; ++i)
+    {
+        auto& object = mObjects[i];
+        auto& h = object.header;
+        readExact(input, &h, sizeof(h));
+        mBounds.include(validateObject(h, maxDim));
+        mMaxEll = std::max(mMaxEll, h.maxEll);
+        object.mean = uploader.readGrid<uint16_t>(input, h, 0);
+        object.sigma = uploader.readGrid<float>(input, h, 1);
+        object.ell = uploader.readGrid<float>(input, h, 2);
+    }
+    FALCOR_CHECK(input.peek() == std::char_traits<char>::eof() && !input.bad(), "Unexpected trailing data in '{}'.", path);
+}
+
+void TabulatedGPIS::validateLattice(float spacingInEll, float radiusInEll) const
+{
+    FALCOR_CHECK(spacingInEll > 0.f && radiusInEll > spacingInEll, "Invalid tabulated field noise spacing or support.");
+    for (uint32_t i = 0; i < mHeader.objectCount; ++i)
+    {
+        const auto& h = mObjects[i].header;
+        const auto* n = h.size[0];
+        const double reach = std::hypot(double(n[0]-1), double(n[1]-1), double(n[2]-1)) * h.voxelWidth +
+                             double(radiusInEll) * h.maxEll;
+        const float spacing = spacingInEll * h.minEll;
+        FALCOR_CHECK(spacing > 0.f && std::isfinite(spacing) && reach / spacing < 8388608.,
+                     "Tabulated GPIS object {} exceeds float lattice index precision.", i);
+    }
+}
+
+void TabulatedGPIS::prepareOctree(ref<Device> device, float band)
+{
+    if (band == mOctreeBand) return;
+    // Reduce the resident, quantized textures first. Even for Dragon only
+    // one uint per 8^3 cells needs to be read back for sparse packing.
+    auto pass = ComputePass::create(device, "RenderPasses/LatticeGPIS/ClassifyTabulatedGPIS.cs.slang");
+    auto context = device->getRenderContext();
+    std::vector<uint32_t> nodes, entries;
+    int4 tiles[2] = {};
+    for (uint32_t i = 0; i < mHeader.objectCount; ++i)
+    {
+        const auto& object = mObjects[i];
+        const auto* n = object.header.size[0];
+        const uint3 cells = uint3(n[0], n[1], n[2]) - 1u;
+        const uint3 blocks = (cells + 7u) / 8u;
+        auto signs = device->createStructuredBuffer(sizeof(uint32_t), blocks.x * blocks.y * blocks.z,
+                                                    ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource);
+        auto vars = pass->getRootVar();
+        vars["gMean"] = object.mean;
+        vars["gSigma"] = object.sigma;
+        vars["gSigmaMask"] = axisMask(object.header.size[1]);
+        vars["gCells"] = cells;
+        vars["gBlockCount"] = blocks;
+        vars["gBand"] = band;
+        vars["gSigns"] = signs;
+        pass->execute(context, blocks * 5u);
+        tiles[i] = GPISOctree::appendGrid(int3(cells), signs->getElements<uint32_t>(), nodes, entries);
+    }
+    auto upload = [&](const std::vector<uint32_t>& data)
+    {
+        return device->createStructuredBuffer(sizeof(uint32_t), uint32_t(data.size()), ResourceBindFlags::ShaderResource,
+                                              MemoryType::DeviceLocal, data.data());
+    };
+    auto newNodes = upload(nodes);
+    auto newEntries = upload(entries);
+    mpNodes = std::move(newNodes);
+    mpEntries = std::move(newEntries);
+    std::copy_n(tiles, mHeader.objectCount, mTiles);
+    mOctreeBand = band;
+    logInfo("Tabulated GPIS octree: {} objects, {} nodes, {} entries, {} sigma.", mHeader.objectCount, nodes.size(), entries.size(), band);
+}
+
+void TabulatedGPIS::bind(const ShaderVar& field) const
+{
+    field["boundsMin"] = mBounds.minPoint;
+    field["boundsMax"] = mBounds.maxPoint;
+    field["objectCount"] = mHeader.objectCount;
+    field["groundY"] = mHeader.groundY;
+    field["octreeMaxLength"] = mMaxEll;
+    field["clipCount"] = 1;
+    field["clipFirstLevel"] = 0;
+    field["clipResolution"] = 0;
+    field["octreeNodeCount"] = octreeNodeCount();
+    field["octreeNodes"] = mpNodes;
+    field["octreeEntries"] = mpEntries;
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        const auto& object = mObjects[i < mHeader.objectCount ? i : 0];
+        const auto& h = object.header;
+        const auto* n = h.size[0];
+        field["clipLevels"][i] = float4(h.origin[0], h.origin[1], h.origin[2], h.voxelWidth);
+        field["objectCells"][i] = int4(int(n[0]) - 1, int(n[1]) - 1, int(n[2]) - 1, int(h.material));
+        field["objectTiles"][i] = mTiles[i];
+        field["sigmaMask"][i] = axisMask(h.size[1]);
+        field["ellMask"][i] = axisMask(h.size[2]);
+        field["objectColor"][i] = float4(h.color[0], h.color[1], h.color[2], h.roughness);
+        field["objectParams"][i] = float4(h.minEll, h.metallic, h.maxEll, 0.f);
+        field[i == 0 ? "mean0" : "mean1"] = object.mean;
+        field[i == 0 ? "sigma0" : "sigma1"] = object.sigma;
+        field[i == 0 ? "ell0" : "ell1"] = object.ell;
+    }
+}
