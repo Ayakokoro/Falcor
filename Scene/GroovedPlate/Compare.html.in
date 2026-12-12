@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>V 形槽板 · GPIS 材质过滤</title>
+<style>
+*{box-sizing:border-box}
+body{background:#141519;color:#f2f3f6;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;margin:0}
+main{max-width:1240px;margin:0 auto;padding:24px 2.5% 40px}
+h1,h2{font-weight:550;line-height:1.35;margin:0 0 10px}
+h1{font-size:clamp(23px,3vw,34px)}h2{font-size:20px;margin-top:24px}
+p,small{color:#bdbfca;margin:8px 0 16px}
+figure{margin:0;min-width:0}
+a{color:#d3bcff}
+img{width:100%;aspect-ratio:1.6;display:block;background:black;border-radius:5px}
+figcaption{margin:6px 0;font-weight:500}
+.strip{display:grid;gap:12px;grid-template-columns:repeat(3,minmax(0,1fr))}
+#panels img,#single img{image-rendering:pixelated}
+nav{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0}
+button{font:inherit;padding:6px 12px;color:#eef;background:#202127;border:1px solid #454651;border-radius:6px;cursor:pointer}
+button[aria-pressed="true"]{background:#d6c4ff;color:#231a38;border-color:#d6c4ff}
+.bar{height:6px;background:#3174ff;border-radius:6px;margin:12px 0 5px;overflow:hidden}
+.bar b{display:block;height:100%;background:#ff4e58}
+.numbers{font-variant-numeric:tabular-nums;font-size:14px}
+@media(max-width:800px){#panels{grid-template-columns:repeat(2,minmax(0,1fr))}.numbers{font-size:12px}}
+@media(max-width:520px){.strip{grid-template-columns:1fr}.strip figure{margin-bottom:6px}}
+</style>
+<main>
+<h1>V 形槽板 · 蓝色左坡与红色右坡</h1>
+<p>50 道槽沿 Z 轴贯穿板面。点击任意图片可查看原始尺寸。</p>
+<div class="strip">
+<figure><a href="plate-pt.png"><img src="plate-pt.png" alt="三角网格槽板"></a><figcaption>整体 · 路径追踪</figcaption></figure>
+<figure><a href="profile-pt.png"><img src="profile-pt.png" alt="V 形剖面"></a><figcaption>槽口 · 路径追踪</figcaption></figure>
+<figure><a href="top-resolved.png"><img src="top-resolved.png" alt="高分辨率条纹"></a><figcaption>俯视反照率 · 1024 × 640</figcaption></figure>
+</div>
+<h2>低分辨率首碰反照率</h2>
+<nav>
+<button data-view="left">从左看</button>
+<button data-view="top">正上方</button>
+<button data-view="right">从右看</button>
+</nav>
+<p id="caption"></p>
+<div id="panels" class="strip"></div>
+<p id="note"></p>
+<p>第二排使用同一套耦合材质。左图采用原标量核，中图保留原振幅并拟合梯度协方差，右图再用表面残差拟合振幅。所有场的采样间距均为该资产最短相关长度的一半。</p>
+<h2>左右视角的红色分量差</h2>
+<div id="contrast" class="strip"></div>
+<p>用左视减去右视。原网格两侧坡面的可见比例随视角变化，差值约为 0.5。始终输出紫色的平均材质差值为零。</p>
+<h2>俯视时的单次采样</h2>
+<div id="single" class="strip"></div>
+<p>标准差按中央 18 × 10 个像素所有命中的红、蓝通道之差计算。粗平均材质直接输出紫色。耦合材质随同一次求交的残差及梯度变化，累积后也接近紫色。</p>
+<p>像素值在线性 RGB 中求平均，然后转成 sRGB 显示。所有低分辨率图片使用最近邻放大。<a href="metrics.json">查看测量数据</a></p>
+</main>
+<script>
+const report=__REPORT__;
+const labels={mesh:"原始三角网格",fine:"313³ 细场",mean:"27³ · 平均材质",acf:"27³ · 标量 ACF",gradient:"27³ · 固定 σ，拟合 Q",coupled:"27³ · 表面拟合 σ 和 Q"};
+const buttons=document.querySelectorAll("button");
+function panel(file,label,body){
+  return '<figure><figcaption>'+label+'</figcaption><a href="'+file+'.png"><img alt="'+label+'" src="'+file+'.png"></a>'+body+'</figure>';
+}
+function show(view){
+  for(const button of buttons)button.setAttribute("aria-pressed",button.dataset.view===view);
+  document.getElementById("caption").textContent="32 × 20 · "+report.spp+" spp · 下方为中央区域的平均线性反照率分量，绿色接近零。";
+  document.getElementById("panels").innerHTML=Object.entries(report.views[view]).map(([k,d])=>{
+    const [r,g,b]=d.mean_rgb;
+    return panel(view+'-'+k,labels[k],'<div class="bar"><b style="width:'+100*r/(r+b)+'%"></b></div><div class="numbers">红 '+r.toFixed(4)+'　蓝 '+b.toFixed(4)+'　MAE '+d.rgb_mae.toFixed(4)+'</div>');
+  }).join("");
+  document.getElementById("note").textContent=view==="top"?
+    "正上方每个像素宽约 0.08，覆盖两道槽。左右坡的投影面积接近 1∶1，平均材质和耦合材质都能产生紫色。" :
+    "相机偏离竖直方向约 26.6°。此时"+(view==="left"?"红色右坡":"蓝色左坡")+"的可见投影约占 75%。MAE 为相对原网格的逐像素线性 RGB 平均绝对误差。";
+}
+for(const button of buttons)button.onclick=()=>show(button.dataset.view);
+const contrast=report.red_view_contrast;
+document.getElementById("contrast").innerHTML=["acf","gradient","coupled"].map(k=>{
+  const percent=100*contrast[k]/contrast.mesh;
+  return '<div>'+labels[k]+'<div class="bar" style="background:#393943"><b style="width:'+Math.max(0,Math.min(100,percent))+'%"></b></div><span class="numbers">'+contrast[k].toFixed(4)+'　原网格的 '+percent.toFixed(1)+'%</span></div>';
+}).join("");
+document.getElementById("single").innerHTML=["acf","gradient","coupled"].map(k=>panel(k+"-single",labels[k],
+  "<small>红蓝差值的标准差 "+report.views.top[k].hit_r_minus_b_std.toFixed(4)+"</small>")).join("");
+show("left");
+</script>
+</html>

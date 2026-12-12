@@ -32,9 +32,12 @@ add_library(GPISDensityStorage STATIC
     UnifiedGPISField.h
     SdfField.slang
     GPISCameraRay.slang
+    MeshSurfaceUV.slang
+    SunriseLighting.slang
     LatticeNoise.slang
     Intersection.slang
     UnifiedGPIS.slang
+    DensityFirst.slang
     DensityLighting.slang
 )
 set_target_properties(GPISDensityStorage PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -55,7 +58,6 @@ target_sources(LatticeGPISPass PRIVATE
     ClipmapVoxelView.slang
     CloudGPIS.slang
     DensityGPIS.slang
-    MeshSurfaceUV.slang
     SdfField.h
     SdfField.cpp
     BakeShaderball.cs.slang

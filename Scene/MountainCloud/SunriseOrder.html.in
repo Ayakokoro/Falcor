@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>云海 · 密度插值顺序</title>
+<style>
+  :root {color-scheme:dark; background:#10131a; color:#f4f2ee; font:16px/1.6 system-ui,sans-serif}
+  body {max-width:1480px; margin:3vh auto; padding:0 3vw}
+  h1 {font-size:clamp(1.35rem,2.5vw,2.1rem); margin:.3rem 0}
+  p,footer {color:#b4bbc8; font-size:.91rem}
+  header,nav {display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.8rem}
+  select {font:inherit; padding:.35rem; border:1px solid #465064; border-radius:.4rem; background:#202530}
+  section {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; margin:1rem 0}
+  figure {margin:0}
+  figcaption {margin:.4rem 0; font-weight:600; font-size:1.06rem}
+  .frame {position:relative; overflow:hidden; aspect-ratio:16/9; background:#242a38}
+  img {position:absolute; display:block; width:100%; top:0; left:0}
+  .crop img {width:400%; left:-131.25%; top:-238.8889%; image-rendering:pixelated}
+  a, b {color:#f5c58f}
+  output {font-variant-numeric:tabular-nums; font-size:.93rem}
+  footer {border-top:1px solid #414653; margin:1.2rem 0; padding-top:1rem; font-size:.8rem}
+  @media(max-width:780px){section{grid-template-columns:1fr}}
+</style>
+<main>
+  <header><h1>云海 · 密度插值顺序</h1>
+    <nav>
+      <label>输入 <select id="density"><option value="unfiltered">未预过滤</option><option value="filtered">预过滤 σ = 0.0315</option></select></label>
+      <label>测量区域 <select id="roi"><option value="stripes">主峰右下竖纹区</option><option value="bank">前景云海</option><option value="frame">全画面</option></select></label>
+      <label><input type="checkbox" id="zoom"> 放大云边</label>
+      <label><input type="checkbox" id="refine"> 右下切换到 E · 复核交点</label>
+    </nav>
+  </header>
+  <p id="params"></p>
+  <section>
+    <figure id="A"><figcaption><b>A</b>　PT · 原始 VDB 网格</figcaption></figure>
+    <figure id="B"><figcaption><b>B</b>　PT · Clipmap 粗密度</figcaption></figure>
+    <figure id="C"><figcaption><b>C</b>　GPIS · 先转换，再插值参数</figcaption></figure>
+    <figure id="D"><figcaption><b>D</b>　GPIS · 先插值密度，再转换</figcaption></figure>
+  </section>
+  <p>数据来自色调映射前的线性图像。列差误差衡量相邻列平均亮度的变化与 B 的差距。高频误差先减去 9×9 邻域平均亮度，再与 B 比较。两者都用均方根误差表示，都会受真实云边和噪声影响。测量区域只控制统计值，放大窗口固定在同一处云边。</p>
+  <p id="effect"></p>
+  <p id="comparison"></p>
+  <p>A 和 B 直接求山体三角形交点，云使用各向同性多次散射。B 至 E 共用相同的三层 129³ 采样布局。GPIS 均采用固定相位、三次 Hermite 求交和漫反射着色，关闭三倍标准差跳过。D 在插值之后执行云密度到均值的非线性转换及山云混合。E 在 D 的基础上复核候选交点，残差过大时细分再求交。</p>
+  <footer>Cloud data adapted from the <a href="https://media.disneyanimation.com/uploads/production/data_set_asset/1/asset/Cloud_Readme.pdf">Walt Disney Animation Studios Cloud Data Set</a>, © 2017 Disney Enterprises, Inc.
+    Scaled, rotated, composited and optionally filtered. Original and adapted cloud data under
+    <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>. Photo reference by <a href="https://coclouds.com/436/cumulus/2012-07-26/">Kevin Udy</a>.</footer>
+</main>
+<script>
+const report = __REPORT__;
+const images = __IMAGES__;
+const get = id => document.getElementById(id);
+const modes = ['A','B','C','D'];
+get('params').textContent = '512 × 288　/　每像素 ' + report.samples + ' 次采样　/　相同的相机、日光、天空和曝光';
+for (const mode of modes) {
+  const figure = get(mode);
+  figure.insertAdjacentHTML('beforeend','<div class="frame"><img alt="' + figure.textContent + '"></div><output></output>');
+}
+function update() {
+  const variant = get('density').value;
+  const rows = report[variant][get('roi').value];
+  const last = get('refine').checked ? 'E' : 'D';
+  get('D').querySelector('figcaption').innerHTML = last === 'E'
+    ? '<b>E</b>　GPIS · 先插值密度，再转换，复核交点'
+    : '<b>D</b>　GPIS · 先插值密度，再转换';
+  document.querySelector('section').classList.toggle('crop', get('zoom').checked);
+  for (const mode of modes) {
+    const actual = mode === 'D' ? last : mode;
+    const fig = get(mode), row = rows[actual];
+    fig.querySelector('img').src = images[(variant === 'filtered' ? '' : 'raw-') + actual];
+    fig.querySelector('img').alt = fig.querySelector('figcaption').textContent;
+    let values = ['亮度 ' + row.mean_y.toFixed(4)];
+    if (row.vs_A) values.push('对 A 的 RMSE ' + row.vs_A.rgb_rmse.toFixed(5));
+    if (row.vs_B) values.push('对 B 的 RMSE ' + row.vs_B.rgb_rmse.toFixed(5), '列差误差 ' + row.vs_B.column_error.toFixed(5),
+                              '高频误差 ' + row.vs_B.highpass_rmse.toFixed(5));
+    fig.querySelector('output').textContent = values.join('　');
+  }
+  const change = key => {
+    const base = rows.C.vs_B[key];
+    if (!base) return '无基准值';
+    const percent = (rows[last].vs_B[key] / base - 1) * 100;
+    return (percent < 0 ? '降低 ' : '增加 ') + Math.abs(percent).toFixed(1) + '%';
+  };
+  get('effect').textContent = '以相同密度布局的 B 为参考，在所选区域内，' + last + ' 相比 C 的 RGB RMSE ' +
+    change('rgb_rmse') + '，列差误差' + change('column_error') + '，高频误差' + change('highpass_rmse') + '。';
+  const delta = rows.delta_vs_B['half_mse_' + last + '_minus_C'].map(v => v.toExponential(3));
+  get('comparison').textContent = '以 B 为参考，将样本分成前后两半，' + last + ' 相比 C 的线性 RGB 均方误差变化分别为 ' + delta[0] +
+    ' 和 ' + delta[1] + '。负值表示误差降低。';
+}
+for (const id of ['density','roi','zoom','refine']) get(id).onchange = update;
+update();
+</script>
+</html>

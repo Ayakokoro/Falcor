@@ -4,6 +4,7 @@
 #include "MountainGPISBake.h"
 #include "Core/AssetResolver.h"
 #include "RenderGraph/RenderPassStandardFlags.h"
+#include "Scene/Lights/EnvMap.h"
 #include "Utils/Image/Bitmap.h"
 
 namespace
@@ -21,7 +22,8 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
                                   double padding, bool material, std::optional<int> materialResolution,
                                   std::optional<int> samples, std::optional<std::filesystem::path> albedo, const std::string& axis,
                                   bool fitLod, std::optional<float> fineAmplitude, std::optional<float> fineLength,
-                                  std::optional<int> coarseResolution, std::optional<int> coarseMaterialResolution, bool spatialFit) {
+                                  std::optional<int> coarseResolution, std::optional<int> coarseMaterialResolution, bool spatialFit,
+                                  const std::string& momentFit) {
             MeshSDF::BakeOptions options;
             if (material)
             {
@@ -40,8 +42,9 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
                 lod.coarseResolution = coarseResolution;
                 lod.coarseMaterialResolution = coarseMaterialResolution;
                 lod.spatialFit = spatialFit;
+                lod.momentFit = momentFit;
             }
-            else FALCOR_CHECK(!fineAmplitude && !fineLength && !coarseResolution && !coarseMaterialResolution && !spatialFit,
+            else FALCOR_CHECK(!fineAmplitude && !fineLength && !coarseResolution && !coarseMaterialResolution && !spatialFit && momentFit == "none",
                               "Enable fit_lod=True to set the coarse grid or the fine GP prior.");
             return MeshSDF::bake(mesh, output, resolution, padding, options);
         }, pybind11::arg("mesh"), pybind11::arg("output"), pybind11::arg("resolution"),
@@ -51,7 +54,7 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
            pybind11::arg("material_layer_axis") = "none", pybind11::arg("fit_lod") = false,
            pybind11::arg("fine_amplitude") = pybind11::none(), pybind11::arg("fine_correlation_length") = pybind11::none(),
            pybind11::arg("coarse_resolution") = pybind11::none(), pybind11::arg("coarse_material_resolution") = pybind11::none(),
-           pybind11::arg("spatial_fit") = false,
+           pybind11::arg("spatial_fit") = false, pybind11::arg("moment_fit") = "none",
            "Bake an SDF with optional surface material and a fitted coarse GP level. Returns the fine voxel spacing.");
         m.def("bake_gpis_density", &DensityClipmap::bakeGPIS, pybind11::arg("source"), pybind11::arg("grid"),
               pybind11::arg("output"), pybind11::arg("ell"), pybind11::arg("sigma"),
@@ -85,9 +88,14 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("sdfDirectionalKernel", options.sdfDirectionalKernel);
     props.getTo("sdfSkyLighting", options.sdfSkyLighting);
     props.getTo("sdfSunEnabled", options.sdfSunEnabled);
+    props.getTo("sunriseSky", options.sunriseSky);
     props.getTo("sdfSunDirection", options.sdfSunDirection);
     props.getTo("sdfSunIrradiance", options.sdfSunIrradiance);
     props.getTo("sdfSunSkyScale", options.sdfSunSkyScale);
+    props.getTo("sdfUseSceneEnvMap", options.sdfUseSceneEnvMap);
+    props.getTo("sdfGroundEnabled", options.sdfGroundEnabled);
+    props.getTo("sdfGroundAlbedo", options.sdfGroundAlbedo);
+    props.getTo("sdfGroundHalfExtent", options.sdfGroundHalfExtent);
     props.getTo("sdfMaterialMode", options.sdfMaterialMode);
     props.getTo("sdfPrimaryAlbedo", options.sdfPrimaryAlbedo);
     props.getTo("sdfPrimaryDistance", options.sdfPrimaryDistance);
@@ -134,6 +142,9 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("kernelRadiusInEll", options.kernelRadiusInEll);
     props.getTo("fieldBlendWidth", options.fieldBlendWidth);
     props.getTo("fieldBandSigma", options.fieldBandSigma);
+    props.getTo("randomLatticePhase", options.randomLatticePhase);
+    props.getTo("densityFirst", options.densityFirst);
+    props.getTo("refineDensityRoots", options.refineDensityRoots);
     props.getTo("visualizeClipmap", options.visualizeClipmap);
     props.getTo("surfaceEnabled", options.surfaceEnabled);
     props.getTo("cloudEnabled", options.cloudEnabled);
@@ -258,8 +269,12 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     options.validate(bounds, useDensity ? (newDensity ? newDensity.get() : mpDensityClipmap.get()) : nullptr, hasLevels);
     if (!unified && !sdfLevel) updateStationaryWeights(options);
     const bool spatialChanged = (sdfLevel && sdfLevel->hasSpatialFit()) != (mpSdfLevel && mpSdfLevel->hasSpatialFit()) ||
+                                (sdfLevel && sdfLevel->hasGradientMoments()) != (mpSdfLevel && mpSdfLevel->hasGradientMoments()) ||
                                 (newVolume && mpFixedVolume && newVolume->hasSpatialFit() != mpFixedVolume->hasSpatialFit());
     if (modeChanged || spatialChanged || options.sdfSkyLighting != mOptions.sdfSkyLighting || options.sdfSunEnabled != mOptions.sdfSunEnabled ||
+        options.sdfGroundEnabled != mOptions.sdfGroundEnabled ||
+        options.sunriseSky != mOptions.sunriseSky || options.randomLatticePhase != mOptions.randomLatticePhase ||
+        options.decodesDensity() != mOptions.decodesDensity() || options.refineDensityRoots != mOptions.refineDensityRoots ||
         bool(sdfLevel) != bool(mpSdfLevel) || bool(material) != bool(mpSdfMaterial) || options.showsClipmapVoxels() != mOptions.showsClipmapVoxels() ||
         options.usesDualFieldShader() != mOptions.usesDualFieldShader() ||
         options.usesDensityShader() != mOptions.usesDensityShader() || bool(texture) != bool(mpBaseColor))
@@ -304,6 +319,7 @@ UnifiedGPISParameters LatticeGPISPass::Options::unifiedParameters() const
     p.blendWidth = fieldBlendWidth;
     p.surfaceEnabled = surfaceEnabled;
     p.cloudEnabled = cloudEnabled;
+    p.densityFirst = decodesDensity();
     return p;
 }
 
@@ -317,6 +333,11 @@ AABB LatticeGPISPass::Options::cloudBounds(const DensityClipmap* density) const
 
 void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap* density, bool bakedSdf) const
 {
+    if (sdfGroundEnabled)
+    {
+        FALCOR_CHECK(all(sdfGroundAlbedo >= 0.f) && all(sdfGroundAlbedo <= 1.f), "Ground albedo must be in [0, 1].");
+        FALCOR_CHECK(std::isfinite(sdfGroundHalfExtent) && sdfGroundHalfExtent > 0.f, "Ground half extent must be finite and positive.");
+    }
     if (sdfSunEnabled)
     {
         FALCOR_CHECK(std::isfinite(length(sdfSunDirection)) && length(sdfSunDirection) > 1.e-6f,
@@ -454,9 +475,14 @@ Properties LatticeGPISPass::getProperties() const
     props["sdfDirectionalKernel"] = mOptions.sdfDirectionalKernel;
     props["sdfSkyLighting"] = mOptions.sdfSkyLighting;
     props["sdfSunEnabled"] = mOptions.sdfSunEnabled;
+    props["sunriseSky"] = mOptions.sunriseSky;
     props["sdfSunDirection"] = mOptions.sdfSunDirection;
     props["sdfSunIrradiance"] = mOptions.sdfSunIrradiance;
     props["sdfSunSkyScale"] = mOptions.sdfSunSkyScale;
+    props["sdfUseSceneEnvMap"] = mOptions.sdfUseSceneEnvMap;
+    props["sdfGroundEnabled"] = mOptions.sdfGroundEnabled;
+    props["sdfGroundAlbedo"] = mOptions.sdfGroundAlbedo;
+    props["sdfGroundHalfExtent"] = mOptions.sdfGroundHalfExtent;
     props["sdfMaterialMode"] = mOptions.sdfMaterialMode;
     props["sdfPrimaryAlbedo"] = mOptions.sdfPrimaryAlbedo;
     props["sdfPrimaryDistance"] = mOptions.sdfPrimaryDistance;
@@ -481,6 +507,9 @@ Properties LatticeGPISPass::getProperties() const
     props["kernelRadiusInEll"] = mOptions.kernelRadiusInEll;
     props["fieldBlendWidth"] = mOptions.fieldBlendWidth;
     props["fieldBandSigma"] = mOptions.fieldBandSigma;
+    props["randomLatticePhase"] = mOptions.randomLatticePhase;
+    props["densityFirst"] = mOptions.densityFirst;
+    props["refineDensityRoots"] = mOptions.refineDensityRoots;
     props["visualizeClipmap"] = mOptions.visualizeClipmap;
     props["surfaceEnabled"] = mOptions.surfaceEnabled;
     props["cloudEnabled"] = mOptions.cloudEnabled;
@@ -603,7 +632,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     {
         const bool unified = mOptions.usesUnifiedField();
         const bool layoutChanged = mpClipmap->update(context, camera.posW, unified ? mOptions.clipmapUpdateBudgetMs : 0.f,
-                                                     unified ? mOptions.fieldBandSigma : 0.f);
+                                                     unified ? mOptions.activeBandSigma() : 0.f);
         if (unified && layoutChanged) mReset = true;
     }
     if (mOptions.usesDensityShader())
@@ -611,7 +640,16 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     // Sun visibility follows a single conditioned flight from each diffuse hit.
     const auto* native = mpSdfLevel ? mpSdfLevel : mpFixedVolume.get();
     const bool bakedCloud = mOptions.usesBakedCloud();
-    const bool useSun = mOptions.sdfSunEnabled && (bakedCloud || (mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader()));
+    const bool unifiedTerrain = mpClipmap && mpBaseColor && mOptions.usesUnifiedField() && !mOptions.showsClipmapVoxels();
+    const bool useSun = mOptions.sdfSunEnabled && (unifiedTerrain || bakedCloud || (mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader()));
+    const bool useGround = useSun && mpSdfLevel && mOptions.sdfGroundEnabled;
+    const bool useSceneEnvMap = useSun && mpSdfLevel && mOptions.sdfUseSceneEnvMap && mpScene && mpScene->getEnvMap();
+    if (useSceneEnvMap != mUsingSceneEnvMap)
+    {
+        mUsingSceneEnvMap = useSceneEnvMap;
+        mpTrace = nullptr;
+        mReset = true;
+    }
     if (!mpTrace)
     {
         DefineList defines;
@@ -621,9 +659,17 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         if (mpSdfLevel) defines.add("GPIS_SDF_LOD", "1");
         if (useSun) defines.add("GPIS_SDF_SUN", "1");
         else if (mpSdfLevel && mOptions.sdfSkyLighting) defines.add("GPIS_SDF_SKY", "1");
+        if (useGround) defines.add("GPIS_SDF_GROUND", "1");
+        if (useSceneEnvMap) defines.add("GPIS_SDF_SCENE_ENV", "1");
+        if (useSun && unifiedTerrain && mOptions.sunriseSky) defines.add("GPIS_SUNRISE_SKY", "1");
         if (native && native->hasSpatialFit()) defines.add("GPIS_SPATIAL_FIT", "1");
+        if (native && native->hasGradientMoments()) defines.add("GPIS_GRADIENT_MOMENTS", "1");
         if (mpSdfMaterial) defines.add("GPIS_BAKED_MATERIAL", "1");
         if (mOptions.usesUnifiedField() || mpSdfLevel) defines.add("GPIS_UNIFIED_FIELD", "1");
+        if (mpClipmap && mOptions.usesUnifiedField() && mOptions.randomLatticePhase)
+            defines.add("GPIS_RANDOM_LATTICE_PHASE", "1");
+        if (mOptions.decodesDensity()) defines.add("GPIS_DENSITY_FIRST", "1");
+        if (mOptions.decodesDensity() && mOptions.refineDensityRoots) defines.add("GPIS_REFINE_DENSITY_ROOTS", "1");
         if (mOptions.showsClipmapVoxels()) defines.add("GPIS_VISUALIZE_CLIPMAP", "1");
         else if (mpBaseColor) defines.add("GPIS_TEXTURED_MESH", "1");
         if (mOptions.usesDualFieldShader()) defines.add("GPIS_SECOND_FIELD", "1");
@@ -658,6 +704,12 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         cb["gSunIrradiance"] = mOptions.sdfSunIrradiance;
         cb["gSunSkyScale"] = mOptions.sdfSunSkyScale;
     }
+    if (useGround)
+    {
+        cb["gGroundAlbedo"] = mOptions.sdfGroundAlbedo;
+        cb["gGroundHalfExtent"] = mOptions.sdfGroundHalfExtent;
+    }
+    if (useSceneEnvMap) mpScene->getEnvMap()->bindShaderData(root["gSceneEnvMap"]);
     if (mpSdfMaterial)
     {
         cb["gSdfCoupled"] = uint32_t(mOptions.sdfMaterialMode != SdfMaterialMode::Mean);
@@ -673,7 +725,16 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     cb["gKernelRadiusInEll"] = native ? native->kernelRadiusInEll() : mOptions.kernelRadiusInEll;
     if (native) cb["gBakedLatticeSpacing"] = native->latticeSpacing();
     if (mOptions.usesBakedMountain()) cb["gMountainPrimaryNormals"] = uint32_t(mOptions.mountainPrimaryNormals);
-    if (mOptions.usesUnifiedField() || mpSdfLevel) cb["gFieldBandSigma"] = mpSdfLevel ? 0.f : mOptions.fieldBandSigma;
+    if (mOptions.usesUnifiedField() || mpSdfLevel) cb["gFieldBandSigma"] = mpSdfLevel ? 0.f : mOptions.activeBandSigma();
+    if (mOptions.decodesDensity())
+    {
+        if (!mpDensityMeanTable) mpDensityMeanTable = UnifiedGPISField::createMeanTable(mpDevice);
+        root["gDensityMeanTable"] = mpDensityMeanTable;
+        root["gTerrainProfile"] = float4(mOptions.amplitude, mOptions.correlationLength, mOptions.fieldBlendWidth,
+                                         mOptions.surfaceEnabled ? 1.f : 0.f);
+        const float scale = float(2.5066282746310005 * mOptions.cloudCorrelationLength * mOptions.cloudExtinctionScale);
+        root["gFogProfile"] = float3(mOptions.cloudAmplitude, mOptions.cloudCorrelationLength, scale);
+    }
     cb["gStationaryRadius"] = mStationaryRadius;
     cb["gStationaryInvVariance"] = mStationaryInvVariance;
     if (mOptions.usesDualFieldShader())
@@ -820,7 +881,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         }
         const uint32_t active = mpClipmap->getActiveLevelCount();
         widget.text(fmt::format("Active clipmap levels: {} / {}", active, mOptions.clipmapLevels));
-        if (mOptions.usesUnifiedField() && mOptions.fieldBandSigma > 0.f)
+        if (mOptions.usesUnifiedField() && mOptions.activeBandSigma() > 0.f)
             widget.text(fmt::format("Octree nodes: {}", mpClipmap->getOctreeNodeCount()));
         if (mOptions.usesUnifiedField() && !active) widget.text("Showing coarse preview");
         if (active || mOptions.usesUnifiedField())
@@ -844,11 +905,27 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     if (mOptions.cloudEnabled) renderDensitySourceUI(widget);
     Options options = mOptions;
     bool changed = widget.checkbox("Render surface", options.surfaceEnabled);
+    if (mpClipmap && mpBaseColor && options.usesUnifiedField())
+    {
+        changed |= editSun(options);
+        if (options.sdfSunEnabled) changed |= widget.checkbox("Sunrise sky", options.sunriseSky);
+    }
     if (mpSdfLevel)
     {
         changed |= widget.dropdown("Baked SDF LOD", options.sdfLOD);
         const bool supportsSun = mpSdfMaterial && !options.usesDualFieldShader();
         if (supportsSun) changed |= editSun(options);
+        if (supportsSun && options.sdfSunEnabled)
+        {
+            changed |= widget.checkbox("Use scene environment", options.sdfUseSceneEnvMap);
+            widget.tooltip("Multiply scene environment radiance by Sky fill. With no environment, use the built-in sky.");
+            changed |= widget.checkbox("Ground at y = 0", options.sdfGroundEnabled);
+            if (options.sdfGroundEnabled)
+            {
+                changed |= widget.var("Ground albedo", options.sdfGroundAlbedo, 0.f, 1.f, .01f);
+                changed |= widget.var("Ground half extent", options.sdfGroundHalfExtent, .001f);
+            }
+        }
         if (!supportsSun || !options.sdfSunEnabled) changed |= widget.checkbox("Sky and distant light", options.sdfSkyLighting);
         if (mpSdfLevel->hasSpatialFit() && options.sdfLOD != SdfLOD::MeanOnly)
             changed |= widget.checkbox("Directional kernel", options.sdfDirectionalKernel);
@@ -888,8 +965,21 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         {
             changed |= widget.var("Clipmap update budget (ms)", options.clipmapUpdateBudgetMs, 0.f, std::numeric_limits<float>::max(), 0.1f);
             widget.tooltip("Target CPU time per frame for sampling the shared clipmap. Use 0 to finish all pending updates in one frame.");
-            changed |= widget.var("Octree band (sigma)", options.fieldBandSigma, 0.f, std::numeric_limits<float>::max(), 0.1f);
-            widget.tooltip("Skip whole octree regions whose local field bands stay on one side of zero. Smaller widths can miss more crossings. Set 0 to disable octree skipping.");
+            changed |= widget.checkbox("Interpolate density first", options.densityFirst);
+            widget.tooltip("Interpolate terrain distance and density before GPIS conversion. Voxel inspection shows the original node parameters.");
+            if (options.decodesDensity())
+            {
+                changed |= widget.checkbox("Refine density roots", options.refineDensityRoots);
+                widget.tooltip("Subdivide and refit a cubic when the sampled field disagrees at the candidate hit.");
+                widget.text("Octree skipping disabled for raw density.");
+            }
+            else
+            {
+                changed |= widget.var("Octree band (sigma)", options.fieldBandSigma, 0.f, std::numeric_limits<float>::max(), 0.1f);
+                widget.tooltip("Skip whole same-sign regions. Smaller widths can miss more crossings. Set 0 to disable octree skipping.");
+            }
+            changed |= widget.checkbox("Random lattice phase", options.randomLatticePhase);
+            widget.tooltip("Shift the 1D lattice once per primary, bounce or shadow ray. The clipmap remains fixed.");
             changed |= widget.checkbox("Show clipmap voxels", options.visualizeClipmap);
             widget.tooltip("Show cells in the selected field band, colored by cloud weight. With the band disabled, this view uses two sigma.");
             changed |= widget.var("Mountain/cloud blend width", options.fieldBlendWidth, 0.f);

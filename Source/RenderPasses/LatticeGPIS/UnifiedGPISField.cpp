@@ -21,7 +21,7 @@ bool UnifiedGPISParameters::operator==(const UnifiedGPISParameters& rhs) const
            cloudAmplitude == rhs.cloudAmplitude && cloudLength == rhs.cloudLength &&
            extinctionScale == rhs.extinctionScale && densityWorldScale == rhs.densityWorldScale &&
            all(densityTranslation == rhs.densityTranslation) && blendWidth == rhs.blendWidth &&
-           surfaceEnabled == rhs.surfaceEnabled && cloudEnabled == rhs.cloudEnabled;
+           surfaceEnabled == rhs.surfaceEnabled && cloudEnabled == rhs.cloudEnabled && densityFirst == rhs.densityFirst;
 }
 
 namespace
@@ -54,6 +54,17 @@ float4 fieldNode(float distance, double target, const UnifiedGPISParameters& p)
     return float4(float(mean), float((1.0 - weight) * p.surfaceAmplitude + weight * p.cloudAmplitude),
                   float((1.0 - weight) * p.surfaceLength + weight * p.cloudLength), float(weight));
 }
+}
+
+ref<Buffer> UnifiedGPISField::createMeanTable(ref<Device> device)
+{
+    // Uniform samples in log2(target), from -20 (below the vacuum threshold) to +5.
+    // Use the same inverse Mills ratio as the CPU node bake. See DensityFirst.slang.
+    std::vector<float> values(25 * 256 + 1);
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = GPISDensity::normalizedMean(std::exp2(double(i) / 256.0 - 20.0));
+    return device->createStructuredBuffer(sizeof(float), uint32_t(values.size()), ResourceBindFlags::ShaderResource,
+                                          MemoryType::DeviceLocal, values.data());
 }
 
 std::unique_ptr<MeshClipmap> UnifiedGPISField::create(ref<Device> device, std::shared_ptr<const MeshDistanceField> mesh,
@@ -91,7 +102,7 @@ std::unique_ptr<MeshClipmap> UnifiedGPISField::create(ref<Device> device, std::s
         bounds.include(fog.maxPoint * p.densityWorldScale + p.densityTranslation);
     }
     FALCOR_CHECK(all(isfinite(bounds.minPoint)) && all(isfinite(bounds.maxPoint)), "Unified GPIS world bounds are not representable.");
-    const bool sampleCloud = p.cloudEnabled && p.cloudAmplitude > 0.f && maxTarget > kVacuumTarget;
+    const bool sampleCloud = p.cloudEnabled && (p.densityFirst || (p.cloudAmplitude > 0.f && maxTarget > kVacuumTarget));
     auto row = [mesh = std::move(mesh), grid = std::move(grid), p, indexLo, indexHi, factor, maxDensity, sampleCloud](
         float3 origin, float spacing, int firstX, int count, float4* dst)
     {
@@ -113,7 +124,7 @@ std::unique_ptr<MeshClipmap> UnifiedGPISField::create(ref<Device> device, std::s
                     index.x() < indexHi.x() && index.y() < indexHi.y() && index.z() < indexHi.z())
                     density = std::clamp(openvdb::tools::BoxSampler::sample(accessor, index), 0.f, maxDensity);
             }
-            dst[i] = fieldNode(distances[i], factor * density, p);
+            dst[i] = p.densityFirst ? float4(distances[i], density, 0.f, 0.f) : fieldNode(distances[i], factor * density, p);
         }
     };
     return std::make_unique<MeshClipmap>(device, resolution, levelCount, bounds, std::move(row));

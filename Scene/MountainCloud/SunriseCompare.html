@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>日出群山与云海 · Lattice GPIS</title>
+<style>
+  :root { color-scheme:dark; background:#10131a; color:#f5f3ee; font:16px/1.6 system-ui,sans-serif }
+  body { max-width:1024px; margin:clamp(1rem,5vh,4rem) auto; padding:0 4vw }
+  h1 { margin:.3em 0; font-size:clamp(1.5rem,3.6vw,2.25rem); font-weight:550 }
+  header,footer { display:flex; flex-wrap:wrap; align-items:baseline; gap:0 1rem; justify-content:space-between }
+  header span,small,a { color:#ebc08e }
+  small { letter-spacing:.13em }
+  button { color:#ffdbab; background:#282d39; border:1px solid #424859; border-radius:.4rem; font:inherit; padding:.2rem .65rem; cursor:pointer }
+  figure { --split:44%; position:relative; margin:1.3rem 0; background:#1e2430; overflow:hidden }
+  img { display:block; width:100% }
+  img+img { position:absolute; inset:0; clip-path:inset(0 calc(100% - var(--split)) 0 0) }
+  label { position:absolute; top:0; bottom:0; left:var(--split); width:2px; background:white; pointer-events:none }
+  label::after { content:'‹  ›'; position:absolute; top:50%; transform:translate(-48%,-50%);
+    border-radius:100%; border:2px solid white; width:2em; text-align:center; line-height:2; background:#131926a3 }
+  input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:ew-resize; touch-action:pan-y }
+  figure:focus-within { outline:2px solid #ebc08e; outline-offset:4px }
+  footer,p { color:#b7becc; font-size:.9rem }
+  footer { border-top:1px solid #343944; padding-top:1rem; margin-top:1.6rem; font-size:.8rem }
+</style>
+<main>
+  <small>FALCOR &nbsp; / &nbsp; LATTICE GPIS</small>
+  <header><h1>日出群山与云海</h1><span><span id="leftTitle">无云</span> &nbsp; / &nbsp; Disney 云海</span></header>
+  <p>拖动分界线，或选中后按方向键。两侧使用相同的相机、地形、日光和曝光。
+    <button id="toggle" hidden>对比密度预过滤</button>
+  </p>
+  <figure>
+    <img src="../../build/sunrise/sunrise.png" alt="云海漫过山谷，云顶受到晨光照射">
+    <img src="../../build/sunrise/terrain-only.png" alt="关闭云层后可见的山脊和谷底">
+    <label for="split"></label>
+    <input type="range" id="split" value="44" aria-label="左侧画面占比"
+           oninput="this.parentElement.style.setProperty('--split', this.value + '%')">
+  </figure>
+  <footer>
+    <span>统一非平稳 GPIS &nbsp; · &nbsp; 3 层 Clipmap &nbsp; · &nbsp; 每层 129³ 节点</span>
+    <span>Cloud data adapted from WDAS © 2017 Disney Enterprises, Inc. · <a href="SunriseCredits.md">CC BY-SA 3.0 与署名</a></span>
+  </footer>
+</main>
+<script>
+  const toggle = document.querySelector('#toggle');
+  const title = document.querySelector('#leftTitle');
+  const left = document.querySelector('figure img+img');
+  const terrain = left.src;
+  const unfiltered = new Image();
+  unfiltered.onload = () => { toggle.hidden = false; };
+  unfiltered.src = '../../build/sunrise/sunrise-unfiltered.png';
+  toggle.onclick = () => {
+    const compareFilter = left.src === terrain;
+    left.src = compareFilter ? unfiltered.src : terrain;
+    left.alt = title.textContent = compareFilter ? '未预过滤的云海' : '无云';
+    toggle.textContent = compareFilter ? '对比有云和无云' : '对比密度预过滤';
+  };
+</script>
+</html>

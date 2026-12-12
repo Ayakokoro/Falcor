@@ -78,13 +78,17 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
                  "Unsupported baked GPIS version in '{}'.", path);
     mFineParameters = float2(meta->metaValue<float>(prefix + (meshSdf ? "fineSigma" : "sigma")),
                              meta->metaValue<float>(prefix + (meshSdf ? "fineEll" : "ell")));
-    mLatticeSpacing = meta->metaValue<float>(prefix + "latticeSpacing");
+    const float storedSpacing = meta->metaValue<float>(prefix + "latticeSpacing");
     mKernelRadiusInEll = meta->metaValue<float>(prefix + "kernelRadiusInEll");
     mMaxEll = meta->metaValue<float>(prefix + "maxEll");
     mMinEll = meta->metaValue<float>(prefix + "minEll");
+    // Legacy files stored a spacing relative to the fine prior. Use one lattice
+    // across all levels, respecting an explicit ratio on new mountain bakes.
+    const float ratio = (*meta)[prefix + "latticeSpacingInEll"] ? meta->metaValue<float>(prefix + "latticeSpacingInEll") : .5f;
+    mLatticeSpacing = ratio * mMinEll;
     FALCOR_CHECK(all(isfinite(mFineParameters)) && mFineParameters.x >= 0.f && std::isfinite(mMaxEll) &&
                  mMinEll > 0.f && mMinEll <= mFineParameters.y && mFineParameters.y <= mMaxEll &&
-                 std::isfinite(mLatticeSpacing) && mLatticeSpacing > 0.f &&
+                 std::isfinite(storedSpacing) && storedSpacing > 0.f && std::isfinite(mLatticeSpacing) && mLatticeSpacing > 0.f &&
                  std::isfinite(mKernelRadiusInEll) && mKernelRadiusInEll > 0.f, "Invalid GPIS kernel metadata in '{}'.", path);
 
     const auto mean = openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid(meanName ? meanName : fineName));
@@ -134,7 +138,10 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
         // Older mesh bakes can be isotropic only. An explicit directional cloud
         // request must always find the fitted tensor field.
         if (directional && (!meshSdf || (*mean)["gpis.spatialVersion"]))
+        {
             mpSpatialPrecision = loadPrecision(device, file, *mean);
+            mGradientMoments = meshSdf && bool((*mean)["gpis.momentFit"]);
+        }
     }
 }
 

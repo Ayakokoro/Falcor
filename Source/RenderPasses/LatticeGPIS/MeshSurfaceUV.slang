@@ -62,6 +62,23 @@ float2 closestSurfaceBarycentrics(float3 p, SurfaceUVTriangle tri)
     return dAC <= dBC ? float2(0.f, c) : float2(1.f - bc, bc);
 }
 
+MeshSurfaceUV triangleUV(SurfaceUVTriangle tri, float2 closestBary)
+{
+    MeshSurfaceUV result = {};
+    result.uv = float2(tri.a.w, tri.ab.w) + closestBary.x * tri.uvEdges.xy + closestBary.y * tri.uvEdges.zw;
+    float3 ab = tri.ab.xyz / tri.ac.w, ac = tri.ac.xyz / tri.ac.w;
+    float3 n = cross(ab, ac);
+    float area2 = dot(n, n);
+    if (area2 > 0.f)
+    {
+        float3 gradB = (cross(ac, n) / area2) / tri.ac.w;
+        float3 gradC = (cross(n, ab) / area2) / tri.ac.w;
+        result.gradU = tri.uvEdges.x * gradB + tri.uvEdges.z * gradC;
+        result.gradV = tri.uvEdges.y * gradB + tri.uvEdges.w * gradC;
+    }
+    return result;
+}
+
 MeshSurfaceUV meshSurfaceUV(float3 worldPosition)
 {
     // The builder halves the triangle range at each split and uses at most 32-bit indices.
@@ -116,16 +133,22 @@ MeshSurfaceUV meshSurfaceUV(float3 worldPosition)
     MeshSurfaceUV result = {};
     if (closest == 0xffffffffu) return result;
     SurfaceUVTriangle tri = gSurfaceUVTriangles[closest];
-    result.uv = float2(tri.a.w, tri.ab.w) + closestBary.x * tri.uvEdges.xy + closestBary.y * tri.uvEdges.zw;
-    float3 ab = tri.ab.xyz / tri.ac.w, ac = tri.ac.xyz / tri.ac.w;
-    float3 n = cross(ab, ac);
-    float area2 = dot(n, n);
-    if (area2 > 0.f)
-    {
-        float3 gradB = (cross(ac, n) / area2) / tri.ac.w;
-        float3 gradC = (cross(n, ab) / area2) / tri.ac.w;
-        result.gradU = tri.uvEdges.x * gradB + tri.uvEdges.z * gradC;
-        result.gradV = tri.uvEdges.y * gradB + tri.uvEdges.w * gradC;
-    }
-    return result;
+    return triangleUV(tri, closestBary);
+}
+
+Texture2D<float4> gMeshBaseColor;
+SamplerState gMeshSampler;
+
+float3 sampleMeshAlbedo(MeshSurfaceUV surface, float3 ray, float3 normal, float pixelWidth)
+{
+    // Project the ray cone onto the hit tangent plane. Explicit UV derivatives
+    // also avoid a mip discontinuity at a wrapping seam between adjacent pixels.
+    float3 dx, dy;
+    branchlessONB(ray, dx, dy);
+    float cosTheta = min(dot(ray, normal), -1.e-4f);
+    dx = pixelWidth * (dx - ray * (dot(dx, normal) / cosTheta));
+    dy = pixelWidth * (dy - ray * (dot(dy, normal) / cosTheta));
+    float2 duvdx = float2(dot(surface.gradU, dx), dot(surface.gradV, dx));
+    float2 duvdy = float2(dot(surface.gradU, dy), dot(surface.gradV, dy));
+    return gMeshBaseColor.SampleGrad(gMeshSampler, surface.uv, duvdx, duvdy).rgb;
 }

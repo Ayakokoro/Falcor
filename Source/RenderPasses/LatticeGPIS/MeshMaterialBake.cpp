@@ -6,7 +6,6 @@
 #include <array>
 #include <cmath>
 #include <limits>
-#include <map>
 #include <tbb/parallel_for.h>
 
 namespace MeshMaterial
@@ -329,6 +328,38 @@ GeometrySample evaluate(const openvdb::FloatGrid::ConstAccessor& access, V3 p, i
     return v;
 }
 
+struct SampleStats
+{
+    double area = 0.;
+    int64_t count = 0;
+};
+
+// The same per-cell quadrature is used for material regression and surface
+// moments. Its sequence depends only on the cell and the ordered fragments.
+template<typename Visitor>
+SampleStats sampleCell(const Coord& ijk, const std::vector<Piece>& pieces, int samplesPerCell, Visitor visitor)
+{
+    SampleStats stats;
+    for (const auto& piece : pieces)
+        stats.area += piece.area;
+    uint32_t rng = mix(uint32_t(ijk.x())) ^ mix(uint32_t(ijk.y()) + 0x73a6u) ^ mix(uint32_t(ijk.z()) + 0xba57u);
+    for (const auto& piece : pieces)
+    {
+        const int count = std::max(1, int(std::ceil(samplesPerCell * (piece.area / stats.area))));
+        const double weight = piece.area / count;
+        for (int i = 0; i < count; ++i)
+        {
+            // Uniform triangle area via sqrt barycentrics. Stratify the first coordinate.
+            const double r = std::sqrt((i + uniform(rng)) / count), s = uniform(rng);
+            const double b = r * (1. - s), c = r * s;
+            const V3 p = piece.a.p + (piece.b.p - piece.a.p) * b + (piece.c.p - piece.a.p) * c;
+            visitor(piece, p, b, c, weight);
+        }
+        stats.count += count;
+    }
+    return stats;
+}
+
 Cell fitCell(
     const Coord ijk,
     const std::vector<Piece>& pieces,
@@ -341,33 +372,23 @@ Cell fitCell(
     int layerAxis
 )
 {
+    Moments sums(layerAxis);
+    auto add = [&](const Piece& piece, const V3& p, double b, double c, double weight)
+    {
+        const V2 uv = piece.a.uv + (piece.b.uv - piece.a.uv) * b + (piece.c.uv - piece.a.uv) * c;
+        const V3 node = p * (double(sdfResolution - 1) / materialResolution);
+        const auto coarse = evaluate(access, node, sdfResolution, sdfSpacing);
+        const V3 d = piece.normal - coarse.gradient;
+        const V3 local = p - (ijk.asVec3d() + V3(.5));
+        const double q = layerAxis >= 0 && layerAxis < 3 ? local[layerAxis] : local.x();
+        const std::array<double, kFeatures> features = {-coarse.mu / sdfSpacing, d.x(), d.y(), d.z(), q, local.y(), local.z()};
+        sums.add(features, texture.sample(uv), weight);
+    };
+    const auto stats = sampleCell(ijk, pieces, samplesPerCell, add);
     Cell cell;
     cell.ijk = ijk;
-    for (const auto& piece : pieces)
-        cell.area += piece.area;
-    Moments sums(layerAxis);
-    uint32_t rng = mix(uint32_t(ijk.x())) ^ mix(uint32_t(ijk.y()) + 0x73a6u) ^ mix(uint32_t(ijk.z()) + 0xba57u);
-    for (const auto& piece : pieces)
-    {
-        const int count = std::max(1, int(std::ceil(samplesPerCell * (piece.area / cell.area))));
-        const double weight = piece.area / count;
-        for (int i = 0; i < count; ++i)
-        {
-            // Uniform triangle area via sqrt barycentrics. Stratify the first coordinate.
-            const double r = std::sqrt((i + uniform(rng)) / count), s = uniform(rng);
-            const double b = r * (1. - s), c = r * s;
-            const V3 p = piece.a.p + (piece.b.p - piece.a.p) * b + (piece.c.p - piece.a.p) * c;
-            const V2 uv = piece.a.uv + (piece.b.uv - piece.a.uv) * b + (piece.c.uv - piece.a.uv) * c;
-            const V3 node = p * (double(sdfResolution - 1) / materialResolution);
-            const auto coarse = evaluate(access, node, sdfResolution, sdfSpacing);
-            const V3 d = piece.normal - coarse.gradient;
-            const V3 local = p - (ijk.asVec3d() + V3(.5));
-            const double q = layerAxis >= 0 && layerAxis < 3 ? local[layerAxis] : local.x();
-            const std::array<double, kFeatures> features = {-coarse.mu / sdfSpacing, d.x(), d.y(), d.z(), q, local.y(), local.z()};
-            sums.add(features, texture.sample(uv), weight);
-        }
-        cell.count += count;
-    }
+    cell.area = stats.area;
+    cell.count = stats.count;
     sums.solve(cell, sdfSpacing);
     return cell;
 }
@@ -379,24 +400,15 @@ struct Tile
     std::vector<Cell> results;
 };
 
-void fitTile(
-    Tile& tile,
-    const std::vector<Face>& faces,
-    const Texture& texture,
-    const openvdb::FloatGrid& sdf,
-    double sdfSpacing,
-    int sdfResolution,
-    int materialResolution,
-    int samplesPerCell,
-    int layerAxis
-)
+template<typename Visitor>
+void visitTileCells(const Tile& tile, const std::vector<Face>& faces, int resolution, Visitor visitor)
 {
     std::array<std::vector<Piece>, tileSize * tileSize * tileSize> pieces;
     const Coord lo = tile.origin;
     const Coord hi(
-        std::min(materialResolution - 1, lo.x() + tileSize - 1),
-        std::min(materialResolution - 1, lo.y() + tileSize - 1),
-        std::min(materialResolution - 1, lo.z() + tileSize - 1)
+        std::min(resolution - 1, lo.x() + tileSize - 1),
+        std::min(resolution - 1, lo.y() + tileSize - 1),
+        std::min(resolution - 1, lo.z() + tileSize - 1)
     );
     for (size_t id : tile.triangles)
     {
@@ -416,17 +428,163 @@ void fitTile(
         };
         visit<0>(face.polygon(), 1, lo, hi, Coord(0), collect);
     }
-    const auto access = sdf.getConstAccessor();
     for (int i = 0; i < int(pieces.size()); ++i)
         if (!pieces[i].empty())
         {
             const Coord ijk = lo.offsetBy(i % tileSize, (i / tileSize) % tileSize, i / (tileSize * tileSize));
-            tile.results.push_back(
-                fitCell(ijk, pieces[i], texture, access, sdfSpacing, sdfResolution, materialResolution, samplesPerCell, layerAxis)
-            );
+            visitor(ijk, pieces[i]);
         }
 }
+
+void fitTile(
+    Tile& tile,
+    const std::vector<Face>& faces,
+    const Texture& texture,
+    const openvdb::FloatGrid& sdf,
+    double sdfSpacing,
+    int sdfResolution,
+    int materialResolution,
+    int samplesPerCell,
+    int layerAxis
+)
+{
+    const auto access = sdf.getConstAccessor();
+    visitTileCells(tile, faces, materialResolution, [&](const Coord& ijk, const std::vector<Piece>& pieces)
+    {
+        tile.results.push_back(fitCell(ijk, pieces, texture, access, sdfSpacing, sdfResolution, materialResolution, samplesPerCell, layerAxis));
+    });
+}
+
+std::vector<Tile> makeTiles(
+    const MeshDistanceField& mesh,
+    const V3& origin,
+    double width,
+    int resolution,
+    std::vector<Face>& faces
+)
+{
+    faces.reserve(mesh.triangleCount());
+    std::map<Coord, std::vector<size_t>> bins;
+    const Coord lastTile((resolution - 1) / tileSize);
+    for (size_t i = 0; i < mesh.triangleCount(); ++i)
+    {
+        const auto tri = mesh.texturedTriangle(i);
+        Face face;
+        face.normal = V3(tri.sdfGradient.x, tri.sdfGradient.y, tri.sdfGradient.z);
+        for (int j = 0; j < 3; ++j)
+        {
+            const auto& p = tri.positions[j];
+            const V3 world(p.x, p.y, p.z);
+            V3 index = (world - origin) / width;
+            // MeshSDF stores its node spacing/origin as floats. Snap only roundoff at an
+            // exterior domain face, so an unpadded coplanar mesh face retains its area.
+            const double tolerance = 4. * std::numeric_limits<float>::epsilon() * resolution;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                if (index[axis] < 0. && index[axis] >= -tolerance)
+                    index[axis] = 0.;
+                if (index[axis] > resolution && index[axis] <= resolution + tolerance)
+                    index[axis] = resolution;
+            }
+            face.vertices[j] = {index, V2(tri.texCoords[j].x, tri.texCoords[j].y)};
+        }
+        faces.push_back(face);
+        auto add = [&](const Coord& tile, const Polygon&) { bins[tile].push_back(i); };
+        visit<0>(face.polygon(), tileSize, Coord(0), lastTile, Coord(0), add);
+    }
+    std::vector<Tile> tiles;
+    tiles.reserve(bins.size());
+    for (auto& [tile, triangles] : bins)
+        tiles.push_back({Coord(tile.x() * tileSize, tile.y() * tileSize, tile.z() * tileSize), std::move(triangles), {}});
+    return tiles;
+}
+
+constexpr int tileNodes = tileSize + 1;
+using MomentTile = std::array<SurfaceMoments, tileNodes * tileNodes * tileNodes>;
+
+void sampleMomentTile(
+    const Tile& tile, const std::vector<Face>& faces, const openvdb::FloatGrid& mean, int cells, double h, int samplesPerCell,
+    MomentTile& nodes
+)
+{
+    const auto access = mean.getConstAccessor();
+    visitTileCells(tile, faces, cells, [&](const Coord& ijk, const std::vector<Piece>& pieces)
+    {
+        const Coord local = ijk - tile.origin;
+        const int base = local.x() + tileNodes * (local.y() + tileNodes * local.z());
+        auto add = [&](const Piece& piece, const V3& p, double, double, double area)
+        {
+            const auto coarse = evaluate(access, p, cells + 1, h);
+            const V3 d = piece.normal - coarse.gradient;
+            const openvdb::math::Mat3<double> dd(d * d.x(), d * d.y(), d * d.z());
+            const double worldArea = area * h * h;
+            V3 f = p - ijk.asVec3d();
+            for (int a = 0; a < 3; ++a)
+                f[a] = std::clamp(f[a], 0., 1.);
+            // The eight tent weights form a partition of unity, including
+            // samples on a face or on the boundary of the padded domain.
+            for (int z = 0; z <= 1; ++z)
+                for (int y = 0; y <= 1; ++y)
+                    for (int x = 0; x <= 1; ++x)
+                    {
+                        const double w = worldArea * (x ? f.x() : 1. - f.x()) * (y ? f.y() : 1. - f.y()) * (z ? f.z() : 1. - f.z());
+                        auto& node = nodes[base + x + tileNodes * (y + tileNodes * z)];
+                        node.weight += w;
+                        node.first += d * w;
+                        node.second += dd * w;
+                        node.valueFirst -= coarse.mu * w;
+                        node.valueSecond += coarse.mu * coarse.mu * w;
+                    }
+        };
+        sampleCell(ijk, pieces, samplesPerCell, add);
+    });
+}
 } // namespace
+
+SurfaceMomentMap collectSurfaceMoments(const MeshDistanceField& mesh, const openvdb::FloatGrid& mean, int samplesPerCell)
+{
+    const auto box = mean.evalActiveVoxelBoundingBox();
+    const int cells = box.dim().x() - 1;
+    const double h = mean.voxelSize().x();
+    FALCOR_CHECK(
+        cells > 0 && cells <= INT32_MAX / tileSize && box.min() == Coord(0) && box.dim() == Coord(cells + 1) &&
+            std::isfinite(h) && h > 0. && samplesPerCell > 0,
+        "Surface moments require a cubic MeshSDF grid and a positive sample count."
+    );
+    std::vector<Face> faces;
+    auto tiles = makeTiles(mesh, mean.indexToWorld(Coord(0)), h, cells, faces);
+    SurfaceMomentMap result;
+    // Bounded per-tile storage includes the positive boundary nodes. Merge
+    // shared nodes in fixed tile order independent of TBB scheduling.
+    for (size_t first = 0; first < tiles.size(); first += 64)
+    {
+        const size_t end = std::min(first + 64, tiles.size());
+        std::vector<MomentTile> moments(end - first);
+        tbb::parallel_for(first, end, [&](size_t i)
+        {
+            sampleMomentTile(tiles[i], faces, mean, cells, h, samplesPerCell, moments[i - first]);
+        });
+        for (size_t i = first; i < end; ++i)
+        {
+            const auto& nodes = moments[i - first];
+            for (int j = 0; j < int(nodes.size()); ++j)
+            {
+                const auto& src = nodes[j];
+                if (src.weight <= 0.) continue;
+                const Coord p = tiles[i].origin.offsetBy(j % tileNodes, j / tileNodes % tileNodes, j / (tileNodes * tileNodes));
+                auto& dst = result[p];
+                dst.weight += src.weight;
+                dst.first += src.first;
+                dst.second += src.second;
+                dst.valueFirst += src.valueFirst;
+                dst.valueSecond += src.valueSecond;
+            }
+            tiles[i] = {};
+        }
+    }
+    FALCOR_CHECK(!result.empty(), "Mesh has no positive-area surface inside the baked domain.");
+    return result;
+}
 
 openvdb::GridPtrVec bake(
     const MeshDistanceField& mesh,
@@ -457,40 +615,7 @@ openvdb::GridPtrVec bake(
     const double sdfSpacing = sdf.voxelSize().x(), width = sdfSpacing * (sdfResolution - 1) / materialResolution;
     const V3 origin = sdf.indexToWorld(Coord(0));
     std::vector<Face> faces;
-    faces.reserve(mesh.triangleCount());
-    std::map<Coord, std::vector<size_t>> bins;
-    const Coord lastTile((materialResolution - 1) / tileSize);
-    for (size_t i = 0; i < mesh.triangleCount(); ++i)
-    {
-        const auto tri = mesh.texturedTriangle(i);
-        Face face;
-        face.normal = V3(tri.sdfGradient.x, tri.sdfGradient.y, tri.sdfGradient.z);
-        for (int j = 0; j < 3; ++j)
-        {
-            const auto& p = tri.positions[j];
-            const V3 world(p.x, p.y, p.z);
-            V3 index = (world - origin) / width;
-            // MeshSDF stores its node spacing/origin as floats. Snap only roundoff at an
-            // exterior domain face, so an unpadded coplanar mesh face retains its area.
-            const double tolerance = 4. * std::numeric_limits<float>::epsilon() * materialResolution;
-            for (int axis = 0; axis < 3; ++axis)
-            {
-                if (index[axis] < 0. && index[axis] >= -tolerance)
-                    index[axis] = 0.;
-                if (index[axis] > materialResolution && index[axis] <= materialResolution + tolerance)
-                    index[axis] = materialResolution;
-            }
-            face.vertices[j] = {index, V2(tri.texCoords[j].x, tri.texCoords[j].y)};
-        }
-        faces.push_back(face);
-        auto add = [&](const Coord& tile, const Polygon&) { bins[tile].push_back(i); };
-        visit<0>(face.polygon(), tileSize, Coord(0), lastTile, Coord(0), add);
-    }
-    std::vector<Tile> tiles;
-    tiles.reserve(bins.size());
-    for (auto& [tile, triangles] : bins)
-        tiles.push_back({Coord(tile.x() * tileSize, tile.y() * tileSize, tile.z() * tileSize), std::move(triangles), {}});
-    bins.clear();
+    auto tiles = makeTiles(mesh, origin, width, materialResolution, faces);
 
     const char* names[] = {"mat_albedo", "mat_u0", "mat_c", "mat_bx", "mat_by", "mat_bz",
                            layerAxis == 3 ? "mat_px" : "mat_layer", "mat_py", "mat_pz"};

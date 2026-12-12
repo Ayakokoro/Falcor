@@ -3,6 +3,9 @@ target_sources(VolumeReferencePass PRIVATE
     VolumeReferencePass.cpp
     VolumeReferencePass.h
     VolumeReference.cs.slang
+    SunrisePathTracer.cpp
+    SunrisePathTracer.h
+    SunrisePathTracer.cs.slang
 )
 target_link_libraries(VolumeReferencePass PRIVATE GPISDensityStorage)
 target_copy_shaders(VolumeReferencePass RenderPasses/VolumeReferencePass)

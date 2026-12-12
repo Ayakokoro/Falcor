@@ -223,7 +223,8 @@ MeshDistanceField::MeshDistanceField(const std::filesystem::path& path, bool ret
 MeshDistanceField::TexturedTriangle MeshDistanceField::texturedTriangle(size_t index) const
 {
     const auto& tri = mTriangles.at(index);
-    const auto& uv = mTexCoords.at(tri.uvIndex);
+    // Surface moment fitting also needs the oriented face on untextured meshes.
+    const TexCoords uv = hasTexCoords() ? mTexCoords.at(tri.uvIndex) : TexCoords{};
     const Vec3d ab = Vec3d(tri.b) - Vec3d(tri.a), ac = Vec3d(tri.c) - Vec3d(tri.a);
     Vec3d normal = normalize(cross(ab, ac));
     const Vec3d center = Vec3d(tri.a) + (ab + ac) / 3.;

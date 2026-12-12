@@ -1,0 +1,15 @@
+# The baked tree and optional ground are evaluated by LatticeGPISPass.
+# Match isBayCedar.pyscene without importing the source triangle meshes.
+sky = EnvMap("../TriangleTree/Daylight.png")
+sky.intensity = 0.68
+sceneBuilder.envMap = sky
+
+camera = Camera()
+camera.position = float3(-26.58932, 14.94381, 78.83883)
+camera.target = float3(-16.5, 22.35, 0.0)
+camera.up = float3(0, 1, 0)
+camera.frameHeight = 24.0
+camera.focalLength = 29.4
+camera.nearPlane = 0.1
+camera.farPlane = 2000.0
+sceneBuilder.addCamera(camera)

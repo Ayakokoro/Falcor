@@ -10,6 +10,13 @@
 #ifndef GPIS_SDF_SUN
 #define GPIS_SDF_SUN 0
 #endif
+#ifndef GPIS_SUNRISE_SKY
+#define GPIS_SUNRISE_SKY 0
+#endif
+#ifdef GPIS_SDF_SCENE_ENV
+import Scene.Lights.EnvMap;
+ParameterBlock<EnvMap> gSceneEnvMap;
+#endif
 #include "SdfField.slang"
 #include "Intersection.slang"
 import Utils.Color.ColorHelpers;
@@ -38,24 +45,6 @@ import Utils.Math.MathHelpers;
 #endif
 #if GPIS_TEXTURED_MESH
 #include "MeshSurfaceUV.slang"
-
-Texture2D<float4> gMeshBaseColor;
-SamplerState gMeshSampler;
-
-float3 meshAlbedo(float3 hit, float3 ray, float3 normal, float pixelWidth)
-{
-    MeshSurfaceUV surface = meshSurfaceUV(hit);
-    // Project the ray cone onto the hit tangent plane. Explicit UV derivatives
-    // also avoid a mip discontinuity at a wrapping seam between adjacent pixels.
-    float3 dx, dy;
-    branchlessONB(ray, dx, dy);
-    float cosTheta = min(dot(ray, normal), -1.e-4f);
-    dx = pixelWidth * (dx - ray * (dot(dx, normal) / cosTheta));
-    dy = pixelWidth * (dy - ray * (dot(dy, normal) / cosTheta));
-    float2 duvdx = float2(dot(surface.gradU, dx), dot(surface.gradV, dx));
-    float2 duvdy = float2(dot(surface.gradU, dy), dot(surface.gradV, dy));
-    return gMeshBaseColor.SampleGrad(gMeshSampler, surface.uv, duvdx, duvdy).rgb;
-}
 #endif
 
 #if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD || GPIS_BAKED_MATERIAL
@@ -101,6 +90,10 @@ struct PassParameters
     float3 gSunIrradiance;
     float gSunSkyScale;
 #endif
+#ifdef GPIS_SDF_GROUND
+    float3 gGroundAlbedo;
+    float gGroundHalfExtent;
+#endif
     int gStationaryRadius;
     float2 gStationaryInvVariance;
 #if GPIS_UNIFIED_FIELD
@@ -144,6 +137,10 @@ bool clipBox(float3 origin, float3 direction, float3 lower, float3 upper, inout 
     return span.x < span.y;
 }
 
+#if GPIS_SUNRISE_SKY
+#include "SunriseLighting.slang"
+#endif
+
 float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
 {
 #if GPIS_MESH_CLIPMAP && (!GPIS_SDF_LOD || GPIS_SDF_SKY || GPIS_SDF_SUN)
@@ -152,7 +149,13 @@ float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
     float3 environment = lerp(float3(0.09f, 0.08f, 0.07f), float3(0.55f, 0.68f, 0.86f), sky);
 #if GPIS_SDF_SUN
     // The delta light is sampled explicitly at each diffuse hit.
+#if GPIS_SUNRISE_SKY
+    return sunriseIndirect(direction, sky);
+#elif defined(GPIS_SDF_SCENE_ENV)
+    return CB.gSunSkyScale * gSceneEnvMap.eval(direction);
+#else
     return CB.gSunSkyScale * environment;
+#endif
 #else
     float key = pow(saturate(dot(direction, normalize(float3(-0.55f, 0.8f, 0.3f)))), 16.f);
     return environment + key * float3(3.f, 2.8f, 2.5f);
@@ -179,9 +182,21 @@ float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
 #endif
 }
 
-#if GPIS_SDF_SUN
-bool sunVisible(float3 hit, float3 gradient, uint flightSeed, uint groupIndex)
+#ifdef GPIS_SDF_GROUND
+float groundDistance(float3 origin, float3 direction)
 {
+    if (origin.y <= 0.f || direction.y >= 0.f) return -1.f;
+    float t = -origin.y / direction.y;
+    return all(abs(origin.xz + t * direction.xz) <= CB.gGroundHalfExtent) ? t : -1.f;
+}
+#endif
+
+#if GPIS_SDF_SUN
+bool sunVisible(float3 hit, float3 gradient, uint flightSeed, uint groupIndex, float spacing, bool conditioned)
+{
+#ifdef GPIS_SDF_GROUND
+    if (groundDistance(hit, CB.gSunDirection) > 0.f) return false;
+#endif
     float2 span = float2(0.f, 1.e30f);
     if (!clipBox(hit, CB.gSunDirection, gField.boundsMin, gField.boundsMax, span)) return true;
     // Condition a new 1D flight at the exact root using its unnormalized
@@ -192,7 +207,7 @@ bool sunVisible(float3 hit, float3 gradient, uint flightSeed, uint groupIndex)
     SdfMaterialHit ignoredMaterial;
 #endif
     return !unifiedGPISIntersect(hit, CB.gSunDirection, span.x, span.y, latticeHash(flightSeed ^ 0x94d049bbu),
-                                CB.gBakedLatticeSpacing, CB.gKernelRadiusInEll, 0.f, true, gradient, groupIndex,
+                                spacing, CB.gKernelRadiusInEll, CB.gFieldBandSigma, conditioned, gradient, groupIndex,
                                 distance, ignoredGradient, cloudWeight
 #if GPIS_BAKED_MATERIAL
                                 , ignoredMaterial
@@ -239,6 +254,9 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
     float3 throughput = float3(1.f);
     float3 radiance = float3(0.f);
     float3 gradient = float3(0.f);
+#ifdef GPIS_SDF_GROUND
+    bool previousGround = false;
+#endif
 #if GPIS_SECOND_FIELD
     bool previousWasCloud = false;
 #endif
@@ -266,6 +284,14 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         float3 birthGradient = gradient;
         bool traceSurface = true;
         bool conditionSurface = bounce != 0;
+        bool groundHit = false;
+#ifdef GPIS_SDF_GROUND
+        // The plane is independent of the GP, including inside its bounding box.
+        // Keep the original hit mask for primary albedo and distance diagnostics.
+        conditionSurface = conditionSurface && !previousGround;
+        float planeT = CB.gSdfPrimaryAlbedo == 0u ? groundDistance(origin, direction) : -1.f;
+        if (planeT > 0.f) span.y = min(span.y, planeT);
+#endif
 #if GPIS_UNIFIED_FIELD
         float cloudWeight = 0.f;
 #endif
@@ -332,13 +358,35 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
             return;
         }
 #endif
+#ifdef GPIS_SDF_GROUND
+        groundHit = !hit && planeT > 0.f && planeT < lightDistance;
+        previousGround = groundHit;
+        if (groundHit)
+        {
+            hit = true;
+            distance = planeT;
+            gradient = float3(0.f, 1.f, 0.f);
+        }
+#endif
         if (!hit)
         {
             if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.f, 0.f, 0.f, CB.gSdfPrimaryDistance != 0u ? -1.f : 0.f); return; }
+#if GPIS_SUNRISE_SKY
+            if (bounce == 0) light = sunriseBackground(direction);
+#endif
             radiance += throughput * light;
             break;
         }
+#if GPIS_SUNRISE_SKY
+        if (bounce == 0 && CB.gSdfPrimaryAlbedo == 0u)
+        {
+            sunriseHaze(direction, distance, length(gField.boundsMax - gField.boundsMin), radiance, throughput);
+        }
+#endif
         origin += distance * direction;
+#ifdef GPIS_SDF_GROUND
+        if (groundHit) origin.y = 0.f;
+#endif
         float n2 = dot(gradient, gradient);
         if (!(n2 > 0.f) && CB.gSdfPrimaryAlbedo == 0u) break;
         float3 normal = n2 > 0.f ? gradient * rsqrt(n2) : -direction;
@@ -367,13 +415,18 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #if GPIS_BAKED_CLOUD
         float3 albedo = CB.gCloudColor;
 #elif GPIS_BAKED_MATERIAL
+#ifdef GPIS_SDF_GROUND
+        float3 albedo = CB.gGroundAlbedo;
+        if (!groundHit) albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u);
+#else
         float3 albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u);
+#endif
 #elif GPIS_UNIFIED_FIELD && !GPIS_BAKED_MOUNTAIN
         float3 albedo = CB.gCloudColor;
         if (cloudWeight < 1.f)
-            albedo = lerp(meshAlbedo(origin, direction, normal, pathLength * pixelAngle), CB.gCloudColor, cloudWeight);
+            albedo = lerp(sampleMeshAlbedo(meshSurfaceUV(origin), direction, normal, pathLength * pixelAngle), CB.gCloudColor, cloudWeight);
 #else
-        float3 albedo = meshAlbedo(origin, direction, normal, pathLength * pixelAngle);
+        float3 albedo = sampleMeshAlbedo(meshSurfaceUV(origin), direction, normal, pathLength * pixelAngle);
 #endif
         if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(albedo, hitAlpha); return; }
         throughput *= albedo;
@@ -381,7 +434,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         float cosLight = saturate(dot(normal, CB.gSunDirection));
         if (cosLight > 0.f && any(CB.gSunIrradiance > 0.f))
         {
-            if (sunVisible(origin, gradient, flightSeed, groupIndex))
+            if (sunVisible(origin, gradient, flightSeed, groupIndex, spacing, !groundHit))
                 radiance += throughput * CB.gSunIrradiance * (cosLight * 0.31830988618f);
         }
 #endif

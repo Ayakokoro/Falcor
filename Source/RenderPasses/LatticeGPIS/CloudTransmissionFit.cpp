@@ -14,12 +14,13 @@ using V3 = openvdb::Vec3d;
 using Coord = openvdb::Coord;
 constexpr int kSteps = 20;
 constexpr double kStep = .02; // dimensionless offset of mu / sigma
-constexpr int kSupport = 12; // 3 * maxEll / latticeSpacing
+constexpr int kSupport = int(3 * kMaxLengthRatio / kMinSpacingRatio);
 
 struct Access
 {
     openvdb::FloatGrid::ConstAccessor fine, average, mean, sigma;
     openvdb::Vec3SGrid::ConstAccessor diag, off;
+    double spacing;
 };
 
 // One normalized value on a 1D flight. Reuse the same Gaussian sequence for
@@ -69,12 +70,12 @@ void stencil(Stencil& s, const Access& grids, const Options& o, V3 p, V3 v, doub
             sigma += w * grids.sigma.getValue(at);
             const V3 d(grids.diag.getValue(at)), c(grids.off.getValue(at));
             const double projected = d.dot(v * v) + 2. * c.dot(V3(v.x()*v.y(), v.x()*v.z(), v.y()*v.z()));
-            ell += w * std::clamp(1. / std::sqrt(projected), .5 * o.ell, 2. * o.ell);
+            ell += w * std::clamp(1. / std::sqrt(projected), double(kMinLengthRatio) * o.ell, double(kMaxLengthRatio) * o.ell);
         }
     }
     if (sigma <= 0.) return;
     s.u = float(mu / sigma);
-    const double ratio = .5 * o.ell / ell;
+    const double ratio = grids.spacing / ell;
     const int radius = std::min(kSupport, int(std::ceil(3. / ratio)));
     const int center = int(std::floor(knot));
     s.first = center - radius + kSupport;
@@ -143,7 +144,7 @@ Offsets offsetsAt(const Access& grids, const Options& o, Coord node, double h)
     // length 0.75 and 1.5 coarse cells, capped at 4 and 8 prior lengths.
     constexpr int lines = 24;
     const double length = std::min(1.5 * h, 8. * o.ell);
-    const double knots = length / (.5 * o.ell);
+    const double knots = length / grids.spacing;
     const int steps = 2 * std::max(4, int(std::ceil(2. * knots)));
     std::vector<Stencil> fine(steps + 1), directional(steps + 1), average(steps + 1);
     std::vector<float> z(2 * kSupport + int(std::ceil(knots)) + 2);
@@ -203,6 +204,7 @@ void fitTransmission(Result& fields, const Options& o)
     fields.averageCalibrated = fields.average->deepCopy();
     fields.averageCalibrated->setName("average_calibrated_L1");
     const double h = fields.mean->voxelSize().x();
+    const double spacing = fields.fine->metaValue<float>("cloud.latticeSpacing");
     const float vacuum = 5.f * o.sigma;
     // The directional fit starts only on occupied average-density nodes. Its
     // adjusted length can put a dilute node below the extinction cutoff.
@@ -218,7 +220,7 @@ void fitTransmission(Result& fields, const Options& o)
     {
         const Access access{fields.fine->getConstAccessor(), fields.average->getConstAccessor(),
                             fields.mean->getConstAccessor(), fields.sigma->getConstAccessor(),
-                            fields.precisionDiag->getConstAccessor(), fields.precisionOff->getConstAccessor()};
+                            fields.precisionDiag->getConstAccessor(), fields.precisionOff->getConstAccessor(), spacing};
         for (size_t i = range.begin(); i < range.end(); ++i)
         {
             const Coord p = active[i];

@@ -22,6 +22,7 @@ struct LODOptions
     std::optional<int> coarseResolution; // SDF nodes per axis in the same world-space domain.
     std::optional<int> coarseMaterialResolution; // Optional independent material cell count.
     bool spatialFit = false; // Fit directional lengths at the same coarse nodes.
+    std::string momentFit = "none"; // "gradient" keeps ACF amplitude, "surface" also fits surface value variance.
 };
 
 struct BakeOptions

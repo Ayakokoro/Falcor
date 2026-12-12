@@ -1,0 +1,16 @@
+sceneBuilder.importScene("GroovedPlate.obj")
+
+sun = DirectionalLight("Sun")
+sun.direction = float3(0, -0.8, -0.6)
+sun.intensity = float3(4, 4, 4)
+sceneBuilder.addLight(sun)
+
+# Screen right is +X. The grooves run along Z.
+camera = Camera()
+camera.position = float3(0, 100, 0)
+camera.target = float3(0, 0, 0)
+camera.up = float3(0, 0, -1)
+camera.frameHeight = 24.0
+camera.focalLength = 1500.0
+camera.aspectRatio = 1.6
+sceneBuilder.addCamera(camera)

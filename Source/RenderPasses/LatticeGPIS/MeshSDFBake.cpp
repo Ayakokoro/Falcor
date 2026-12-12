@@ -52,6 +52,8 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
                      "Fine GP amplitude must be finite and nonnegative.");
         if (auto ell = options.lod->fineCorrelationLength)
             FALCOR_CHECK(std::isfinite(*ell) && *ell > 0.f, "Fine GP correlation length must be positive and finite.");
+        const auto& mode = options.lod->momentFit;
+        FALCOR_CHECK(mode == "none" || mode == "gradient" || mode == "surface", "Expected moment_fit none, gradient or surface.");
     }
     const uint64_t plane = uint64_t(n) * n;
     FALCOR_CHECK(plane <= std::numeric_limits<size_t>::max() / sizeof(float) / n, "SDF sample count exceeds addressable memory.");
@@ -134,26 +136,31 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
         const int coarseNodes = options.lod->coarseResolution.value_or(n / 2 + 1);
         auto coarse = MeshGPISLOD::fit(*grid, sigma, ell, spacingInEll, radiusInEll, options.lod->coarseResolution.value_or(0));
         float minEll = ell, maxEll = ell;
-        for (auto it = coarse.ell->cbeginValueOn(); it; ++it)
+        const auto& mode = options.lod->momentFit;
+        if (options.lod->spatialFit || mode != "none")
         {
-            minEll = std::min(minEll, *it);
-            maxEll = std::max(maxEll, *it);
-        }
-        if (options.lod->spatialFit)
-        {
-            auto spatial = MeshSpatial::fit(*grid, coarse, sigma, ell);
+            auto spatial = mode == "none" ? MeshSpatial::fit(*grid, coarse, sigma, ell)
+                                          : MeshSpatial::fitMoments(mesh, coarse, h, sigma, ell,
+                                                material ? material->samplesPerCell : 128, mode == "surface");
             coarse.mean->insertMeta("gpis.spatialVersion", openvdb::Int32Metadata(1));
             grids.insert(grids.end(), {spatial.precisionDiag, spatial.precisionOff});
-            // Bound all projected lengths, including oblique rays and the scalar fallback.
-            minEll = std::max(ell * .25f, minEll * .5f);
-            maxEll *= 2.f;
-            FALCOR_CHECK(std::isfinite(maxEll) && (std::sqrt(3.) * side + radiusInEll * maxEll) / (spacingInEll * ell) < 8388608.,
-                         "Directional kernel support exceeds single-precision lattice coordinates.");
+            minEll = spatial.minEll;
+            maxEll = spatial.maxEll;
         }
+        else
+            for (auto it = coarse.ell->cbeginValueOn(); it; ++it)
+            {
+                minEll = std::min(minEll, *it);
+                maxEll = std::max(maxEll, *it);
+            }
+        const float spacing = spacingInEll * minEll;
+        FALCOR_CHECK(std::isfinite(spacing) && spacing > 0.f && std::isfinite(maxEll) &&
+                     (std::sqrt(3.) * side + radiusInEll * maxEll) / spacing < 8388608.,
+                     "Kernel support exceeds single-precision lattice coordinates.");
         grid->insertMeta("gpis.lodVersion", openvdb::Int32Metadata(1));
         grid->insertMeta("gpis.fineSigma", openvdb::FloatMetadata(sigma));
         grid->insertMeta("gpis.fineEll", openvdb::FloatMetadata(ell));
-        grid->insertMeta("gpis.latticeSpacing", openvdb::FloatMetadata(spacingInEll * ell));
+        grid->insertMeta("gpis.latticeSpacing", openvdb::FloatMetadata(spacing));
         grid->insertMeta("gpis.kernelRadiusInEll", openvdb::FloatMetadata(radiusInEll));
         grid->insertMeta("gpis.minEll", openvdb::FloatMetadata(minEll));
         grid->insertMeta("gpis.maxEll", openvdb::FloatMetadata(maxEll));

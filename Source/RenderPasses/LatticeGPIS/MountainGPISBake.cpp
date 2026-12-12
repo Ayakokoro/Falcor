@@ -643,9 +643,10 @@ void bake(const std::filesystem::path& meshPath, const std::filesystem::path& ou
     const auto extremes = std::minmax_element(filtered.ell.data.begin(), filtered.ell.data.end());
     fineVDB->insertMeta("mountain.version", openvdb::Int32Metadata(1));
     fineVDB->insertMeta("mountain.fitVersion", openvdb::Int32Metadata(3));
+    fineVDB->insertMeta("mountain.latticeSpacingInEll", openvdb::FloatMetadata(latticeSpacingInEll));
     fineVDB->insertMeta("mountain.sigma", openvdb::FloatMetadata(sigma));
     fineVDB->insertMeta("mountain.ell", openvdb::FloatMetadata(ell));
-    fineVDB->insertMeta("mountain.latticeSpacing", openvdb::FloatMetadata(spacing));
+    fineVDB->insertMeta("mountain.latticeSpacing", openvdb::FloatMetadata(latticeSpacingInEll * std::min(ell, *extremes.first)));
     fineVDB->insertMeta("mountain.kernelRadiusInEll", openvdb::FloatMetadata(kernelRadiusInEll));
     fineVDB->insertMeta("mountain.minEll", openvdb::FloatMetadata(std::min(ell, *extremes.first)));
     fineVDB->insertMeta("mountain.maxEll", openvdb::FloatMetadata(std::max(ell, *extremes.second)));

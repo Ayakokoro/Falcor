@@ -13,13 +13,15 @@ struct UnifiedGPISParameters
     float blendWidth = 0.05f;
     bool surfaceEnabled = true;
     bool cloudEnabled = true;
+    bool densityFirst = false; ///< Store (terrain distance, VDB density) before decoding.
 
     bool operator==(const UnifiedGPISParameters& rhs) const;
 };
 
 namespace UnifiedGPISField
 {
-/** Build one world-space clipmap of (mean, amplitude, correlation length, cloud material weight). */
+Falcor::ref<Falcor::Buffer> createMeanTable(Falcor::ref<Falcor::Device> device);
+/** Pack GPIS parameters or the two raw inputs on exactly the same world-space lattice. */
 std::unique_ptr<MeshClipmap> create(Falcor::ref<Falcor::Device> device, std::shared_ptr<const MeshDistanceField> mesh,
                                     const std::filesystem::path& densityFile, const std::string& gridName,
                                     uint32_t resolution, uint32_t levelCount, const UnifiedGPISParameters& params);

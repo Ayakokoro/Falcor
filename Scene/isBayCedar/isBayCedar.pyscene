@@ -1,0 +1,60 @@
+"""Full isBayCedarA1 tree, with separate bark and thin leaf materials."""
+import json
+from pathlib import Path
+
+geometry = Path(__file__).resolve().parent / "geometry"
+if not (geometry / "model.json").is_file():
+    raise FileNotFoundError("Run Scene/isBayCedar/PrepareBayCedar.py with the path to isBayCedarA1.vks first.")
+model = json.loads((geometry / "model.json").read_text(encoding="utf8"))
+
+# The supplied VKS contains material IDs, but no diffuse colors or albedo map.
+bark = StandardMaterial("Bay cedar bark")
+bark.baseColor = float4(0.21, 0.106, 0.048, 1.0)
+bark.roughness = 0.88
+bark.metallic = 0.0
+bark.doubleSided = True
+
+leaves = StandardMaterial("Bay cedar foliage")
+leaves.baseColor = float4(0.116, 0.275, 0.035, 1.0)
+leaves.roughness = 0.62
+leaves.metallic = 0.0
+leaves.doubleSided = True
+leaves.thinSurface = True
+leaves.diffuseTransmission = 0.22
+leaves.transmissionColor = float3(0.22, 0.39, 0.052)
+
+for part, material in (("bark", bark), ("leaves", leaves)):
+    node = sceneBuilder.addNode("isBayCedarA1_" + part)
+    for index in range(model["parts"][part]["chunks"]):
+        path = geometry / f"{part}-{index:03d}.ply"
+        mesh = TriangleMesh.createFromFile(path, False)
+        if mesh is None:
+            raise RuntimeError(f"Cannot import {path}")
+        mesh.name = path.stem
+        sceneBuilder.addMeshInstance(node, sceneBuilder.addTriangleMesh(mesh, material))
+        del mesh
+
+ground = StandardMaterial("Ground")
+ground.baseColor = float4(0.33, 0.305, 0.255, 1.0)
+ground.roughness = 1.0
+sceneBuilder.addMeshInstance(sceneBuilder.addNode("Ground"),
+                             sceneBuilder.addTriangleMesh(TriangleMesh.createQuad(float2(1200, 1200)), ground))
+
+sky = EnvMap("../TriangleTree/Daylight.png")
+sky.intensity = 0.68
+sceneBuilder.envMap = sky
+sun = DirectionalLight("Sun")
+sun.direction = float3(0.69, -0.68, -0.25)
+sun.intensity = float3(4.6, 4.05, 3.15)
+sceneBuilder.addLight(sun)
+
+# Camera origin from the supplied world configuration. Fit the canopy at 16:10.
+camera = Camera()
+camera.position = float3(-26.58932, 14.94381, 78.83883)
+camera.target = float3(-16.5, 22.35, 0.0)
+camera.up = float3(0, 1, 0)
+camera.frameHeight = 24.0
+camera.focalLength = 29.4
+camera.nearPlane = 0.1
+camera.farPlane = 2000.0
+sceneBuilder.addCamera(camera)

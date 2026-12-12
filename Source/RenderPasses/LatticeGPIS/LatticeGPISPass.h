@@ -49,9 +49,14 @@ private:
         bool sdfDirectionalKernel = true;
         bool sdfSkyLighting = false;
         bool sdfSunEnabled = false;
+        bool sunriseSky = false; // Camera sky and aerial perspective for the textured spatial clipmap.
         float3 sdfSunDirection = float3(-.90f, .36f, .24f); // World direction from the hit towards the light.
         float3 sdfSunIrradiance = float3(6.8f, 6.1f, 5.f);
         float sdfSunSkyScale = .22f;
+        bool sdfUseSceneEnvMap = false;
+        bool sdfGroundEnabled = false;
+        float3 sdfGroundAlbedo = float3(.33f, .305f, .255f);
+        float sdfGroundHalfExtent = 600.f; // Square centered at world origin on y = 0.
         SdfMaterialMode sdfMaterialMode = SdfMaterialMode::Auto;
         bool sdfPrimaryAlbedo = false;
         bool sdfPrimaryDistance = false;
@@ -76,6 +81,9 @@ private:
         float kernelRadiusInEll = 3.f;
         float fieldBlendWidth = 0.04f;
         float fieldBandSigma = 0.f;
+        bool randomLatticePhase = false; // Shift the one-dimensional lattice once per spatial clipmap flight.
+        bool densityFirst = false;
+        bool refineDensityRoots = false;
         bool visualizeClipmap = false;
         bool surfaceEnabled = true;
         bool cloudEnabled = false;
@@ -101,6 +109,8 @@ private:
         bool usesFixedVolume() const { return usesBakedMountain() || usesBakedCloud(); }
         bool usesUnifiedField() const { return usesFixedVolume() || (sdfFile.empty() && kernelMode == KernelMode::Spatial); }
         bool showsClipmapVoxels() const { return !usesFixedVolume() && usesUnifiedField() && visualizeClipmap; }
+        bool decodesDensity() const { return densityFirst && usesUnifiedField() && !usesFixedVolume() && !visualizeClipmap; }
+        float activeBandSigma() const { return decodesDensity() ? 0.f : fieldBandSigma; }
         bool usesDualFieldShader() const { return !usesUnifiedField() && (cloudEnabled || !surfaceEnabled); }
         bool usesDensityShader() const { return !usesUnifiedField() && cloudEnabled && !cloudDensityFile.empty(); }
         UnifiedGPISParameters unifiedParameters() const;
@@ -130,7 +140,9 @@ private:
     std::unique_ptr<MountainGPISVolume> mpFixedVolume;
     std::unique_ptr<DensityClipmap> mpDensityClipmap;
     ref<ComputePass> mpTrace;
+    bool mUsingSceneEnvMap = false;
     ref<Buffer> mpStationaryWeights;
+    ref<Buffer> mpDensityMeanTable;
     float mStationarySpacingInEll = 0.f;
     int32_t mStationaryRadius = 0;
     float2 mStationaryInvVariance = float2(0.f);

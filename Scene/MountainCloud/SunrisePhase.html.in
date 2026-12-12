@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>云海 · 一维 Lattice 随机相位对照</title>
+<style>
+  :root {color-scheme:dark; background:#10131a; color:#f4f2ee; font:16px/1.6 system-ui,sans-serif}
+  body {max-width:1548px; margin:4vh auto; padding:0 3vw}
+  h1 {font-size:clamp(1.35rem,2.5vw,2.2rem); margin:0}
+  p,footer {color:#b4bbc8; font-size:.91rem}
+  header,nav {display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:1rem}
+  select {font:inherit; padding:.4rem; border:1px solid #465064; border-radius:.4rem; background:#202530}
+  section {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.65rem; margin-top:1.4rem}
+  figure {margin:0}
+  figcaption {margin-bottom:.6rem; font-weight:600; font-size:1.05rem}
+  img {display:block; width:100%}
+  .crop {position:relative; overflow:hidden; aspect-ratio:2.6; margin:.6rem 0; background:#242a38}
+  .crop img {position:absolute; width:393.846%; left:-133.846%; top:-378%; image-rendering:pixelated}
+  a {color:#f5c58f}
+  output {font-variant-numeric:tabular-nums}
+  footer {border-top:1px solid #414653; margin:2rem 0; padding-top:1rem; font-size:.8rem}
+  @media(max-width:800px){section{grid-template-columns:1fr}}
+</style>
+<main>
+  <header><h1>云海 · 一维 Lattice 随机相位</h1>
+    <nav><label>输入密度 <select id="input"><option value="unfiltered">未预过滤</option><option value="filtered">预过滤 σ = 0.0315</option></select></label>
+      <label>测量区域 <select id="roi"><option value="bank">前景云海</option><option value="stripes">主峰右下竖纹区</option><option value="frame">全画面</option></select></label></nav>
+  </header>
+  <p id="params"></p>
+  <section>
+    <figure id="reference"><figcaption>01　网格与体积路径追踪</figcaption></figure>
+    <figure id="fixed"><figcaption>02　GPIS 固定相位</figcaption></figure>
+    <figure id="random"><figcaption>03　GPIS 随机相位</figcaption></figure>
+  </section>
+  <p>每列下图放大同一处云顶。测量区域只改变统计值。RGB RMSE 使用色调映射前的线性值。列差 RMS 衡量相邻列平均亮度的变化，包含真实细节和剩余噪声。列差误差衡量这些变化与参考图之间的差异，越小越接近参考图。</p>
+  <p id="delta"></p>
+  <p>参考路径直接求山体三角形交点，按 VDB 密度采样自由程和各向同性多次散射。两种 GPIS 使用相同的 3 层 129³ Clipmap、漫反射着色和三次 Hermite 求交。比较两种 GPIS 时只有一维格点相位改变。</p>
+  <footer>Cloud data adapted from the <a href="https://media.disneyanimation.com/uploads/production/data_set_asset/1/asset/Cloud_Readme.pdf">Walt Disney Animation Studios Cloud Data Set</a>, © 2017 Disney Enterprises, Inc.
+    Scaled, rotated, composited and optionally filtered. Original and adapted cloud data under
+    <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>. Photo reference by <a href="https://coclouds.com/436/cumulus/2012-07-26/">Kevin Udy</a>.</footer>
+</main>
+<script>
+const report = __REPORT__;
+const images = __IMAGES__;
+const density = document.querySelector('#input'), roi = document.querySelector('#roi');
+document.querySelector('#params').textContent = '512 × 288　/　每像素 ' + report.samples + ' 次采样　/　同一机位、日光、天空和曝光';
+const modes = ['reference','fixed','random'];
+for (const mode of modes) {
+  const figure = document.getElementById(mode);
+  figure.insertAdjacentHTML('beforeend','<img alt="' + figure.textContent + '"><div class="crop"><img alt="云顶放大"></div><output></output>');
+}
+function update() {
+  const data = report[density.value][roi.value];
+  for (const mode of modes) {
+    const figure = document.getElementById(mode), row = data[mode];
+    for (const image of figure.querySelectorAll('img')) image.src = images[(density.value === 'filtered' ? '' : 'raw-') + mode];
+    figure.querySelector('output').textContent = (mode === 'reference' ? '参考图' : 'RGB RMSE ' + row.rgb_rmse.toFixed(5)) +
+      '　·　列差 RMS ' + row.column_step_rms.toFixed(5) +
+      (mode === 'reference' ? '' : '　·　列差误差 ' + row.column_step_error_rms.toFixed(5));
+  }
+  const changes = data.paired.half_delta_rgb_mse.map(v => v.toExponential(3));
+  document.getElementById('delta').textContent = '随机相位相对固定相位的线性 RGB 均方误差变化，前半样本为 ' + changes[0] +
+    '，后半样本为 ' + changes[1] + '。负值表示误差降低。';
+}
+density.onchange = roi.onchange = update;
+update();
+</script>
+</html>

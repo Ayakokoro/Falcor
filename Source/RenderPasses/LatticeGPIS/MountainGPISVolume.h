@@ -26,12 +26,14 @@ public:
     float latticeSpacing() const { return mLatticeSpacing; }
     float kernelRadiusInEll() const { return mKernelRadiusInEll; }
     bool hasSpatialFit() const { return bool(mpSpatialPrecision); }
+    bool hasGradientMoments() const { return mGradientMoments; }
 
 private:
     MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, Format format,
                        const char* meanName, bool filtered, bool directional);
     Falcor::ref<Falcor::Texture> mpMean, mpSigma, mpEll;
     Falcor::ref<Falcor::Buffer> mpSpatialPrecision;
+    bool mGradientMoments = false;
     Falcor::AABB mBounds;
     Falcor::int3 mCells;
     Falcor::float2 mFineParameters;

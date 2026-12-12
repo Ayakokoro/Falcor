@@ -76,7 +76,7 @@ struct Moments
 
     // Match the value and negative Hessian of the local covariance at zero lag.
     // For the squared exponential kernel these moments are sigma^2 and sigma^2 P.
-    M3 fit(const Options& o, float& sigma, float& ell) const
+    M3 fit(const Options& o, float& sigma, float& ell, float& shortest) const
     {
         const double prior = double(o.sigma) * o.sigma;
         const double scale = 1. / (double(o.ell) * o.ell);
@@ -95,9 +95,11 @@ struct Moments
         double total = 0.;
         for (int i = 0; i < 3; ++i)
         {
-            const double p = std::clamp(eigen[i] * trace / variance, .25 * scale, 4. * scale);
+            const double p = std::clamp(eigen[i] * trace / variance, scale / (kMaxLengthRatio * kMaxLengthRatio),
+                                        scale / (kMinLengthRatio * kMinLengthRatio));
             precision += outer(frame.col(i)) * p;
             total += p;
+            shortest = std::min(shortest, float(1. / std::sqrt(p)));
         }
         ell = float(std::sqrt(3. / total)); // Isotropic projection with the same trace.
         return precision;
@@ -207,6 +209,7 @@ Result fit(const Grid& density, const Options& o)
     });
 
     std::vector<float> mu(count, vacuum), sigma(count, 0.f), ell(count, o.ell);
+    std::vector<float> shortestBySlice(k, o.ell);
     const double priorPrecision = 1. / (double(o.ell) * o.ell);
     std::vector<openvdb::Vec3s> diag(count, openvdb::Vec3s(float(priorPrecision))), off(count, openvdb::Vec3s(0.f));
     tbb::parallel_for(0, k, [&](int z)
@@ -239,7 +242,7 @@ Result fit(const Grid& density, const Options& o)
                             m.gradSum += grad * w;
                             m.gradSquare += outer(grad) * w;
                         }
-                const M3 precision = m.fit(o, sigma[id], ell[id]);
+                const M3 precision = m.fit(o, sigma[id], ell[id], shortestBySlice[z]);
                 // Preserve the coarse extinction under the new isotropic prior.
                 // D and E share this mean so only the directional projection changes.
                 mu[id] = mean(rho[id], sigma[id], ell[id]);
@@ -274,10 +277,11 @@ Result fit(const Grid& density, const Options& o)
     put("cloud.sigma", o.sigma);
     put("cloud.ell", o.ell);
     put("cloud.extinctionScale", o.extinctionScale);
-    put("cloud.latticeSpacing", .5f * o.ell);
+    const float minEll = *std::min_element(shortestBySlice.begin(), shortestBySlice.end());
+    put("cloud.latticeSpacing", .5f * minEll);
     put("cloud.kernelRadiusInEll", 3.f);
-    put("cloud.minEll", .5f * o.ell);
-    put("cloud.maxEll", 2.f * o.ell);
+    put("cloud.minEll", minEll);
+    put("cloud.maxEll", kMaxLengthRatio * o.ell);
     if (o.transmissionSamples > 0) fitTransmission(result, o);
     return result;
 }

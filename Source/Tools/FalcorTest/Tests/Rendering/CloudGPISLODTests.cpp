@@ -41,6 +41,24 @@ openvdb::FloatGrid::Ptr cloudDensity(int tilt)
     }
     return grid;
 }
+
+// Even a uniform cloud has a transition to vacuum at its boundary. Verify
+// the global minimum against the stored tensors, including those edge nodes.
+double shortestLength(const CloudGPISLOD::Result& r, double fineEll)
+{
+    using M3 = openvdb::math::Mat3<double>;
+    double largest = 1. / (fineEll * fineEll);
+    const auto box = r.mean->evalActiveVoxelBoundingBox();
+    for (auto it = box.begin(); it; ++it)
+    {
+        const V3 d(r.precisionDiag->tree().getValue(*it)), c(r.precisionOff->tree().getValue(*it));
+        M3 q(d.x(), c.x(), c.y(), c.x(), d.y(), c.z(), c.y(), c.z(), d.z()), frame;
+        V3 eigen;
+        if (!openvdb::math::diagonalizeSymmetricMatrix(q, frame, eigen)) return 0.;
+        for (int i = 0; i < 3; ++i) largest = std::max(largest, eigen[i]);
+    }
+    return 1. / std::sqrt(largest);
+}
 } // namespace
 
 CPU_TEST(CloudGPISLODUniformPrior)
@@ -52,6 +70,8 @@ CPU_TEST(CloudGPISLODUniformPrior)
     const openvdb::CoordBBox box(Coord(0), Coord(o.coarseResolution - 1));
     ASSERT_TRUE(r.fine && r.mean && r.point && r.average && r.sigma && r.ell && r.precisionDiag && r.precisionOff);
     ASSERT_TRUE(r.calibrated && r.averageCalibrated);
+    EXPECT_EQ(r.fine->metaValue<float>("cloud.latticeSpacing"), .5f * r.fine->metaValue<float>("cloud.minEll"));
+    EXPECT_LT(std::abs(r.fine->metaValue<float>("cloud.minEll") - shortestLength(r, o.ell)), 1.e-6);
     EXPECT_EQ(r.averageCalibrated->getName(), "average_calibrated_L1");
     EXPECT_TRUE(r.fine->evalActiveVoxelBoundingBox() == fineBox);
     EXPECT_EQ(r.fine->activeVoxelCount(), fineBox.volume());
@@ -88,6 +108,7 @@ CPU_TEST(CloudGPISLODObliqueStripes)
     for (const int tilt : {1, -1})
     {
         const auto r = CloudGPISLOD::fit(*cloudDensity(tilt), o);
+        EXPECT_LT(std::abs(r.fine->metaValue<float>("cloud.latticeSpacing") - .5 * shortestLength(r, o.ell)), 1.e-6);
         const Coord center(o.coarseResolution / 2);
         // Point sampling aliases the dense crests into a constant. Filtering
         // lowers extinction, hence raises the mean, and retains residual energy.

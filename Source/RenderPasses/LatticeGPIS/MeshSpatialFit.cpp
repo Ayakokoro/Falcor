@@ -1,4 +1,5 @@
 #include "MeshSpatialFit.h"
+#include "MeshMaterialBake.h"
 #include "Core/Error.h"
 #include <algorithm>
 #include <cmath>
@@ -75,8 +76,28 @@ Moments sampleCell(const Access& src, const Access& dst, const Coord& cell, doub
     return result;
 }
 
-M3 fitPrecision(const Moments& m, double ell, double fineEll, double priorDerivativeVariance)
+void includeLength(Fit& fit, double length)
 {
+    fit.minEll = std::min(fit.minEll, float(length));
+    fit.maxEll = std::max(fit.maxEll, float(length));
+}
+
+Fit makeFit(const openvdb::FloatGrid& mean, float fineEll)
+{
+    Fit result;
+    result.minEll = result.maxEll = fineEll;
+    result.precisionDiag = openvdb::Vec3SGrid::create(openvdb::Vec3s(float(1. / (double(fineEll) * fineEll))));
+    result.precisionOff = openvdb::Vec3SGrid::create(openvdb::Vec3s(0.f));
+    result.precisionDiag->setName("precision_diag_L1");
+    result.precisionOff->setName("precision_off_L1");
+    result.precisionDiag->setTransform(mean.transform().copy());
+    result.precisionOff->setTransform(mean.transform().copy());
+    return result;
+}
+
+M3 fitPrecision(const Moments& m, double ell, double fineEll, double priorDerivativeVariance, Fit& fit)
+{
+    includeLength(fit, ell);
     const double baseline = 1. / (ell * ell);
     const M3 isotropic = M3::identity() * baseline;
     if (!m.count) return isotropic;
@@ -105,7 +126,11 @@ M3 fitPrecision(const Moments& m, double ell, double fineEll, double priorDeriva
     const double scale = std::min({1., upper / maxLog, -std::log(4.) / minLog});
     M3 precision = M3::zero();
     for (int i = 0; i < 3; ++i)
-        precision += outer(frame.col(i)) * (baseline * std::exp(logShape[i] * scale));
+    {
+        const double q = baseline * std::exp(logShape[i] * scale);
+        precision += outer(frame.col(i)) * q;
+        includeLength(fit, 1. / std::sqrt(q));
+    }
     return precision;
 }
 } // namespace
@@ -123,13 +148,7 @@ Fit fit(const openvdb::FloatGrid& fine, const MeshGPISLOD::Result& coarse, float
     const double ratio = double(fineCells) / cells;
     const int samples = std::min(2 * int(std::ceil(.5 * ratio)), 24);
     const double priorSlope = double(fineSigma) / fineEll;
-    Fit result;
-    result.precisionDiag = openvdb::Vec3SGrid::create(openvdb::Vec3s(float(1. / (double(fineEll) * fineEll))));
-    result.precisionOff = openvdb::Vec3SGrid::create(openvdb::Vec3s(0.f));
-    result.precisionDiag->setName("precision_diag_L1");
-    result.precisionOff->setName("precision_off_L1");
-    result.precisionDiag->setTransform(coarse.mean->transform().copy());
-    result.precisionOff->setTransform(coarse.mean->transform().copy());
+    Fit result = makeFit(*coarse.mean, fineEll);
     auto diag = result.precisionDiag->getAccessor();
     auto off = result.precisionOff->getAccessor();
     auto ell = coarse.ell->getConstAccessor();
@@ -172,12 +191,85 @@ Fit fit(const openvdb::FloatGrid& fine, const MeshGPISLOD::Result& coarse, float
                         pooled.second += sample.second;
                         pooled.count += sample.count;
                     }
-                const M3 q = fitPrecision(pooled, ell.getValue(node), fineEll, priorSlope * priorSlope);
+                const M3 q = fitPrecision(pooled, ell.getValue(node), fineEll, priorSlope * priorSlope, result);
                 diag.setValue(node, openvdb::Vec3s(float(q(0, 0)), float(q(1, 1)), float(q(2, 2))));
                 off.setValue(node, openvdb::Vec3s(float(q(0, 1)), float(q(0, 2)), float(q(1, 2))));
             }
         previous.swap(current);
     }
+    return result;
+}
+
+Fit fitMoments(const MeshDistanceField& mesh, MeshGPISLOD::Result& coarse, float fineSpacing,
+               float fineSigma, float fineEll, int samplesPerCell, bool fitValueVariance)
+{
+    FALCOR_CHECK(coarse.mean && coarse.sigma && coarse.ell && std::isfinite(fineSpacing) && fineSpacing > 0.f &&
+                 std::isfinite(fineSigma) && fineSigma >= 0.f && std::isfinite(fineEll) && fineEll > 0.f,
+                 "Invalid surface moment fit inputs.");
+    const auto moments = MeshMaterial::collectSurfaceMoments(mesh, *coarse.mean, samplesPerCell);
+    FALCOR_CHECK(!moments.empty(), "No mesh surface observations for the GPIS moment fit.");
+    const auto box = coarse.mean->evalActiveVoxelBoundingBox();
+    const double h = coarse.mean->voxelSize().x();
+    const double priorVar = double(fineSigma) * fineSigma;
+    const double priorGrad = priorVar / (double(fineEll) * fineEll);
+    // The tent spans one coarse cell on each side. Limit weakly observed directions to
+    // a finite support and keep the tensor positive definite after float quantization.
+    const double longest = std::max(h, double(fineEll));
+    const double shortest = std::max(.5 * fineSpacing, longest / 512.);
+    const double qMin = 1. / (longest * longest), qMax = 1. / (shortest * shortest);
+    Fit result = makeFit(*coarse.mean, fineEll);
+    auto diag = result.precisionDiag->getAccessor();
+    auto off = result.precisionOff->getAccessor();
+    auto amp = coarse.sigma->getAccessor();
+    auto ell = coarse.ell->getConstAccessor();
+    int64_t clampedShort = 0, clampedLong = 0;
+    for (auto it = box.begin(); it; ++it)
+    {
+        const Coord p = *it;
+        const double scalarEll = ell.getValue(p);
+        includeLength(result, scalarEll);
+        // With no surface observations use the spatially varying scalar ACF fit.
+        M3 q = M3::identity() * (1. / (scalarEll * scalarEll));
+        const auto found = moments.find(p);
+        if (found != moments.end())
+        {
+            const auto& m = found->second;
+            const double inv = 1. / m.weight;
+            const M3 covariance = m.second * inv - outer(m.first * inv) + M3::identity() * priorGrad;
+            if (fitValueVariance)
+            {
+                const double mean = m.valueFirst * inv;
+                const double var = std::max(0., m.valueSecond * inv - mean * mean);
+                amp.setValue(p, float(std::sqrt(priorVar + var)));
+            }
+            const double sigma = amp.getValue(p);
+            if (sigma > 0.)
+            {
+                // Project the covariance onto admissible precision matrices in the
+                // Frobenius norm. Preserve the eigenvalues' absolute scale.
+                M3 frame;
+                V3 eigen;
+                FALCOR_CHECK(openvdb::math::diagonalizeSymmetricMatrix(covariance, frame, eigen),
+                             "Could not diagonalize the surface gradient covariance.");
+                q = M3::zero();
+                for (int i = 0; i < 3; ++i)
+                {
+                    const double raw = eigen[i] / (sigma * sigma);
+                    clampedShort += raw > qMax;
+                    clampedLong += raw < qMin;
+                    const double precision = std::clamp(raw, qMin, qMax);
+                    q += outer(frame.col(i)) * precision;
+                    includeLength(result, 1. / std::sqrt(precision));
+                }
+            }
+        }
+        diag.setValue(p, openvdb::Vec3s(float(q(0, 0)), float(q(1, 1)), float(q(2, 2))));
+        off.setValue(p, openvdb::Vec3s(float(q(0, 1)), float(q(0, 2)), float(q(1, 2))));
+    }
+    coarse.mean->insertMeta("gpis.momentFit", openvdb::StringMetadata(fitValueVariance ? "surface" : "gradient"));
+    coarse.mean->insertMeta("gpis.momentNodes", openvdb::Int64Metadata(int64_t(moments.size())));
+    coarse.mean->insertMeta("gpis.clampedShortAxes", openvdb::Int64Metadata(clampedShort));
+    coarse.mean->insertMeta("gpis.clampedLongAxes", openvdb::Int64Metadata(clampedLong));
     return result;
 }
 } // namespace MeshSpatial

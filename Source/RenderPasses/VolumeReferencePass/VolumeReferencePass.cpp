@@ -1,4 +1,5 @@
 #include "VolumeReferencePass.h"
+#include "SunrisePathTracer.h"
 #include "Core/AssetResolver.h"
 #include "RenderGraph/RenderPassStandardFlags.h"
 #include <cmath>
@@ -6,6 +7,7 @@
 extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
 {
     registry.registerClass<RenderPass, VolumeReferencePass>();
+    registry.registerClass<RenderPass, SunrisePathTracer>();
 }
 
 VolumeReferencePass::VolumeReferencePass(ref<Device> device, const Properties& props) : RenderPass(device)

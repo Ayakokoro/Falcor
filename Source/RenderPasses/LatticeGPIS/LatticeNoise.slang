@@ -201,20 +201,26 @@ float2 observationRow(float4 weights, float x, float2 parameterSlope, bool cente
     return float2(weights.x, weights.y + dot(weights.zw, parameterSlope));
 }
 
-void varyingBirthMoments(LatticeProfile profile, float spacing, float radiusInEll, float2 slope, uint seed, bool centerSlope,
+int2 varyingPairRange(float grid, float radius)
+{
+    return int2(int(floor(grid - radius)) >> 1, int(ceil(grid + radius)) >> 1);
+}
+
+void varyingBirthMoments(LatticeProfile profile, float spacing, float radiusInEll, float2 slope, uint seed, float phase, bool centerSlope,
                          out float2 prior, out float3 gram)
 {
-    int reach = int(ceil(radiusInEll * profile.ell / spacing));
+    // The constraint stays at physical t=0, i.e. grid coordinate -phase.
+    int2 range = varyingPairRange(-phase, radiusInEll * profile.ell / spacing);
     prior = 0.f;
     gram = 0.f;
     [loop]
-    for (int pair = (-reach) >> 1; pair <= (reach >> 1); ++pair)
+    for (int pair = range.x; pair <= range.y; ++pair)
     {
         float2 z = latticeGaussianPair(pair, seed);
         [unroll]
         for (int lane = 0; lane < 2; ++lane)
         {
-            float distance = -float(2 * pair + lane) * spacing;
+            float distance = (-phase - float(2 * pair + lane)) * spacing;
             float4 weights = varyingWeight(distance, spacing, radiusInEll, profile);
             float2 row = observationRow(weights, distance / profile.ell, slope, centerSlope);
             prior += row * z[lane];
@@ -223,14 +229,15 @@ void varyingBirthMoments(LatticeProfile profile, float spacing, float radiusInEl
     }
 }
 
-VaryingBirth varyBirth(LatticeProfile profile, float spacing, float radiusInEll, float directionY, uint seed, float2 target)
+VaryingBirth varyBirth(LatticeProfile profile, float spacing, float radiusInEll, float directionY, uint seed, float2 target,
+                       float phase = 0.f)
 {
     VaryingBirth birth = {};
     birth.profile = profile;
     float2 slope = profile.gradientY * directionY;
     float2 prior;
     float3 gram;
-    varyingBirthMoments(profile, spacing, radiusInEll, slope, seed, false, prior, gram);
+    varyingBirthMoments(profile, spacing, radiusInEll, slope, seed, phase, false, prior, gram);
     float2 residual = target - prior;
     float det = gram.x * gram.z - gram.y * gram.y;
     if (det > 1.e-4f * gram.x * gram.z)
@@ -241,7 +248,7 @@ VaryingBirth varyBirth(LatticeProfile profile, float spacing, float radiusInEll,
         // Condition on the value and the centered derivative to avoid cancellation in det.
         birth.centerSlope = true;
         target.y -= (slope.x / profile.sigma - 0.5f * slope.y / profile.ell) * target.x;
-        varyingBirthMoments(profile, spacing, radiusInEll, slope, seed, true, prior, gram);
+        varyingBirthMoments(profile, spacing, radiusInEll, slope, seed, phase, true, prior, gram);
         residual = target - prior;
         float projection = gram.y / gram.x;
         float slopeVariance = gram.z - projection * gram.y;
@@ -254,12 +261,8 @@ VaryingBirth varyBirth(LatticeProfile profile, float spacing, float radiusInEll,
     return birth;
 }
 
-int2 varyingPairRange(float grid, float radius)
-{
-    return int2(int(floor(grid - radius)) >> 1, int(ceil(grid + radius)) >> 1);
-}
-
-float2 varyingCoefficientPair(int pair, float spacing, float radiusInEll, float directionY, uint seed, VaryingBirth birth)
+float2 varyingCoefficientPair(int pair, float spacing, float radiusInEll, float directionY, uint seed, VaryingBirth birth,
+                              float phase)
 {
     float2 z = latticeGaussianPair(pair, seed);
     if (birth.active)
@@ -267,7 +270,7 @@ float2 varyingCoefficientPair(int pair, float spacing, float radiusInEll, float 
         [unroll]
         for (int lane = 0; lane < 2; ++lane)
         {
-            float distance = -float(2 * pair + lane) * spacing;
+            float distance = (-phase - float(2 * pair + lane)) * spacing;
             if (abs(distance) < radiusInEll * birth.profile.ell)
             {
                 float4 b = varyingWeight(distance, spacing, radiusInEll, birth.profile);
@@ -304,20 +307,64 @@ VaryingLatticeSample finishVaryingSample(float4 sum, float variance, float direc
     return sample;
 }
 
-VaryingLatticeSample varyingSample(float t, float spacing, float radiusInEll, float directionY, LatticeProfile profile, uint seed, VaryingBirth birth)
+VaryingLatticeSample varyingSample(float t, float spacing, float radiusInEll, float directionY, LatticeProfile profile,
+                                   uint seed, VaryingBirth birth, float phase = 0.f)
 {
-    float grid = t / spacing;
+    float grid = t / spacing - phase;
     int2 range = varyingPairRange(grid, radiusInEll * profile.ell / spacing);
     float4 sum = 0.f;
     float variance = 0.f;
     [loop]
     for (int pair = range.x; pair <= range.y; ++pair)
     {
-        float2 z = varyingCoefficientPair(pair, spacing, radiusInEll, directionY, seed, birth);
+        float2 z = varyingCoefficientPair(pair, spacing, radiusInEll, directionY, seed, birth, phase);
         accumulateVaryingPair(pair, z, grid, spacing, radiusInEll, profile, sum, variance);
     }
     return finishVaryingSample(sum, variance, directionY, profile);
 }
+
+#if GPIS_GRADIENT_MOMENTS
+// Condition a world-space gradient with covariance variance * Q on its
+// derivative along the unit ray axis. z contains two independent N(0,1) draws.
+float3 latticeConditionedGradient(float3 axis, float3 baseGradient, float axialSlope, float variance,
+                                  float3 diagonal, float3 offDiagonal, float2 z)
+{
+    // Normalize Q before forming the Schur complement to keep the determinant
+    // independent of the scene's length scale. Off-diagonals are xy, xz, yz.
+    float scale = max(diagonal.x, max(diagonal.y, diagonal.z));
+    if (!(scale > 0.f)) return baseGradient + (axialSlope - dot(baseGradient, axis)) * axis;
+    float3 diag = diagonal / scale;
+    float3 off = offDiagonal / scale;
+    float3x3 Q = float3x3(diag.x, off.x, off.y,
+                          off.x, diag.y, off.z,
+                          off.y, off.z, diag.z);
+    float3 qd = mul(Q, axis);
+    float projected = dot(axis, qd);
+    // A zero-variance axis conveys no information about the two free components.
+    float3 gain = projected > 0.f ? qd / projected : axis;
+    float3 gradient = baseGradient + gain * (axialSlope - dot(baseGradient, axis));
+
+    float3 t = normalize(cross(axis, abs(axis.z) < 0.9f ? float3(0, 0, 1) : float3(0, 1, 0)));
+    float3 b = cross(axis, t);
+    float3 qt = mul(Q, t) - gain * dot(qd, t);
+    float3 qb = mul(Q, b) - gain * dot(qd, b);
+    float2 ab = max(0.f, float2(dot(t, qt), dot(b, qb)));
+    float bound = sqrt(ab.x * ab.y);
+    float xy = clamp(dot(t, qb), -bound, bound);
+    // Symmetric PSD square root (C + sqrt(det C) I) / sqrt(tr C + 2 sqrt(det C)).
+    // It remains well-defined for rank one, without dividing by a small pivot.
+    float rootDet = sqrt(max(0.f, ab.x * ab.y - xy * xy));
+    float norm2 = ab.x + ab.y + 2.f * rootDet;
+    if (norm2 > 0.f && variance > 0.f)
+    {
+        float2 noise = ((ab + rootDet) * z + xy * z.yx) * rsqrt(norm2);
+        gradient += sqrt(variance) * sqrt(scale) * (noise.x * t + noise.y * b);
+    }
+    // Remove roundoff along the ray so shading and subsequent flights agree
+    // with the derivative of the same cubic that produced this root.
+    return gradient + (axialSlope - dot(gradient, axis)) * axis;
+}
+#endif
 
 float3 latticeRawSurfaceGradient(float3 axis, float3 meanGradient, float axialSlope, float responseY, float transverseSD, uint seed)
 {

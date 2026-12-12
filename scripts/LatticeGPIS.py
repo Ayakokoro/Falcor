@@ -48,6 +48,20 @@ lengths. The mean, sigma and projected length are trilinear. The 1D lattice
 and cubic Hermite intersection use the same per-flight sampling as before.
 Set sdfDirectionalKernel=False to compare the scalar length on the same asset.
 Scene/PerforatedLayers/ValidateSpatial.py compares rotated and oblique views.
+
+For surface moment matching use --fit-lod --moment-fit surface (Python
+fit_lod=True, moment_fit="surface"). Triangles are clipped to coarse cells.
+Surface samples contribute area-weighted moments to the eight adjacent
+nodes. The baker adds the fine prior variance to Var(-mu) and its derivative
+variance to Cov(n - grad(mu)). It fits the absolute scale of Q by matching
+sigma^2 Q to this gradient covariance, bounding the principal lengths.
+Use moment_fit="gradient" to keep the original ACF amplitude, or "none"
+(default) for the original scalar or spatial_fit path. The moment modes
+enable directional rendering automatically and work without a texture.
+The ray uses interpolated d^T Q d and a cubic Hermite segment. At a hit,
+the tangent gradient is conditioned on the actual slope of this cubic.
+Scene/GroovedPlate/Validate.py compares the three fits with a triangle reference.
+
 For an SDF with fitted LODs, sdfSkyLighting=True selects the mountain sky
 and distant key. The default retains the original area light. To compare
 the textured Ridge mesh at 512 and 64 nodes per axis in this lighting, run
@@ -124,6 +138,22 @@ and clipmapLevels control this shared layout. fieldBlendWidth is measured in
 world-distance units. The field transitions between the mesh and density
 parameters before the ray samples its first zero crossing.
 
+Scene/MountainCloud/RenderSunrise.py uses the same spatial mode with a
+textured mountain range and an instanced Disney cloud bank. See Sunrise.md
+in that directory for asset preparation. On a textured spatial clipmap,
+sdfSunEnabled traces shadows through both materials. Set sunriseSky=True
+for a stylized sunrise background, sky fill and camera aerial perspective.
+Set randomLatticePhase=True to translate the 1D lattice independently for
+each primary, secondary and shadow flight in the spatial clipmap. This leaves
+the world-space clipmap and camera jitter unchanged. The default is False.
+Set densityFirst=True to interpolate raw density and terrain distance before
+decoding the GPIS parameters. This experiment disables octree band skipping.
+With refineDensityRoots=True, verify the candidate against the sampled field
+and refit shorter cubic segments when needed. Both options default to False.
+See Scene/MountainCloud/ValidateSunriseOrder.py for the matched PT controls.
+Run Scene/MountainCloud/ValidateSunrisePhase.py to compare the two phases
+with a separate triangle and heterogeneous-volume path tracer.
+
 For a standalone cloud with a fixed LOD, run this command from the repo root
 with the built tools on PATH.
     CloudGPISBake Scene/MountainCloud/CloudBand.vdb build/cloud-lod/CloudBand-512-64.vdb --resolution 512 --coarse-resolution 64
@@ -148,9 +178,11 @@ the mountain alone. It bakes one OpenVDB asset and accepts "fine",
 Scene/MountainCloud/ValidateMountainLOD.py compares these levels against the
 fine reference with paired ray samples.
 
-All kernel modes accept latticeSpacingInEll (default 0.5) and
-kernelRadiusInEll (default 3.0). Spacing is measured in units of the
-shortest correlation length and support radius in units of the local length.
+Live kernels default to latticeSpacingInEll=0.5 and kernelRadiusInEll=3.0.
+Native LOD assets use a common spacing of 0.5 times the minimum supported
+correlation length across levels and axes, including when loading older
+assets. Re-bake old transmission-calibrated clouds to update the calibration.
+The support radius is measured in units of the local length.
 The stationary support boundary rounds up to the next lattice knot.
 
 The reference nonstationary preset can be selected in the Mogwai console:
@@ -164,10 +196,11 @@ The reference nonstationary preset can be selected in the Mogwai console:
 from falcor import *
 
 
-def render_graph_LatticeGPIS(**field_and_kernel):
-    graph = RenderGraph("LatticeGPIS")
+def render_graph_LatticeGPIS(graph=None, renderer="LatticeGPISPass", **field_and_kernel):
+    if graph is None:
+        graph = RenderGraph("LatticeGPIS")
     field_and_kernel.setdefault("seed", 20261024)
-    graph.create_pass("GPIS", "LatticeGPISPass", field_and_kernel)
+    graph.create_pass("GPIS", renderer, field_and_kernel)
     graph.create_pass("Accumulate", "AccumulatePass", {"precisionMode": "Single"})
     graph.create_pass("Filmic", "ToneMapper", {
         "operator": "HejiHableAlu",

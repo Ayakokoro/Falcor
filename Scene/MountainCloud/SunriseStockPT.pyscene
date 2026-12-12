@@ -1,0 +1,10 @@
+# The stock PathTracer shades triangle meshes. The VDB is intentionally absent.
+sceneBuilder.importScene("../../build/sunrise/SunriseTerrain.obj")
+sceneBuilder.importScene("Sunrise.pyscene")
+sceneBuilder.envMap = EnvMap("../../build/sunrise/phase/stock-sky.hdr")
+
+sun = DirectionalLight("Sun")
+# Falcor uses the direction of propagation, while GPIS uses the direction to the sun.
+sun.direction = float3(-0.158, -0.141, 1.0)
+sun.intensity = float3(12.0, 5.4, 2.0)
+sceneBuilder.addLight(sun)

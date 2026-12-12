@@ -58,5 +58,18 @@ CPU_TEST(MeshSDFBakeResolutionAndDistance)
     EXPECT_THROW(MeshSDF::bake(files.mesh, files.output, 16, -1.));
     EXPECT_THROW(MeshSDF::bake(files.mesh, files.mesh, 16));
     EXPECT_EQ(GPISDensity::readFloatGrid(files.output, "sdf")->activeVoxelCount(), uint64_t(32) * 32 * 32);
+
+    MeshSDF::BakeOptions options;
+    auto& lod = options.lod.emplace();
+    lod.momentFit = "invalid";
+    EXPECT_THROW(MeshSDF::bake(files.mesh, files.output, 21, .125, options));
+    lod.momentFit = "surface";
+    MeshSDF::bake(files.mesh, files.output, 21, .125, options);
+    const auto fine = GPISDensity::readFloatGrid(files.output, "sdf");
+    const auto coarse = GPISDensity::readFloatGrid(files.output, "mean_L1");
+    EXPECT_EQ(coarse->metaValue<std::string>("gpis.momentFit"), "surface");
+    EXPECT_GT(coarse->metaValue<int64_t>("gpis.momentNodes"), 0);
+    EXPECT_GT(fine->metaValue<float>("gpis.minEll"), 0.f);
+    EXPECT_EQ(fine->metaValue<float>("gpis.latticeSpacing"), .5f * fine->metaValue<float>("gpis.minEll"));
 }
 }

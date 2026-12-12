@@ -62,6 +62,8 @@ target_sources(FalcorTest PRIVATE
     Tests/Rendering/MeshMaterialBakeTests.cpp
     Tests/Rendering/MeshGPISLODTests.cpp
     Tests/Rendering/MeshDirectionalCubic.cs.slang
+    Tests/Rendering/MeshGPISConditionedGradient.cpp
+    Tests/Rendering/MeshGPISConditionedGradient.cs.slang
     Tests/Rendering/MeshSpatialFitTests.cpp
 
     Tests/Sampling/AliasTableTests.cpp

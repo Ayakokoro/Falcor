@@ -3,6 +3,11 @@
 
 namespace CloudGPISLOD
 {
+// Relative to the fine prior. Calibration and rendering share a single lattice.
+constexpr float kMinLengthRatio = .5f;
+constexpr float kMaxLengthRatio = 2.f;
+constexpr float kMinSpacingRatio = .5f * kMinLengthRatio;
+
 struct Options
 {
     int fineResolution = 512;

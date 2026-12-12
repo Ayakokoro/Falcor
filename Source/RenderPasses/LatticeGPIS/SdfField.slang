@@ -19,6 +19,9 @@
 #ifndef GPIS_SPATIAL_FIT
 #define GPIS_SPATIAL_FIT 0
 #endif
+#ifndef GPIS_GRADIENT_MOMENTS
+#define GPIS_GRADIENT_MOMENTS 0
+#endif
 #define GPIS_NATIVE_GRID ((GPIS_BAKED_MOUNTAIN != 0) || (GPIS_SDF_LOD != 0) || (GPIS_BAKED_CLOUD != 0))
 
 #if GPIS_UNIFIED_FIELD
@@ -117,13 +120,53 @@ struct SdfField
 ParameterBlock<SdfField> gField;
 
 #if GPIS_SPATIAL_FIT
-float spatialRayLength(int3 node, float3 direction)
+SpatialPrecision loadSpatialPrecision(int3 node)
 {
     int3 size = gField.mountainCells + 1;
     uint index = uint(node.x + size.x * (node.y + size.y * node.z));
-    SpatialPrecision q = gField.spatialPrecision[index];
-    float projected = dot(q.diagonal.xyz, direction * direction)
-                    + 2.f * dot(q.offDiagonal.xyz, direction.xxy * direction.yzz);
+    return gField.spatialPrecision[index];
+}
+
+#if GPIS_GRADIENT_MOMENTS
+// Fetch the full matrix only at a root. The ray traversal still interpolates
+// only the eight scalar projections, so no matrix is live across its knots.
+SpatialPrecision spatialHitPrecision(int3 cell, float3 f)
+{
+    SpatialPrecision result = {};
+    [unroll] for (int j = 0; j < 8; ++j)
+    {
+        int3 offset = int3(j & 1, (j >> 1) & 1, j >> 2);
+        float3 w = lerp(1.f - f, f, float3(offset));
+        float weight = w.x * w.y * w.z;
+        SpatialPrecision q = loadSpatialPrecision(cell + offset);
+        result.diagonal += weight * q.diagonal;
+        result.offDiagonal += weight * q.offDiagonal;
+    }
+    return result;
+}
+
+float spatialLengthFromPrecision(float projected, out float derivative)
+{
+    float2 lengths = gField.spatialEllBounds.yx;
+    float2 bounds = 1.f / (lengths * lengths);
+    float q = clamp(projected, bounds.x, bounds.y);
+    float ell = rsqrt(q);
+    // Use the interior one-sided derivative at the endpoints of the valid range.
+    derivative = q == projected && bounds.x < bounds.y ? -0.5f * ell * ell * ell : 0.f;
+    return ell;
+}
+#endif
+
+float spatialRayPrecision(int3 node, float3 direction)
+{
+    SpatialPrecision q = loadSpatialPrecision(node);
+    return dot(q.diagonal.xyz, direction * direction)
+         + 2.f * dot(q.offDiagonal.xyz, direction.xxy * direction.yzz);
+}
+
+float spatialRayLength(int3 node, float3 direction)
+{
+    float projected = spatialRayPrecision(node, direction);
     float2 limits = gField.spatialEllBounds;
     return clamp(rsqrt(max(projected, 1.f / (limits.y * limits.y))), limits.x, limits.y);
 }

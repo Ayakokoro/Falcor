@@ -1,0 +1,5 @@
+newmtl GroovedPlate
+Kd 1 1 1
+Ks 0 0 0
+d 1
+map_Kd Albedo.png

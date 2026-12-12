@@ -1,5 +1,5 @@
 // One trilinear parameter field and one Gaussian coefficient sequence per flight.
-// Atlas channels are mean, amplitude, correlation length (all world units), and cloud weight.
+// Decoded channels are mean, amplitude, correlation length (all world units), and cloud weight.
 struct UnifiedFieldSample
 {
     float4 value, dx, dy, dz;
@@ -20,6 +20,10 @@ struct UnifiedFieldSample
         return p;
     }
 };
+
+#ifdef GPIS_DENSITY_FIRST
+#include "DensityFirst.slang"
+#endif
 
 struct UnifiedFieldCell
 {
@@ -48,7 +52,23 @@ struct UnifiedFieldCell
                     lerp(nodes[5] - nodes[4], nodes[7] - nodes[6], f.y), f.z);
         s.dy = lerp(x10 - x00, x11 - x01, f.z);
         s.dz = xy1 - xy0;
+#if GPIS_GRADIENT_MOMENTS && GPIS_SPATIAL_FIT
+        if (gField.spatialEnabled != 0u)
+        {
+            // Decode after interpolation. Both the lattice and the face cache
+            // consume ell and its one-sided derivatives in this cell.
+            float derivative;
+            s.value.z = spatialLengthFromPrecision(s.value.z, derivative);
+            s.dx.z *= derivative;
+            s.dy.z *= derivative;
+            s.dz.z *= derivative;
+        }
+#endif
+#ifdef GPIS_DENSITY_FIRST
+        return decodeDensity(s);
+#else
         return s;
+#endif
     }
 };
 
@@ -68,10 +88,16 @@ UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
         int3 node = grid.cell + int3(j & 1, (j >> 1) & 1, j >> 2);
         cell.nodes[j] = transition ? clipTransitionNode(grid.level, node, parentOffset) : clipNode(grid.level, node);
 #if GPIS_SPATIAL_FIT
-        // Project each corner before interpolation. Along this flight the three
-        // parameter fields stay trilinear and each ray segment stays cubic.
         if (gField.spatialEnabled != 0u)
+        {
+#if GPIS_GRADIENT_MOMENTS
+            // d^T Q d is linear in Q, so trilinear interpolation agrees with
+            // the full precision tensor used by the conditioned hit gradient.
+            cell.nodes[j].z = spatialRayPrecision(node, grid.indexDir * grid.voxelWidth);
+#else
             cell.nodes[j].z = spatialRayLength(node, grid.indexDir * grid.voxelWidth);
+#endif
+        }
 #endif
     }
     return cell;
@@ -86,10 +112,25 @@ groupshared float gUnifiedPairY[kUnifiedPairCapacity * kUnifiedGroupSize];
 struct UnifiedFlight
 {
     uint seed;
-    float spacing, radiusInEll;
+    float spacing, radiusInEll, phase;
     VaryingBirth birth;
     uint groupIndex;
-    int2 cachedPairs; // Inclusive bounds for this flight's seed and birth condition.
+    int2 cachedPairs; // Inclusive bounds for this flight's seed, phase and birth condition.
+
+    float knotTime(int knot)
+    {
+        return (float(knot) + phase) * spacing;
+    }
+
+    int firstKnotAfter(float t)
+    {
+        // A clipped segment can begin between knots. Resolve rounding at a
+        // coincident face with exactly the same arithmetic used for its end.
+        int knot = int(floor(t / spacing - phase));
+        if (knotTime(knot) > t) --knot;
+        else if (knotTime(knot + 1) <= t) ++knot;
+        return knot + 1;
+    }
 
     uint pairSlot(int pair)
     {
@@ -98,7 +139,7 @@ struct UnifiedFlight
 
     void cachePair(int pair)
     {
-        float2 z = varyingCoefficientPair(pair, spacing, radiusInEll, 1.f, seed, birth);
+        float2 z = varyingCoefficientPair(pair, spacing, radiusInEll, 1.f, seed, birth, phase);
         uint slot = pairSlot(pair);
         gUnifiedPairX[slot] = z.x;
         gUnifiedPairY[slot] = z.y;
@@ -126,18 +167,34 @@ struct UnifiedFlight
     {
         float4 lo, hi;
         cell.channelRange(lo, hi);
+#ifdef GPIS_DENSITY_FIRST
+        // A mixed cell is nonlinear. The nodal GPIS sign test applies only
+        // to cells whose density is everywhere below the vacuum threshold.
+        if (hi.y * gFogProfile.z > kDensityVacuumTarget && gFogProfile.x > 0.f) return 0.f;
+        lo = densityBackground(lo.x);
+        hi = densityBackground(hi.x);
+#endif
         if (lo.x <= 0.f && hi.x >= 0.f) return 0.f;
         float bound = 0.f;
         if (hi.y > 0.f)
         {
+            // Reject varying parameters before decoding the raw projected
+            // precision. Only a constant kernel admits the bound below.
+            if (any(lo.yz != hi.yz)) return 0.f;
+            float ell = hi.z;
+#if GPIS_GRADIENT_MOMENTS && GPIS_SPATIAL_FIT
+            if (gField.spatialEnabled != 0u)
+            {
+                float unused;
+                ell = spatialLengthFromPrecision(hi.z, unused);
+            }
+#endif
             // Coefficients corrected at birth are confined to its finite
             // support. Both endpoints of every later piece must miss it.
-            if (birth.active && t <= radiusInEll * (birth.profile.ell + hi.z) + spacing) return 0.f;
-            if (any(lo.yz != hi.yz)) return 0.f;
-            // Successive float(knot)*spacing endpoints can be farther than
-            // spacing by a pair of rounding errors on a long flight.
+            if (birth.active && t <= radiusInEll * (birth.profile.ell + ell) + spacing) return 0.f;
+            // Allow for rounding the phase addition and multiplication at both endpoints.
             float knotWidthBound = spacing + 2.4e-7f * cellEnd;
-            bound = constantParameterNoiseBound(hi.y, hi.z, min(knotWidthBound, max(0.f, cellEnd - t)));
+            bound = constantParameterNoiseBound(hi.y, ell, min(knotWidthBound, max(0.f, cellEnd - t)));
         }
         float margin = 1.e-5f * max(abs(lo.x), abs(hi.x));
         if (lo.x > bound + margin) return 1.f;
@@ -148,12 +205,12 @@ struct UnifiedFlight
     [mutating] VaryingLatticeSample noiseAt(float t, UnifiedFieldSample p, float3 indexDir)
     {
         LatticeProfile profile = p.rayProfile(indexDir);
-        float grid = t / spacing;
+        float grid = t / spacing - phase;
         int2 range = varyingPairRange(grid, radiusInEll * profile.ell / spacing);
         if (range.y - range.x >= kUnifiedPairCapacity)
         {
             cachedPairs = int2(0, -1);
-            return varyingSample(t, spacing, radiusInEll, 1.f, profile, seed, birth);
+            return varyingSample(t, spacing, radiusInEll, 1.f, profile, seed, birth, phase);
         }
 
         // Fill both ends of the difference: varying ell can grow the support in either direction.
@@ -179,14 +236,6 @@ struct UnifiedFlight
         return float2(p.value.x + n.value, p.rayDerivative(indexDir).x + n.slope);
     }
 };
-
-int unifiedNextKnot(float t, float spacing)
-{
-    int knot = int(floor(t / spacing));
-    if (float(knot) * spacing > t) --knot;
-    else if (float(knot + 1) * spacing <= t) ++knot;
-    return knot + 1;
-}
 
 // Find the leaf containing the current DDA cell, in integer units of the
 // active level. Its exit is capped at the next LOD boundary.
@@ -272,6 +321,11 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
     flight.seed = seed;
     flight.spacing = spacing;
     flight.radiusInEll = radiusInEll;
+#ifdef GPIS_RANDOM_LATTICE_PHASE
+    // Separate hash stream from the Gaussian pairs. Keep the phase across
+    // octree jumps and level changes, including the partial piece at birth.
+    flight.phase = (float(latticeHash(seed ^ 0xb5297a4du) >> 9) + 0.5f) / 8388608.f;
+#endif
     ClipRayGrid grid = beginClipRayGrid(origin, direction, 0.f, limit);
     bool positiveOnLeft = !conditioned;
     float orientation = 1.f;
@@ -326,7 +380,7 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
             {
                 float outgoingSlope = dot(birthGradient, direction);
                 float2 target = float2(-p.value.x, outgoingSlope - p.rayDerivative(grid.indexDir).x);
-                flight.birth = varyBirth(p.rayProfile(grid.indexDir), spacing, radiusInEll, 1.f, seed, target);
+                flight.birth = varyBirth(p.rayProfile(grid.indexDir), spacing, radiusInEll, 1.f, seed, target, flight.phase);
                 if (flight.birth.active)
                     birthEnd = radiusInEll * (flight.birth.profile.ell + gField.octreeMaxLength) + spacing;
                 left = float2(0.f, outgoingSlope);
@@ -343,11 +397,19 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                 else left = flight.jet(t, p, grid.indexDir);
                 if (t == 0.f) orientation = left.x < 0.f ? -1.f : 1.f;
             }
-            int nextKnot = unifiedNextKnot(t, spacing);
+            int nextKnot = flight.firstKnotAfter(t);
+#ifdef GPIS_REFINE_DENSITY_ROOTS
+            float subEnd = cellEnd;
+#endif
             [loop] while (t < cellEnd)
             {
-                float knotEnd = float(nextKnot) * spacing;
+                float knotEnd = flight.knotTime(nextKnot);
                 float end = min(knotEnd, cellEnd);
+#ifdef GPIS_REFINE_DENSITY_ROOTS
+                end = min(end, subEnd);
+                subEnd = cellEnd;
+                bool initialSide = positiveOnLeft;
+#endif
                 if (!(end > t)) return false; // Arclength exceeds float knot resolution.
                 float3 g = saturate(base + (end - grid.begin) * grid.indexDir);
                 UnifiedFieldSample q = cell.evaluate(g);
@@ -361,14 +423,40 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
                 if (latticeFirstDowncrossing(orientation * poly, orientation * right.x, positiveOnLeft, u))
                 {
                     float at = t + u * width;
-                    UnifiedFieldSample h = cell.evaluate(lerp(f, g, u));
+                    float3 hitLocal = lerp(f, g, u);
+                    UnifiedFieldSample h = cell.evaluate(hitLocal);
                     VaryingLatticeSample n = flight.noiseAt(at, h, grid.indexDir);
+#ifdef GPIS_REFINE_DENSITY_ROOTS
+                    // A steep vacuum fade can create a spurious crossing of the
+                    // Hermite approximant. Check the actual sample on this same
+                    // flight. Retry the left half first, retaining the birth jet
+                    // and lattice phase. Each new segment is still cubic.
+                    float mid = t + .5f * width;
+                    if (abs(h.value.x + n.value) > max(.02f * h.value.y, 1.e-5f) &&
+                        width > spacing / 256.f && t < mid && mid < end)
+                    {
+                        positiveOnLeft = initialSide;
+                        subEnd = mid;
+                        continue;
+                    }
+#endif
                     // Chain rule for the mean and local kernel parameters in all three
                     // axes; the actual Hermite slope fixes the axial component exactly.
                     float4 response = float4(1.f, n.parameterResponse, 0.f);
                     float3 grad = float3(dot(h.dx, response), dot(h.dy, response), dot(h.dz, response)) / grid.voxelWidth;
                     float axial = latticePolynomialJet(poly, u).y / width;
-                    float3 raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.variance) / h.value.z, seed);
+                    float3 raw;
+#if GPIS_GRADIENT_MOMENTS && GPIS_SPATIAL_FIT
+                    if (gField.spatialEnabled != 0u)
+                    {
+                        SpatialPrecision hitQ = spatialHitPrecision(grid.cell, hitLocal);
+                        float2 z = latticeGaussianPair(0, latticeHash(seed ^ 0x7c8a3579u));
+                        raw = latticeConditionedGradient(direction, grad, axial, n.variance,
+                                                         hitQ.diagonal.xyz, hitQ.offDiagonal.xyz, z);
+                    }
+                    else
+#endif
+                        raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.variance) / h.value.z, seed);
                     hitGradient = dot(raw, raw) > 0.f ? raw : -direction;
 #if GPIS_BAKED_MATERIAL
                     // Reconstruct from the root's ray distance in grid coordinates for the material lookup.
