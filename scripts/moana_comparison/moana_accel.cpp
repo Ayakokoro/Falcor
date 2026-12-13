@@ -45,6 +45,7 @@ struct Placement {
 };
 struct Object {
     RTCScene scene;
+    bool ocean = false;
     Vec center, half;
     std::vector<Placement> instances;
     std::vector<pb::Point3f> vertices;
@@ -98,6 +99,8 @@ static void occludedCallback(const RTCOccludedFunctionNArguments* args) {
     if (args->N!=1) std::abort();
     auto& ray=*reinterpret_cast<RTCRay*>(args->ray);
     const auto& o=*static_cast<const Object*>(args->geometryUserPtr);
+    // At the final diffuse surface Falcor traces straight environment shadows.
+    if (o.ocean) return;
     auto local=o.instances[args->primID].local(ray);
     RTCIntersectContext ctx;
     rtcInitIntersectContext(&ctx);
@@ -105,10 +108,11 @@ static void occludedCallback(const RTCOccludedFunctionNArguments* args) {
     if (local.tfar<0) ray.tfar=local.tfar;
 }
 
-static void addObject(PbrtScene& db,PbrtObject& src,uint32_t matBase) {
+static void addObject(PbrtScene& db,PbrtObject& src,uint32_t matBase, bool ocean) {
     if (src.placements.empty()||src.shapes.empty()) return;
     auto ptr=std::make_unique<Object>();
     auto& obj=*ptr;
+    obj.ocean=ocean;
     size_t nv=0,nt=0;
     for(auto& s:src.shapes) {
         nv+=db.geometry.meshes[s.meshID].positions.size();
@@ -193,12 +197,23 @@ pb::Primitive load() {
         std::cout<<"Reading "<<file<<std::endl;
         auto db=readPbrtScene(file,root,true);
         const uint32_t base=uint32_t(materials.size());
+        bool ocean=false;
+#if defined(MOANA_COAST)
+        ocean=std::filesystem::path(file).parent_path().filename()=="osOcean";
+        if (ocean) std::cout<<"PBRT water dielectric eta=1.1"<<std::endl;
+#endif
         for(const auto& m:db.geometry.materials) {
+            if (ocean) {
+                auto smooth=new pb::FloatConstantTexture(0.f);
+                materials.push_back(new pb::DielectricMaterial(
+                    smooth,smooth,new pb::ConstantSpectrum(1.1f),nullptr,nullptr,true));
+                continue;
+            }
             auto c=glm::clamp(m.baseColor,Vec(0),Vec(1));
             auto spectrum=new pb::RGBAlbedoSpectrum(*pb::RGBColorSpace::sRGB,pb::RGB(c.x,c.y,c.z));
             materials.push_back(new pb::DiffuseMaterial(new pb::SpectrumConstantTexture(spectrum),nullptr,nullptr));
         }
-        for(auto& o:db.objects) addObject(db,o,base);
+        for(auto& o:db.objects) addObject(db,o,base,ocean);
         std::cout<<"Cumulative prototypes "<<objects.size()<<" triangles "<<totalTris<<" placements "<<totalPlacements
                  <<" mesh instances "<<meshInstances<<" placed triangles "<<placedTris<<std::endl;
     }

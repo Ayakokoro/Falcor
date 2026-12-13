@@ -65,6 +65,11 @@ cbuffer CB
     float minPdf;
     float transmittanceThreshold;
     bool renderBackGround;
+    bool outputVoxelFootprint;
+#if USE_OCEAN_MESH
+    bool oceanEnabled;
+    float oceanIor;
+#endif
     float4 clearColor;
     uint2 selectedPixel;
     bool pickEnabled;
@@ -89,6 +94,9 @@ cbuffer CB
 
 #include "VoxelPayloadAddress.slang"
 #if VOXEL_INSTANCED_SCENE
+#if USE_OCEAN_MESH
+#include "Ocean.slang"
+#endif
 #include "VoxelInstanceResources.slang"
 #endif
 
@@ -775,6 +783,10 @@ float calcLightVisibility(HitResult hit, float3 direction, float3 mainNormal, fl
 float3 worldHitPoint(HitResult hit)
 {
 #if VOXEL_INSTANCED_SCENE
+#if USE_OCEAN_MESH
+    if (hit.placement.instanceID == kOceanInstance)
+        return hit.placement.segment.origin + hit.placement.t * hit.placement.segment.direction;
+#endif
     VoxelPrototype asset = voxelPrototypes[hit.placement.prototypeID];
     return voxelInstances[hit.placement.instanceID].toWorld(asset.originAndPitch.xyz + asset.originAndPitch.w*hit.cell,1);
 #else
@@ -854,7 +866,8 @@ bool sampleNullEvent(float coverage, inout UniformSampleGenerator sg, out float 
 }
 
 // Called only for a sampled surface. Its selection probability already accounts for C(v).
-float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
+float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout UniformSampleGenerator sg,
+                     RayCone cone, inout UniformSampleGenerator shadowSg, uint reflectionCount)
 {
     float3 posW = worldHitPoint(hit);
     LightSample ls = {};
@@ -865,6 +878,20 @@ float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout 
 
     ls.pdf = max(ls.pdf, minPdf);
     float3 mainNormal = surface.getMainNormal(ls.l, v);
+#if USE_OCEAN_MESH && MAX_BOUNCE > 0
+    // If path continuation can sample voxel -> water -> sky, exclude that
+    // interface from straight-line environment sampling to avoid counting it twice.
+    // At the final voxel, keep the direct preview's straight shadow approximation.
+    if (oceanEnabled && ls.fromEnvironment && reflectionCount < MAX_BOUNCE)
+    {
+        RayDesc shadow;
+        shadow.Origin = posW + mainNormal * shadowBias;
+        shadow.Direction = ls.l;
+        shadow.TMin = 0;
+        shadow.TMax = 3.402823466e38f;
+        if (intersectOcean(shadow).t > 0) return 0;
+    }
+#endif
     float visibility = calcLightVisibility(hit, ls.l, mainNormal, ls.distance, cone, shadowSg);
 
     if (visibility <= 0) return 0;
@@ -881,12 +908,27 @@ float4 renderBackground(float3 direction)
     return clearColor;
 }
 
+#if USE_OCEAN_MESH
+float3 oceanEnvironment(float3 direction)
+{
+#if USE_ENV_MAP
+    return gScene.envMap.eval(direction);
+#else
+    return clearColor.rgb;
+#endif
+}
+#endif
+
 float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, RayCone cone, inout UniformSampleGenerator shadowSg)
 {
     float3 radiance = 0;
     float3 throughput = 1;
     uint reflectionCount = 0;
     uint transmissionCount = 0;
+#if USE_OCEAN_MESH
+    uint oceanEvents = 0;
+    bool specularEscape = false;
+#endif
 #if USE_TRANSMISSION_ROULETTE
     uint consecutiveTransmissions = 0;
 #endif
@@ -894,6 +936,28 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
     [loop]
     while (true)
     {
+#if USE_OCEAN_MESH
+        if (hit.placement.instanceID == kOceanInstance)
+        {
+            // Keep ideal water interfaces available even in the direct-only preview.
+            if (oceanEvents++ >= 8) break;
+            InstanceRay ray = {};
+            ray.radius = hit.placement.segment.radius + hit.placement.t * cone.tanHalfAngle;
+            throughput *= scatterOcean(hit.placement.ocean, -v, Next(sg), ray.origin, ray.direction);
+            float unused;
+            hit = traceInstanceScene(ray, -1, (HitResult)0, cone, -1, OctreeQuery::FirstHit, 0, unused);
+            if (!hit.hit)
+                return float4(radiance + throughput * oceanEnvironment(ray.direction), 1);
+            if (reflectionLodMode == 1u)
+                cone.bias = ray.radius + hit.placement.t * cone.tanHalfAngle;
+            v = -ray.direction;
+            specularEscape = true;
+#if USE_TRANSMISSION_ROULETTE
+            consecutiveTransmissions = 0;
+#endif
+            continue;
+        }
+#endif
         VisibleMaterialRecord material = loadGBuffer(hit.payload);
         float coverage = material.thresholdedCoverage(localDirection(hit,v), transmittanceThreshold, coverageBlend);
 
@@ -934,7 +998,7 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
                 return float4(radiance + throughput * emission, 1.0f);
 #endif
             RayMarchingSurface surface = hitSurface(hit, material);
-            radiance += throughput * shadingDirect(hit, surface, v, sg, cone, shadowSg);
+            radiance += throughput * shadingDirect(hit, surface, v, sg, cone, shadowSg, reflectionCount);
             // The last allowed surface still receives direct light.
             if (reflectionCount >= MAX_BOUNCE)
                 break;
@@ -954,6 +1018,9 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             if (reflectionLodMode == 1u)
                 nextCone.tanHalfAngle = reflectedConeSlope(cone.tanHalfAngle, scatter, reflectionCount);
             reflectionCount++;
+#if USE_OCEAN_MESH
+            specularEscape = false;
+#endif
 #if USE_TRANSMISSION_ROULETTE
             consecutiveTransmissions = 0;
 #endif
@@ -962,6 +1029,10 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         HitResult nextHit = traceNextSurface(hit, l, nextCone, passThrough);
         if (!nextHit.hit)
         {
+#if USE_OCEAN_MESH
+            if (specularEscape)
+                return float4(radiance + throughput * oceanEnvironment(l), 1);
+#endif
             // A chain of null events still sees the camera background.
             // Environment light after scattering is estimated by direct sampling.
             if (passThrough && reflectionCount == 0)
@@ -1071,7 +1142,11 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
     float coverage;
     HitResult hit = traceInstanceScene(ray, -1, (HitResult)0, primaryCone, -1,
         coverageView ? OctreeQuery::Coverage : OctreeQuery::FirstHit, 0.0f, coverage);
-    uint octreeMaxDepth = hit.hit ? voxelPrototypes[hit.placement.prototypeID].shapeAndDepth.w : 0;
+    bool voxelHit = hit.hit;
+#if USE_OCEAN_MESH
+    voxelHit = voxelHit && hit.placement.instanceID != kOceanInstance;
+#endif
+    uint octreeMaxDepth = voxelHit ? voxelPrototypes[hit.placement.prototypeID].shapeAndDepth.w : 0;
 #else
     if (octreeMaxDepth == 0)
         return psOut;
@@ -1086,12 +1161,34 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
     float coverage;
     HitResult hit = traceOctree(from, direction, -1, 0, primaryLodCone(primaryCone), initialDistance, -1,
                                 coverageView ? OctreeQuery::Coverage : OctreeQuery::FirstHit, coverage);
+    bool voxelHit = hit.hit;
 #endif
+
+    // Optional raw diagnostic for camera calibration. Use the same ray cone
+    // as the LOD test at the first intersection, before stochastic coverage.
+    if (outputVoxelFootprint)
+    {
+        psOut.color = 0;
+        if (voxelHit)
+        {
+#if VOXEL_INSTANCED_SCENE
+            float distance = hit.placement.t;
+            float cells = 2.f * distance * coneTan / worldCellLength(hit, direction);
+            uint prototype = hit.placement.prototypeID;
+#else
+            float distance = initialDistance + max(dot(hit.cell - from, direction), 0.f);
+            float cells = 2.f * distance * coneTan;
+            uint prototype = 0;
+#endif
+            psOut.color = float4(cells, cells / hit.nodeSize, float(prototype + 1), 1.f);
+        }
+        return psOut;
+    }
 
     if (pickEnabled && all(pixel == selectedPixel))
     {
         VoxelSelection selection = {};
-        if (hit.hit)
+        if (voxelHit)
         {
             selection.valid = 1;
             selection.gbIndex = globalPayloadIndex(hit.payload);

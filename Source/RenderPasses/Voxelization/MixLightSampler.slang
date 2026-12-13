@@ -17,6 +17,7 @@ ParameterBlock<EnvMapSampler> gEnvMapSampler;
 
 struct LightSample
 {
+    bool fromEnvironment;
     float3 l;
     float3 h;
     float distance;
@@ -178,6 +179,7 @@ bool inline sampleEnvMap<S : ISampleGenerator>(float3 posW, float3 v, RayMarchin
         ls.pdf += (1 - bsdfWeight) * gEnvMapSampler.evalPdf(ls.l);
 
     ls.lightColor = gEnvMapSampler.eval(ls.l);
+    ls.fromEnvironment = true;
     ls.distance = -1;
     return true;
 }

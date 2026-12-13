@@ -21,7 +21,8 @@ const std::string kDisplayShaderFile = "RenderPasses/Voxelization/DisplayNDF.ps.
 const std::string kOutputColor = "color";
 const std::string kBufferCountDefine = "RAY_MARCHING_BUFFER_COUNT";
 constexpr size_t kRayMarchingBufferByteLimit = size_t(1) << 30; // 1 GiB per resource.
-constexpr std::array<uint32_t, 7> kResolutionPresets{0, 32, 64, 128, 256, 512, 1024};
+constexpr uint32_t kWideResolution = 1280;
+constexpr std::array<uint32_t, 8> kResolutionPresets{0, 32, 64, 128, 256, 512, 1024, kWideResolution};
 constexpr uint32_t kMaterialRayCone = 1;
 
 struct PayloadRange
@@ -77,6 +78,7 @@ std::vector<PayloadRange> remapPayloads(std::vector<OctreeNode>& nodes, bool com
 
 uint2 outputSizeForPreset(uint32_t preset)
 {
+    if (preset == kWideResolution) return uint2(1280, 540);
     return preset == 0 ? uint2(1920, 1080) : uint2(preset);
 }
 
@@ -184,7 +186,7 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
         else if (key == "debug") mDebug = value;
     }
     FALCOR_CHECK(std::find(kResolutionPresets.begin(), kResolutionPresets.end(), mSelectedResolution) != kResolutionPresets.end(),
-        "outputResolution must be 0 (1920x1080) or a supported square preset: 32, 64, 128, 256, 512, 1024.");
+        "outputResolution must be 0 (1920x1080), 1280 (1280x540), or a square preset: 32, 64, 128, 256, 512, 1024.");
     mOutputResolution = outputSizeForPreset(mSelectedResolution);
     FALCOR_CHECK(mReflectionLodMode <= kMaterialRayCone, "reflectionLodMode must be 0 (inherit hit LOD) or 1 (material ray cone).");
     FALCOR_CHECK(std::isfinite(mMaterialSpreadScale) && mMaterialSpreadScale >= 0.f, "materialSpreadScale must be finite and nonnegative.");
@@ -214,6 +216,7 @@ Properties RayMarchingPass::getProperties() const
 {
     Properties props;
     props["showEnvironmentBackground"] = mRenderBackGround;
+    props["outputVoxelFootprint"] = mOutputVoxelFootprint;
     props["backgroundColor"] = mClearColor;
     return props;
 }
@@ -221,9 +224,12 @@ Properties RayMarchingPass::getProperties() const
 void RayMarchingPass::setProperties(const Properties& props)
 {
     const bool showEnvironment = props.get("showEnvironmentBackground", mRenderBackGround);
+    const bool footprint = props.get("outputVoxelFootprint", mOutputVoxelFootprint);
     const float3 color = props.get("backgroundColor", mClearColor);
     FALCOR_CHECK(all(isfinite(color)) && all(color >= float3(0.f)), "backgroundColor must contain three finite, nonnegative linear RGB values.");
     mOptionsChanged |= showEnvironment != mRenderBackGround || any(color != mClearColor);
+    mOptionsChanged |= footprint != mOutputVoxelFootprint;
+    mOutputVoxelFootprint = footprint;
     mRenderBackGround = showEnvironment;
     mClearColor = color;
 }
@@ -499,6 +505,10 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     else
         manifest.files.push_back(path);
 
+    // Release triangle build scratch space before loading the voxel payloads.
+    std::unique_ptr<OceanMesh> ocean;
+    if (!manifest.oceanDirectory.empty())
+        ocean = std::make_unique<OceanMesh>(mpDevice, context, manifest.oceanDirectory);
     std::vector<VoxelGridAsset> assets;
     for (const auto& file : manifest.files)
         assets.push_back(loadGrid(file));
@@ -543,9 +553,14 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     mGBufferSplits = std::move(splitEnds);
     mBufferCount = uint32_t(mGBufferSplits.size());
     mpVoxelInstances = std::move(instances);
+    mpOcean = std::move(ocean);
+    mOceanIor = manifest.oceanIor;
+    mOceanEnabled = true;
     mExtensionStatus = instanced ? fmt::format("Loaded {} voxel prototypes and {} instances.", assets.size(), manifest.instances.size())
                                 : (anyMasks ? "Visible material + paired masks" : "Visible material; no masks (Q=1)");
     std::cout << mExtensionStatus << std::endl;
+    if (mpOcean)
+        std::cout << "Ocean mesh: " << mpOcean->triangleCount << " triangles, eta=" << mOceanIor << std::endl;
     mpFullScreenPass = nullptr;
     mpDisplayNDFPass = nullptr;
     mFrameIndex = 0;
@@ -616,6 +631,12 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
     // ---- Step 2: Ray marching ----
     FALCOR_PROFILE(pRenderContext, "RayMarching");
     ref<Camera> pCamera = mpScene->getCamera();
+    // A camera switch or viewport resize can restore the window's aspect ratio.
+    if (mSelectedResolution == kWideResolution)
+    {
+        const float aspect = float(mOutputResolution.x) / float(mOutputResolution.y);
+        if (pCamera->getAspectRatio() != aspect) pCamera->setAspectRatio(aspect);
+    }
     if (!mSelectedVoxel)
     {
         mSelectedVoxel =
@@ -637,6 +658,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             defines.add(kBufferCountDefine, std::to_string(mBufferCount));
             const bool bricks = mpVoxelInstances ? mpVoxelInstances->hasBricks : bool(mLeafBrickBuffer);
             defines.add("USE_LEAF_BRICKS", bricks ? "1" : "0");
+            defines.add("USE_OCEAN_MESH", mpOcean ? "1" : "0");
             if (mpVoxelInstances)
             {
                 defines.add("VOXEL_INSTANCED_SCENE", "1");
@@ -694,6 +716,12 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         if (mpVoxelInstances)
         {
             mpVoxelInstances->bind(var);
+            if (mpOcean)
+            {
+                mpOcean->bind(var);
+                cb["oceanEnabled"] = mOceanEnabled;
+                cb["oceanIor"] = mOceanIor;
+            }
         }
         else
         {
@@ -719,6 +747,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         cb["selectedPixel"] = mSelectedPixel;
         cb["pickEnabled"] = mDebug;
         cb["renderBackGround"] = mRenderBackGround;
+        cb["outputVoxelFootprint"] = mOutputVoxelFootprint;
         cb["clearColor"] = float4(mClearColor, 0);
         cb["tanHalfFovY"] = std::tan(Falcor::focalLengthToFovY(pCamera->getFocalLength(), pCamera->getFrameHeight()) * 0.5f);
         cb["forcedLOD"] = mForcedLOD;
@@ -889,6 +918,13 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         widget.text("Ray-Marching Buffer Count: " + std::to_string(mBufferCount));
     }
     if (!mExtensionStatus.empty()) widget.text(mExtensionStatus);
+    if (mpOcean)
+    {
+        mOptionsChanged |= widget.checkbox("Ocean mesh", mOceanEnabled);
+        widget.tooltip("Trace the triangle ocean in Default draw mode. Disable to inspect the submerged voxels.");
+        widget.text(fmt::format("Ocean: {} triangles", mpOcean->triangleCount));
+        mOptionsChanged |= widget.var("Ocean IOR", mOceanIor, 1.0001f, 3.f, 0.001f);
+    }
     if (!mGBuffers.empty())
     {
         Gui::DropdownList modes = {{1, "Bitmask"}, {2, "Off"}};
@@ -1041,7 +1077,7 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         Gui::DropdownList list_res;
         for (uint32_t resolution : kResolutionPresets)
         {
-            list_res.push_back({resolution, std::to_string(resolution)});
+            list_res.push_back({resolution, resolution == kWideResolution ? "1280 x 540" : std::to_string(resolution)});
         }
         if (widget.dropdown("Output Resolution", list_res, mSelectedResolution))
         {
@@ -1060,7 +1096,7 @@ void RayMarchingPass::setScene(RenderContext* pRenderContext, const ref<Scene>& 
 {
     mpScene = pScene;
     if (mSelectedResolution != 0 && mpScene && mpScene->getCamera())
-        mpScene->getCamera()->setAspectRatio(1.f);
+        mpScene->getCamera()->setAspectRatio(float(mOutputResolution.x) / float(mOutputResolution.y));
     mpFullScreenPass = nullptr;
     mpDisplayNDFPass = nullptr;
     mInspectNode = false;

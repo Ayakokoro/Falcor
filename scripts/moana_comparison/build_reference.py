@@ -1,13 +1,15 @@
 """Link an isolated CPU PBRT executable against the baker's loader and Embree 3."""
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 scripts=Path(__file__).resolve().parent
 repo=scripts.parents[1]
 source=repo/'build/isMountainA-pbrt-reference-src/src/pbrt/cpu'
 build=repo/'build/isMountainA-pbrt-reference-build'
-work=repo/'build/moana-frame90'
+coast = '--coast' in sys.argv
+work=repo/('build/moana-coast-pbrt' if coast else 'build/moana-frame90')
 work.mkdir(exist_ok=True)
 embree=Path('E:/syc/dyagn/build/vcpkg_installed/x64-windows')
 lsv=repo/'LargeSceneVoxelization'
@@ -35,10 +37,36 @@ for header in ('Types.h','Triangle.h','AABB.h','SceneLoader.h','PbrtSceneLoader.
     (work/header).write_text(code.replace('std::popcount(', '__popcnt('), encoding='utf8')
 includes=[scripts,work,lsv,deps/'glm-src',deps/'stb-src',deps/'assimp-src/include',deps/'assimp-build/include',repo/'external/fmt/include',embree/'include']
 cl+=' '+' '.join('/I"'+str(d)+'"' for d in includes)
+compile_extra = ''
+extra_obj = ''
+if coast:
+    # Isolate the direct-light comparison in a separate copy of PathIntegrator.
+    # The input has one environment, ideal dielectric water and diffuse meshes.
+    # Keep both MIS strategies after the diffuse hit, skipping water for both.
+    code=(source/'integrators.cpp').read_text(encoding='utf8')
+    start=code.index('SampledSpectrum PathIntegrator::Li(')
+    end=code.index('SampledSpectrum PathIntegrator::SampleLd(',start)
+    body=code[start:end]
+    intersect='pstd::optional<ShapeIntersection> si = Intersect(ray);'
+    stop='if (depth++ == maxDepth)\n            break;'
+    assert body.count(intersect)==1 and body.count(stop)==1
+    body=body.replace(intersect, '''pstd::optional<ShapeIntersection> si;
+        if (anyNonSpecularBounces) {
+            if (IntersectP(ray)) break;
+        } else {
+            si = Intersect(ray);
+        }''')
+    body=body.replace(stop, '''if (IsNonSpecular(bsdf.Flags()) ? maxDepth < 1 : depth >= 8) break;
+        ++depth;''')
+    (work/'integrators.cpp').write_text(code[:start]+body+code[end:],encoding='utf8')
+    (work/'path.rsp').write_text(cl+f' /bigobj /Fo"{work}/integrators.obj" "{work}/integrators.cpp"')
+    compile_extra=f'cl @"{work}/path.rsp"\nif errorlevel 1 exit /b 1\n'
+    extra_obj=f'"{work}/integrators.obj" '
+    cl+=' /DMOANA_COAST=1'
 cl+=f' /arch:AVX2 /bigobj /Fo"{work}/adapter.obj" "{work}/adapter.cpp"'
 link=flags('link')
 libs=link[link.index('RELEASE\\LIBPBRT.LIB'):link.index('/MANIFEST')].strip()
-link=f'/nologo /INCREMENTAL:NO /OUT:"{work}/moana-pbrt.exe" "{work}/adapter.obj" pbrt_exe.dir/Release/pbrt.obj {libs} "{embree}/lib/embree3.lib" "{lsv}/build/Release/VoxelizationCore.lib" "{deps}/assimp-build/lib/Release/assimp-vc143-mt.lib"'
+link=f'/nologo /INCREMENTAL:NO /OUT:"{work}/moana-pbrt.exe" "{work}/adapter.obj" {extra_obj}pbrt_exe.dir/Release/pbrt.obj {libs} "{embree}/lib/embree3.lib" "{lsv}/build/Release/VoxelizationCore.lib" "{deps}/assimp-build/lib/Release/assimp-vc143-mt.lib"'
 (work/'cl.rsp').write_text(cl)
 (work/'link.rsp').write_text(link)
 cmd=work/'build.cmd'
@@ -47,7 +75,7 @@ call "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\Common7\\Tool
 if errorlevel 1 exit /b 1
 cl @"{work}/cl.rsp"
 if errorlevel 1 exit /b 1
-link @"{work}/link.rsp"
+{compile_extra}link @"{work}/link.rsp"
 exit /b %errorlevel%
 ''')
 subprocess.run([str(cmd)],cwd=build,check=True)

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Moana 整岛 · 第 90 帧</title>
+<title>Moana 整岛 · @@view@@</title>
 <style>
 :root{color-scheme:dark;font:16px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;background:#101619;color:#f2f4f3}
 *{box-sizing:border-box}
@@ -16,8 +16,8 @@ button{font:inherit;color:#dde4e8;cursor:pointer;border:1px solid #364549;paddin
 button:hover{border-color:#87a7ad}
 button[aria-pressed=true]{color:#101619;background:#c0eee6;border-color:#c0eee6}
 main{overflow:auto}
-#view{position:relative;--cut:50%;width:100%;aspect-ratio:1920/804;user-select:none;isolation:isolate}
-#view.full{width:1920px}
+#view{position:relative;--cut:50%;width:100%;aspect-ratio:@@width@@/@@height@@;user-select:none;isolation:isolate}
+#view.full{width:@@width@@px}
 img{pointer-events:none;position:absolute;inset:0;width:100%;height:auto;display:block}
 #ref{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
 #divider{pointer-events:none;position:absolute;inset:0 auto 0 var(--cut);border-left:2px solid white;filter:drop-shadow(0 0 3px #000)}
@@ -32,33 +32,51 @@ footer{margin-top:14px}
 p{max-width:1100px;color:#b4c3c8;font-size:14px}
 #regions{display:flex;gap:6px;flex-wrap:wrap;margin-top:16px;align-items:center}
 #regions button{font-variant-numeric:tabular-nums;font-size:14px}
+#details:not([hidden]){display:flex;justify-content:center;align-items:start;gap:12px;margin:18px auto 0}
+figure{margin:0;max-width:calc(50% - 6px)}
+figcaption{font-size:14px;color:#c0eee6;margin-bottom:5px}
+canvas{width:100%;display:block;image-rendering:pixelated}
 #roi{position:absolute;border:2px solid #c0eee6;box-shadow:0 0 0 1px #10161988,0 0 0 2200px #09101355;pointer-events:none}
 #view{overflow:hidden}
 </style>
-<header><h1>Moana 整岛 · 第 90 帧</h1><small>1920 × 804　 /　 1024 spp　 /　 +1.5 EV</small></header>
+<header><h1>Moana 整岛 · @@view@@</h1><small>@@width@@ × @@height@@　 /　 1024 spp　 /　 +@@exposure@@ EV</small></header>
 <nav><div>
 <button data-tab="split" aria-pressed="true">滑动对比</button>
 <button data-tab="ref" aria-pressed="false">PBRT 三角网格</button>
-<button data-tab="vox" aria-pressed="false">Falcor 体素</button>
+<button data-tab="vox" aria-pressed="false">@@model@@</button>
 <button data-tab="diff" aria-pressed="false">绝对差 ×4</button>
 </div><button id="zoom" aria-pressed="false">原始大小</button></nav>
 <main>
 <div id="view" data-mode="split">
-<img id="vox" src="@@voxel@@" width="1920" height="804" alt="Falcor 体素渲染">
-<img id="ref" src="@@pbrt@@" width="1920" height="804" alt="PBRT 三角网格渲染">
-<img id="diff" src="@@difference@@" width="1920" height="804" alt="线性 RGB 差值放大 4 倍">
+<img id="vox" src="@@voxel@@" width="@@width@@" height="@@height@@" alt="@@model@@渲染">
+<img id="ref" src="@@pbrt@@" width="@@width@@" height="@@height@@" alt="PBRT 三角网格渲染">
+<img id="diff" src="@@difference@@" width="@@width@@" height="@@height@@" alt="线性 RGB 差值放大 4 倍">
 <div id="divider"></div>
 <div id="roi" hidden></div>
 <input id="slider" type="range" min="0" max="1000" value="500" aria-label="调整左右图像分界线">
 </div>
 </main>
-<footer><span id="caption">左侧为 PBRT 三角网格，右侧为 Falcor 体素。拖动分界线查看细节。</span><small>cloudy-sunset_4K　 /　 环境光直接照明</small></footer>
-<div id="regions"><small>体素相对 PBRT 的平均亮度变化　</small></div>
-<p>两侧均使用整岛 20 个子场景、烘焙时的漫反射材质与曲线细分。PBRT v4 使用 Embree 加速求交。Falcor 使用四层 LOD 的体素网格，按帧采样镜头。差值由两侧的线性 RGB 计算，图像以相同曝光转换为 sRGB 显示。</p>
+<footer><span id="caption">左侧为 PBRT 三角网格，右侧为 @@model@@。拖动分界线查看细节。</span><small>cloudy-sunset_4K　 /　 环境光直接照明</small></footer>
+<div id="regions"><small>选区平均线性亮度变化（Falcor 相对 PBRT）</small></div>
+<section id="details" hidden>
+<figure><figcaption>PBRT 三角网格</figcaption><canvas id="refDetail"></canvas></figure>
+<figure><figcaption>@@model@@</figcaption><canvas id="voxDetail"></canvas></figure>
+</section>
+<p>@@description@@ 差值由两侧的线性 RGB 计算，图像以相同曝光转换为 sRGB 显示。</p>
 <script>
 const view=document.getElementById('view'),slider=document.getElementById('slider'),zoom=document.getElementById('zoom');
 const roi=document.getElementById('roi'),regions=document.getElementById('regions');
 const data=@@regions@@;
+const width=@@width@@,height=@@height@@;
+const details=document.getElementById('details');
+function showDetail(id,x,y,w,h){
+    const source=document.getElementById(id),canvas=document.getElementById(id+'Detail');
+    canvas.width=w;
+    canvas.height=h;
+    canvas.parentElement.style.width=Math.min(w*4,640)+'px';
+    const draw=()=>canvas.getContext('2d').drawImage(source,x,y,w,h,0,0,w,h);
+    if(source.complete)draw();else source.onload=draw;
+}
 for(const {label,box,change} of data){
     const item=document.createElement('button');
     item.textContent=label+'  '+change;
@@ -66,16 +84,18 @@ for(const {label,box,change} of data){
     item.onclick=()=>{
         for(const other of regions.querySelectorAll('button'))other.setAttribute('aria-pressed',other===item);
         roi.hidden=!box;
-        if(!box)return;
+        details.hidden=!box;
+        if(!box){slider.value=500;slider.oninput();return;}
         const [a,b,c,d]=box;
-        Object.assign(roi.style,{left:a/19.2+'%',top:b/8.04+'%',width:(c-a)/19.2+'%',height:(d-b)/8.04+'%'});
-        slider.value=Math.round((a+c)/3.84);
+        for(const id of ['ref','vox'])showDetail(id,a,b,c-a,d-b);
+        Object.assign(roi.style,{left:100*a/width+'%',top:100*b/height+'%',width:100*(c-a)/width+'%',height:100*(d-b)/height+'%'});
+        slider.value=Math.round(500*(a+c)/width);
         slider.oninput();
         if(view.classList.contains('full'))roi.scrollIntoView({block:'nearest',inline:'center'});
     };
     regions.appendChild(item);
 }
-const labels={split:document.getElementById('caption').textContent,ref:'PBRT v4 · 三角网格',vox:'Falcor · 体素网格',diff:'线性 RGB 绝对差放大 4 倍。越亮的区域差异越大。'};
+const labels={split:document.getElementById('caption').textContent,ref:'PBRT v4 · 三角网格',vox:'@@model@@',diff:'线性 RGB 绝对差放大 4 倍。越亮的区域差异越大。'};
 slider.oninput=()=>view.style.setProperty('--cut',slider.value/10+'%');
 const tabs=document.querySelectorAll('[data-tab]');
 for(const button of tabs)button.onclick=()=>{

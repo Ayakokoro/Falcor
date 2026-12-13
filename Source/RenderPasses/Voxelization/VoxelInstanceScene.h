@@ -24,6 +24,8 @@ struct VoxelSceneManifest
 {
     std::vector<std::filesystem::path> files;
     std::vector<VoxelInstancePlacement> instances;
+    std::filesystem::path oceanDirectory;
+    float oceanIor = 1.1f;
 
     static VoxelSceneManifest read(const std::filesystem::path& path);
 };

@@ -1,0 +1,31 @@
+"""Long-lens views calibrated to the 73.98-unit LOD0 cells of isMountainB."""
+import os
+from pathlib import Path
+
+from falcor import Camera, EnvMap, float3
+
+root = Path(os.getenv("MOANA_GRIDS", "C:/Users/user/MoanaVoxelBakes"))
+sceneBuilder.envMap = EnvMap.createFromFile(str(root / "camera/cloudy-sunset_4K-falcor-world.exr"))
+sceneBuilder.cameraSpeed = 5000.0
+
+
+def add_view(name, eye, target, focal_mm, far):
+    camera = Camera(name)
+    camera.position = float3(*eye)
+    camera.target = float3(*target)
+    camera.up = float3(0, 1, 0)
+    camera.frameHeight = 24.0
+    camera.aspectRatio = 1280.0 / 540.0
+    camera.focalLength = focal_mm
+    camera.apertureRadius = 0.0
+    camera.farPlane = far
+    # A very short near plane loses adjacent rows to inverse-VP roundoff at this range.
+    camera.nearPlane = 8500.0
+    sceneBuilder.addCamera(camera)
+
+
+# Keep the typical pixel just below the one-voxel LOD transition.
+add_view("Ridge overhead 74 deg", (-475316.881, 1757881.58, 56161.403),
+         (19000, 7400, -31000), 1100.0, 1943185.0)
+add_view("Whole island 27 deg", (-1740936.756, 910500.335, -200221.913),
+         (16500, 10900, -31000), 1200.0, 2103700.0)

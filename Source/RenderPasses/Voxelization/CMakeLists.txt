@@ -35,6 +35,9 @@ target_sources(Voxelization PRIVATE
     RayMarchingPass.h
     VoxelInstanceScene.cpp
     VoxelInstanceScene.h
+    OceanMesh.h
+    OceanMesh.cpp
+    Ocean.slang
     VoxelInstanceResources.slang
     VoxelInstanceTraversal.slang
     TransmissionLeafBricks.h

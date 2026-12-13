@@ -49,6 +49,9 @@ struct InstanceHit
     uint prototypeID;
     float t;
     InstanceRay segment;
+#if USE_OCEAN_MESH
+    OceanHit ocean; // Nearest boundary on this segment, retained across null events.
+#endif
 };
 
 struct LocalGridQuery

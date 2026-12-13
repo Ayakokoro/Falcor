@@ -52,10 +52,22 @@ VoxelSceneManifest VoxelSceneManifest::read(const std::filesystem::path& path)
     FALCOR_CHECK(prototypes.is_array() && !prototypes.empty() && prototypes.size() <= UINT32_MAX, "Invalid prototype list in {}", path.string());
     FALCOR_CHECK(instances.is_array() && !instances.empty() && instances.size() <= (1u << 24), "Invalid DXR instance count in {}", path.string());
     VoxelSceneManifest manifest;
+    if (json.contains("ocean"))
+    {
+        const auto& ocean = json.at("ocean");
+        auto directory = std::filesystem::u8path(ocean.at("directory").get<std::string>());
+        FALCOR_CHECK(!directory.empty(), "Empty ocean mesh directory in {}", path.string());
+        manifest.oceanDirectory = (path.parent_path() / directory).lexically_normal();
+        manifest.oceanIor = ocean.value("eta", 1.1f);
+        FALCOR_CHECK(std::isfinite(manifest.oceanIor) && manifest.oceanIor > 1.f && manifest.oceanIor <= 3.f,
+                     "Ocean eta must be in (1, 3].");
+    }
     for (const auto& prototype : prototypes)
     {
         auto file = std::filesystem::u8path(prototype.at("file").get<std::string>());
         FALCOR_CHECK(!file.empty(), "Empty voxel prototype filename in {}", path.string());
+        FALCOR_CHECK(manifest.oceanDirectory.empty() || file.filename() != "osOcean.bin",
+                     "Exclude osOcean.bin when using the ocean triangle mesh.");
         manifest.files.push_back((path.parent_path() / file).lexically_normal());
     }
     for (const auto& entry : instances)

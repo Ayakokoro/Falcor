@@ -21,6 +21,16 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
     if (limit >= 0.0f) desc.TMax = min(desc.TMax,limit);
     if (desc.TMax <= desc.TMin) return best;
 
+#if USE_OCEAN_MESH
+    OceanHit ocean = {};
+    if (oceanEnabled && mode == OctreeQuery::FirstHit && drawMode == ABSDFDrawMode::Default)
+    {
+        if (cursor.hit) ocean = cursor.placement.ocean;
+        else ocean = intersectOcean(desc);
+        if (ocean.t > 0) desc.TMax = ocean.t;
+    }
+#endif
+
     RayQuery<RAY_FLAG_SKIP_TRIANGLES> query;
     query.TraceRayInline(voxelSceneAS, RAY_FLAG_NONE, 255, desc);
     [loop] while (query.Proceed())
@@ -87,7 +97,8 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
         float radialRate = sqrt(0.5f*(uu+vv+length(float2(uu-vv,2.0f*uv))));
         RayCone localCone = { cone.tanHalfAngle * radialRate / rate,
                               (ray.radius + entryT*cone.tanHalfAngle) * radialRate };
-        if (ray.primary)
+        // Camera and specular ocean segments have no originating voxel.
+        if (ray.sourceSize == 0)
             localCone = primaryLodCone(localCone);
         float localCoverage;
         float threshold = mode == OctreeQuery::Shadow ? saturate((shadowSample-coverage)/max(1.0f-coverage,1e-30f)) : 0.0f;
@@ -119,6 +130,17 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
             }
         }
     }
+#if USE_OCEAN_MESH
+    if (ocean.t > 0 && (!best.hit || best.placement.t >= ocean.t))
+    {
+        best = (HitResult)0;
+        best.hit = true;
+        best.placement.instanceID = kOceanInstance;
+        best.placement.t = ocean.t;
+        best.placement.segment = ray;
+    }
+    best.placement.ocean = ocean;
+#endif
     return best;
 }
 

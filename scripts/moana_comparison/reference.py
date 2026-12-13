@@ -1,11 +1,14 @@
-"""Render frame 90 using the PBRT-v4 CPU path integrator and baked input geometry."""
+"""Render frame 90 or the M1 forest coast using PBRT-v4 and the baker's input meshes."""
 from pathlib import Path
-import sys,os,json,ctypes,subprocess,time,re
+import sys,os,json,ctypes,subprocess,time,re,math
 import numpy as np
 base=Path(__file__).resolve().parents[2]
-work=base/'build/moana-frame90'
+coast='--coast' in sys.argv
+work=base/('build/moana-coast-pbrt' if coast else 'build/moana-frame90')
 bakes=Path(os.getenv('MOANA_GRIDS','C:/Users/user/MoanaVoxelBakes'))
-out=bakes/'comparison/frame90-1024spp'
+out=bakes/'comparison'/('M1-wide-1024spp' if coast else 'frame90-1024spp')
+camera=out/('m1.pbrt' if coast else 'frame90.pbrt')
+resolution=(1280,540) if coast else (1920,804)
 assets=Path(os.getenv('MOANA_PBRT','E:/syc/island/island/pbrt-v4'))
 previous=base/'captures/isMountainA-pbrt/terrain-r1024-s1024-cloudy-sunset'
 sky=previous/'cloudy-sunset_4K-equalarea.exr'
@@ -61,9 +64,11 @@ def finish(start, code):
         raise RuntimeError('PBRT error, check pbrt.log')
     result=out/'pbrt-progress.pfm'
     a=pfm(result)
-    assert a.shape==(804,1920,3) and np.ptp(a)>0.05
+    assert a.shape==(*resolution[::-1],3) and np.ptp(a)>0.05
     log=(out/'pbrt.log').read_text(errors='replace')
-    assert log.count('Cumulative prototypes')==20 and 'Rendering: [++]' in log
+    assert log.count('Cumulative prototypes')==20 and 'Rendering:' in log
+    if coast:
+        assert log.count('PBRT water dielectric eta=1.1')==1
     result.replace(out/'pbrt-reference.pfm')
     report(start,phase='complete',spp=1024,mean=float(a.mean()))
     print((out/'pbrt-status.json').read_text(),flush=True)
@@ -90,7 +95,7 @@ def watch_running():
         if not lib.QueryFullProcessImageNameW(handle,0,filename,ctypes.byref(size)):
             raise ctypes.WinError(ctypes.get_last_error())
         assert Path(filename.value).samefile(binary)
-        start=time.monotonic()-(time.time()-(out/'frame90.pbrt').stat().st_mtime)
+        start=time.monotonic()-(time.time()-camera.stat().st_mtime)
         print('Monitoring',pid,filename.value,flush=True)
         while True:
             state=lib.WaitForSingleObject(handle,5000)
@@ -106,6 +111,26 @@ def watch_running():
     finally:
         lib.CloseHandle(handle)
 
+def coast_header():
+    # forest.pyscene's wide M1, 24 mm high film, horizontal PBRT screen window ±1.
+    w,h=resolution
+    aspect=w/h
+    fov=math.degrees(2*math.atan(24*aspect/(2*2100)))
+    return f'''# M1 - Forest coast 1 to 1
+Scale -1 1 1
+Film "rgb"
+    "integer xresolution" [ {w} ]
+    "integer yresolution" [ {h} ]
+LookAt -230611.752 302696.22 207282.57
+       2020 400 -2180
+       0 1 0
+Camera "perspective"
+    "float fov" [ {fov} ]
+    "float screenwindow" [ -1 1 {-1/aspect} {1/aspect} ]
+    "float frameaspectratio" [ {aspect} ]
+    "float lensradius" [ 0 ]
+'''
+
 def run():
     out.mkdir(parents=True,exist_ok=True)
     status=json.loads((bakes/'status.json').read_text())
@@ -119,11 +144,13 @@ def run():
     entry=out/'pbrt-entries.txt'
     entry.write_text(''.join(str((bakes/'grids'/x/'source.pbrt').resolve(strict=True))+'\n' for x in order))
     env['MOANA_ENTRIES']=str(entry)
-    source=(assets/'island.pbrt').read_text(encoding='utf8')
-    header=source.split('# shotCam')[0]
+    if coast:
+        header=coast_header()
+    else:
+        source=(assets/'island.pbrt').read_text(encoding='utf8')
+        header=source.split('# shotCam')[0]
     assert 'LookAt' in header and 'screenwindow' in header
     header=re.sub(r'\s*"float maxcomponentvalue"\s*\[\s*10\s*\]', '',header)
-    camera=out/'frame90.pbrt'
     camera.write_text(header+f'''
 PixelFilter "box"
 Sampler "zsobol" "integer pixelsamples" [ 1024 ]

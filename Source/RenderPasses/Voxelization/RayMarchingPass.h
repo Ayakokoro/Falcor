@@ -2,6 +2,7 @@
 #include "VoxelizationBase.h"
 #include "VoxelInspector.h"
 #include "VoxelInstanceScene.h"
+#include "OceanMesh.h"
 #include <Rendering/Lights/EnvMapSampler.h>
 #include <Core/Pass/FullScreenPass.h>
 #include <fstream>
@@ -53,6 +54,9 @@ private:
     GridData gridData{};
     std::vector<std::filesystem::path> filePaths;
     std::unique_ptr<VoxelInstanceScene> mpVoxelInstances;
+    std::unique_ptr<OceanMesh> mpOcean;
+    float mOceanIor = 1.1f;
+    bool mOceanEnabled = true;
     bool mFileListInitialized = false;
     std::string mFileListError;
 
@@ -68,6 +72,7 @@ private:
     bool mUseEmissiveLight;
     bool mDebug;
     bool mRenderBackGround;
+    bool mOutputVoxelFootprint = false;
     bool mLoadRequested = false; // One attempt per Read click (or explicit script autoLoad).
     int mForcedLOD = -1;  // -1=disabled, 0=finest leaf, 1..N=coarser levels
     int mMaxLODLevel = -1; // -1=no cap, N=never LOD-stop above this level (leaf=0)
