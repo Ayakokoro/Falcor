@@ -100,9 +100,10 @@ struct RayCone
     float bias;         // footprint radius at ray origin (cell-space), inherited from previous bounces
 };
 
-// Compare the primary pixel footprint to a node's full width during traversal.
-// Shading keeps the physical ray cone for subsequent scattering events.
-static const float kPrimaryLodFootprintScale = 2.0f;
+// Select the parent once the pixel diameter exceeds one child voxel width.
+// 2 * coneRadius > nodeSize / 2 is equivalent to 4 * coneRadius > nodeSize.
+// Only the primary traversal uses this scale. Shading keeps the physical cone.
+static const float kPrimaryLodFootprintScale = 4.0f;
 
 RayCone primaryLodCone(RayCone cone)
 {

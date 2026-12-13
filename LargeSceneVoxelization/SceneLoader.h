@@ -90,14 +90,19 @@ struct InstancedScene {
     std::vector<MaterialData> materials;
 };
 
+bool loadPbrtMeshInstances(const std::filesystem::path& path, const std::filesystem::path& assetRoot,
+                           InstancedScene& outScene, std::string& error, bool diffuseFallback);
+
 // Load an FBX (or any Assimp-supported) scene with instancing support.
 // Each mesh is expanded to world-space using its node transform.
 // Instanced meshes (same aiMesh referenced by multiple nodes) reuse the
 // same MeshData::meshID but produce separate geometry instances.
 class SceneLoader {
 public:
-    explicit SceneLoader(bool useSpecGlossMaterials = false)
-        : mUseSpecGlossMaterials(useSpecGlossMaterials) {}
+    explicit SceneLoader(bool useSpecGlossMaterials = false, std::filesystem::path pbrtAssetRoot = {},
+                         bool pbrtDiffuseFallback = false)
+        : mUseSpecGlossMaterials(useSpecGlossMaterials), mPbrtAssetRoot(std::move(pbrtAssetRoot)),
+          mPbrtDiffuseFallback(pbrtDiffuseFallback) {}
 
     bool load(const std::string& filePath, LoadedScene& scene) {
         Assimp::Importer importer;
@@ -180,6 +185,11 @@ public:
 
     // Load FBX, extract unique meshes in local space + instance transforms
     bool loadMeshInstances(const std::string& filePath, InstancedScene& outScene) {
+        auto extension = std::filesystem::path(filePath).extension().string();
+        for (char& c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (extension == ".pbrt")
+            return loadPbrtMeshInstances(filePath, mPbrtAssetRoot, outScene, mError, mPbrtDiffuseFallback);
+
         Assimp::Importer importer;
         uint32_t flags = aiProcessPreset_TargetRealtime_MaxQuality
                        | aiProcess_FlipUVs
@@ -288,6 +298,8 @@ private:
     std::string mError;
     std::string mSceneDir;
     bool mUseSpecGlossMaterials = false;
+    std::filesystem::path mPbrtAssetRoot;
+    bool mPbrtDiffuseFallback = false;
 
     // Cache of extracted embedded textures (Assimp *N paths → temp file paths)
     std::unordered_map<int, std::string> mEmbeddedTempFiles;

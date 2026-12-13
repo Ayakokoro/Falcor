@@ -243,7 +243,7 @@ inline LevelMergeResult executeLevel(
             // A sliver can survive the parent area cutoff while every finer
             // fragment is rejected. Only ancestors of occupied leaves have
             // a payload in the tree traversed by the renderer.
-            inTree = !leafTopology || leafTopology->keyToBFSIndex.contains(currentKey);
+            inTree = !leafTopology || leafTopology->findNode(currentKey) != OctreeNode::NoData;
             if (!inTree) ++outsideNodes;
         }
         if (!inTree) continue;
@@ -379,7 +379,7 @@ inline MergeResult execute(
         return {};
 
     auto octree = std::make_shared<OctreeBuilder::OctreeResult>(
-        OctreeBuilder::buildFromLeafKeys(leafKeys, maxDepth, firstBakedLevel));
+        OctreeBuilder::buildFromLeafKeys(std::move(leafKeys), maxDepth, firstBakedLevel));
 
     return MergeResult{
         level.nodesIdxPath,

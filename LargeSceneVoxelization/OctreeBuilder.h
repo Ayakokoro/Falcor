@@ -2,146 +2,95 @@
 #include "Types.h"
 #include "VoxelData.h"
 #include "PolygonGenerator.h"
-#include <unordered_set>
-#include <unordered_map>
-#include <vector>
+#include <bit>
 #include <iostream>
+#include <unordered_set>
+#include <vector>
 
 namespace OctreeBuilder {
 
-// Output of building the octree from a set of occupied node keys.
-// Mirrors the relevant outputs of PolygonGenerator after finalizeBFS().
 struct OctreeResult {
-    // BFS traversal order: one entry per occupied node
-    std::vector<PolygonGenerator::BFSNodeInfo> bfsOrder;
-
-    // Octree connectivity, parallel to bfsOrder
+    // Connectivity and payloads follow breadth-first order.
     std::vector<OctreeNode> octreeNodes;
-
-    // Only baked levels have payloads. Resolve them through octreeNodes[bfs].dataIndex.
     std::vector<VoxelData> gBuffer;
-
-    // Per-level node counts, indexed by level [0..maxDepth]
     std::vector<uint32_t> levelNodeCounts;
-
-    // Maps nodeKey -> bfsIndex for leaf nodes only.
-    // Used by AnalyzePhase to know where to write analysis results.
-    std::unordered_map<uint64_t, uint32_t> leafKeyToBFSIndex;
-
-    // All occupied keys -> bfsIndex (for parent aggregation child lookups)
-    std::unordered_map<uint64_t, uint32_t> keyToBFSIndex;
-
     uint32_t maxDepth = 0;
 
-    uint32_t totalNodes() const { return (uint32_t)octreeNodes.size(); }
+    uint32_t totalNodes() const { return static_cast<uint32_t>(octreeNodes.size()); }
+
+    uint32_t findNode(uint64_t key) const {
+        const uint32_t level = PolygonGenerator::levelFromKey(key);
+        if (level > maxDepth || octreeNodes.empty()) return OctreeNode::NoData;
+        const int3 cell = PolygonGenerator::cellFromKey(key);
+        if (glm::any(glm::greaterThanEqual(cell, int3(1u << level)))) return OctreeNode::NoData;
+        uint32_t index = 0;
+        for (uint32_t remaining = level; remaining > 0; --remaining) {
+            const uint32_t shift = remaining - 1;
+            const uint32_t octant = ((cell.x >> shift) & 1) | (((cell.y >> shift) & 1) << 1) |
+                                    (((cell.z >> shift) & 1) << 2);
+            const uint32_t bit = 1u << octant;
+            const auto& node = octreeNodes[index];
+            if (!(node.childMask & bit)) return OctreeNode::NoData;
+            index = node.childBase + std::popcount(node.childMask & (bit - 1));
+        }
+        return index;
+    }
 };
 
-// Build octree from a set of occupied leaf node keys.
-// Automatically derives ancestor keys up to root.
 inline OctreeResult buildFromLeafKeys(
-    const std::unordered_set<uint64_t>& leafKeys,
-    uint32_t maxDepth, uint32_t firstBakedLevel = 0)
+    std::unordered_set<uint64_t> leafKeys, uint32_t maxDepth, uint32_t firstBakedLevel = 0)
 {
-    // Step 1: Collect all occupied nodes (leaves + all ancestors)
-    std::unordered_set<uint64_t> occupiedNodes;
-    for (uint64_t leafKey : leafKeys) {
-        uint64_t key = leafKey;
-        while (true) {
-            occupiedNodes.insert(key);
-            uint32_t level = PolygonGenerator::levelFromKey(key);
-            if (level == 0) break;
-            int3 cell = PolygonGenerator::cellFromKey(key);
-            int3 parentCell = cell / 2;
-            key = PolygonGenerator::makeNodeKey(level - 1, parentCell);
-        }
-    }
-
-    //
     OctreeResult result;
     result.maxDepth = maxDepth;
     result.levelNodeCounts.assign(maxDepth + 1, 0);
-
-    struct BFSItem { int3 cellInt; uint32_t level; };
-    std::vector<BFSItem> queue;
-
-    // Start from root if occupied
-    uint64_t rootKey = PolygonGenerator::makeNodeKey(0, int3(0, 0, 0));
-    if (occupiedNodes.find(rootKey) != occupiedNodes.end())
-        queue.push_back({int3(0, 0, 0), 0});
-
-    size_t head = 0;
-    std::unordered_map<uint64_t, uint32_t> allKeyToBFS;
-
-    while (head < queue.size()) {
-        BFSItem item = queue[head++];
-        uint64_t nodeKey = PolygonGenerator::makeNodeKey(item.level, item.cellInt);
-
-        if (occupiedNodes.find(nodeKey) == occupiedNodes.end())
-            continue;
-
-        uint32_t bfsIndex = (uint32_t)result.bfsOrder.size();
-        result.bfsOrder.push_back({item.cellInt, item.level});
-        allKeyToBFS[nodeKey] = bfsIndex;
-        result.levelNodeCounts[item.level]++;
-
-        if (item.level < maxDepth) {
-            for (uint32_t ci = 0; ci < 8; ci++) {
-                int3 childCell = item.cellInt * 2 + int3(
-                    (int)(ci & 1), (int)((ci >> 1) & 1), (int)((ci >> 2) & 1));
-                uint64_t childKey = PolygonGenerator::makeNodeKey(item.level + 1, childCell);
-                if (occupiedNodes.find(childKey) != occupiedNodes.end())
-                    queue.push_back({childCell, item.level + 1});
+    {
+        std::unordered_set<uint64_t> ancestors;
+        for (uint64_t key : leafKeys) {
+            int3 cell = PolygonGenerator::cellFromKey(key);
+            for (uint32_t level = maxDepth; level > 0; --level) {
+                cell /= 2;
+                if (!ancestors.insert(PolygonGenerator::makeNodeKey(level - 1, cell)).second) break;
             }
         }
-    }
 
-    // Step 3: Allocate octree nodes and gBuffer
-    const size_t totalNodes = result.bfsOrder.size();
-    result.octreeNodes.resize(totalNodes);
+        const size_t totalNodes = leafKeys.size() + ancestors.size();
+        if (totalNodes > UINT32_MAX) throw std::runtime_error("Too many occupied octree nodes.");
+        result.octreeNodes.resize(totalNodes);
+        std::vector<uint64_t> queue;
+        queue.reserve(totalNodes);
+        if (totalNodes) queue.push_back(PolygonGenerator::makeNodeKey(0, int3(0)));
+
+        for (size_t index = 0; index < queue.size(); ++index) {
+            const uint64_t key = queue[index];
+            const uint32_t level = PolygonGenerator::levelFromKey(key);
+            ++result.levelNodeCounts[level];
+            if (level == maxDepth) continue;
+
+            const int3 firstChild = PolygonGenerator::cellFromKey(key) * 2;
+            const auto& occupied = level + 1 == maxDepth ? leafKeys : ancestors;
+            const uint32_t childBase = static_cast<uint32_t>(queue.size());
+            auto& node = result.octreeNodes[index];
+            for (uint32_t octant = 0; octant < 8; ++octant) {
+                const int3 child = firstChild + int3(octant & 1, (octant >> 1) & 1, (octant >> 2) & 1);
+                const uint64_t childKey = PolygonGenerator::makeNodeKey(level + 1, child);
+                if (!occupied.contains(childKey)) continue;
+                node.childMask |= 1u << octant;
+                queue.push_back(childKey);
+            }
+            if (node.childMask) node.childBase = childBase;
+        }
+        if (queue.size() != totalNodes) throw std::runtime_error("Invalid occupied octree keys.");
+    }
+    // Release the temporary keys before allocating the per-node voxel data.
+    std::unordered_set<uint64_t>().swap(leafKeys);
     allocateBakedPayloads(result.octreeNodes, result.levelNodeCounts, firstBakedLevel, result.gBuffer);
 
-    // Step 4: Build OctreeNode linkage (childBase, childMask, dataIndex)
-    for (uint32_t bfsIdx = 0; bfsIdx < totalNodes; bfsIdx++) {
-        auto& item = result.bfsOrder[bfsIdx];
-        OctreeNode& oct = result.octreeNodes[bfsIdx];
-
-        if (item.level < maxDepth) {
-            oct.childMask = 0;
-            uint32_t firstChildBFS = 0;
-            bool hasFirst = false;
-            for (uint32_t ci = 0; ci < 8; ci++) {
-                int3 childCell = item.cellInt * 2 + int3(
-                    (int)(ci & 1), (int)((ci >> 1) & 1), (int)((ci >> 2) & 1));
-                uint64_t childKey = PolygonGenerator::makeNodeKey(item.level + 1, childCell);
-                auto it = allKeyToBFS.find(childKey);
-                if (it != allKeyToBFS.end()) {
-                    oct.childMask |= (1u << ci);
-                    if (!hasFirst) { firstChildBFS = it->second; hasFirst = true; }
-                }
-            }
-            oct.childBase = hasFirst ? firstChildBFS : 0;
-        }
-    }
-
-    // Step 5: Build leafKey -> bfsIndex mapping for AnalyzePhase
-    for (uint32_t bfsIdx = 0; bfsIdx < totalNodes; bfsIdx++) {
-        auto& item = result.bfsOrder[bfsIdx];
-        if (item.level == maxDepth) {
-            uint64_t key = PolygonGenerator::makeNodeKey(item.level, item.cellInt);
-            if (leafKeys.find(key) != leafKeys.end())
-                result.leafKeyToBFSIndex[key] = bfsIdx;
-        }
-    }
-
-    result.keyToBFSIndex = std::move(allKeyToBFS);
-
-    std::cout << "  [OctreeBuilder] " << totalNodes << " nodes (";
-    for (uint32_t l = 0; l <= maxDepth; l++) {
-        if (l > 0) std::cout << ", ";
-        std::cout << "L" << l << "=" << result.levelNodeCounts[l];
+    std::cout << "  [OctreeBuilder] " << result.totalNodes() << " nodes (";
+    for (uint32_t level = 0; level <= maxDepth; ++level) {
+        if (level > 0) std::cout << ", ";
+        std::cout << "L" << level << "=" << result.levelNodeCounts[level];
     }
     std::cout << ")" << std::endl;
-
     return result;
 }
 

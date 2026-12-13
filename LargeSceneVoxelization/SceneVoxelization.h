@@ -11,6 +11,8 @@
 #include "MergePhase.h"
 #include "AnalyzePhase.h"
 #include "OctreeBuilder.h"
+#include "SpatialClip.h"
+#include "TileCheckpoints.h"
 #include "../Source/RenderPasses/Voxelization/VoxelizationMetadata.h"
 #include <array>
 #include <bit>
@@ -22,6 +24,7 @@
 #include <iostream>
 #include <filesystem>
 #include <string>
+#include <syncstream>
 
 struct ExplicitGridLayout {
     float3 origin{};
@@ -40,10 +43,15 @@ struct VoxelizationConfig {
     // Match Falcor's SceneBuilder::Flags::UseSpecGlossMaterials behavior.
     // FBX/GLTF materials use MetalRough by default; SpecGloss is opt-in.
     bool useSpecGlossMaterials = false;
+    std::filesystem::path pbrtAssetRoot;
+    bool pbrtDiffuseFallback = false;
 
     // Number of additional coarser levels. LOD 0 is the leaf data;
     // lodLevels=1 additionally generates tree level maxDepth-1, etc.
     uint lodLevels = 0;
+    uint clipTileSize = 0;
+    uint clipTileWorkers = 1;
+    std::filesystem::path tileCheckpoints;
 
     // 0 means unlimited. The default preserves the existing safety limit.
     uint maxPolygonsPerNode = SAFE_PER_NODE_POLYGON_LIMIT;
@@ -68,7 +76,7 @@ public:
         BakeTiming::Stage stage("Load scene");
         // ---- Phase 0: Load scene (instanced mode: unique meshes + transforms) ----
         std::cout << "Loading (instanced): " << fbxPath << std::endl;
-        SceneLoader loader(mConfig.useSpecGlossMaterials);
+        SceneLoader loader(mConfig.useSpecGlossMaterials, mConfig.pbrtAssetRoot, mConfig.pbrtDiffuseFallback);
         InstancedScene scene;
         if (!loader.loadMeshInstances(fbxPath, scene)) {
             std::cerr << "Failed to load: " << loader.getError() << std::endl;
@@ -216,8 +224,11 @@ public:
 
     // ---- Disk-backed pipeline ----
     bool processDisk(const std::string& fbxPath, const std::string& outputPath);
+    bool processDisk(const InstancedScene& scene, const std::string& outputPath, BakeTiming::Stage& stage);
 
 private:
+    bool processSpatial(const InstancedScene& scene, const std::string& outputPath, BakeTiming::Stage& stage);
+
     VoxelizationConfig mConfig;
     BakeProjectionFactory mMakeProjectionBatch;
     ClipPhase::ClipBackend mClipper;
@@ -464,7 +475,10 @@ private:
         GridData outGrid = mGrid;
         outGrid.solidVoxelCount = data.size();
         outGrid.maxPolygonCount = maxPolyPerNode;
-        outGrid.totalPolygonCount = uint32_t(totalPolygons);
+        // The v4 header's polygon count is a display statistic. Preserve the
+        // full count in the bake log and saturate the 32-bit header field.
+        outGrid.totalPolygonCount = static_cast<uint32_t>(
+            std::min<uint64_t>(totalPolygons, std::numeric_limits<uint32_t>::max()));
         // Publish metadata last so a failed replacement cannot expose mismatched material or masks.
         const auto metaPath = VoxelizationMetadata::sidecarPath(outputPath);
         if (std::filesystem::is_regular_file(metaPath)) std::filesystem::remove(metaPath);
@@ -515,12 +529,11 @@ private:
 inline bool SceneVoxelization::processDisk(
     const std::string& fbxPath, const std::string& outputPath)
 {
-    namespace fs = std::filesystem;
     BakeTiming::Stage stage("Load scene");
 
     // ---- Phase 0: Load scene (same as in-memory path) ----
     std::cout << "Loading (instanced): " << fbxPath << std::endl;
-    SceneLoader loader(mConfig.useSpecGlossMaterials);
+    SceneLoader loader(mConfig.useSpecGlossMaterials, mConfig.pbrtAssetRoot, mConfig.pbrtDiffuseFallback);
     InstancedScene scene;
     if (!loader.loadMeshInstances(fbxPath, scene)) {
         std::cerr << "Failed to load: " << loader.getError() << std::endl;
@@ -530,6 +543,13 @@ inline bool SceneVoxelization::processDisk(
               << "  Instances: " << scene.instances.size()
               << "  Materials: " << scene.materials.size() << std::endl;
 
+    return processDisk(scene, outputPath, stage);
+}
+
+inline bool SceneVoxelization::processDisk(
+    const InstancedScene& scene, const std::string& outputPath, BakeTiming::Stage& stage)
+{
+    namespace fs = std::filesystem;
     stage.next("Grid setup");
     if (!setupGrid(scene)) return false;
 
@@ -543,6 +563,9 @@ inline bool SceneVoxelization::processDisk(
                   << " to " << mMaxDepth << std::endl;
 
     std::cout << "  LODs: " << generatedLodLevels << " additional independently baked levels" << std::endl;
+
+    if (mConfig.clipTileSize)
+        return processSpatial(scene, outputPath, stage);
 
     // ---- Phase 1: Multi-threaded clip → shard files ----
     std::cout << "\n=== Phase 1: Clip ===" << std::endl;
@@ -675,6 +698,150 @@ inline bool SceneVoxelization::processDisk(
         std::cout << "Merge data kept in: " << mTmpDir << "/merge" << std::endl;
     }
 
+    stage.stop();
+    std::cout << "Done." << std::endl;
+    return true;
+}
+
+inline bool SceneVoxelization::processSpatial(
+    const InstancedScene& scene, const std::string& outputPath, BakeTiming::Stage& stage)
+{
+    namespace fs = std::filesystem;
+    const uint32_t firstLevel = mMaxDepth - mGeneratedLodLevels;
+    // Tile boundaries must also be cell boundaries at the coarsest baked level.
+    const uint32_t edge = std::clamp(mConfig.clipTileSize, 1u << mGeneratedLodLevels, 1u << mMaxDepth);
+    SpatialClip::Job clipping(scene, mGrid, mMaxDepth, edge, mNumThreads);
+    stage.next("Bin triangles and instances by clip tile");
+    auto tiles = clipping.bin();
+    std::cout << "  [Tiles] " << tiles.size() << " candidates, edge=" << edge << " leaf cells\n";
+
+    stage.next("Find occupied leaves");
+    std::unordered_set<uint64_t> leaves;
+    std::vector<size_t> active;
+    for (size_t index = 0; index < tiles.size(); ++index) {
+        if (clipping.collectLeaves(tiles[index], leaves)) active.push_back(index);
+        else tiles[index].workers.clear();
+        if ((index + 1) % 128 == 0 || index + 1 == tiles.size())
+            std::cout << "  [Tiles] occupancy " << index + 1 << "/" << tiles.size()
+                      << ", " << leaves.size() << " leaves\n";
+    }
+    if (leaves.empty()) throw std::runtime_error("Spatial clip produced no occupied leaves.");
+    stage.next("Build common octree");
+    auto octree = OctreeBuilder::buildFromLeafKeys(std::move(leaves), mMaxDepth, firstLevel);
+    initExtensions(octree.gBuffer.size());
+    const AnalyzePhase::AnalyzeContext context{
+        scene, mGrid, mMaxDepth, mConfig.sampleFrequency,
+        mBaseColorTextures, mSpecularTextures, mMetallicTextures, mNormalMapTextures,
+        mVisibleMaterials, mVisibilityMasks.empty() ? nullptr : &mVisibilityMasks,
+        mConfig.detailedTimings, mMakeProjectionBatch, mConfig.mirrorNormalSpread
+    };
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path workRoot = fs::path(mTmpDir) / ("tiles_" + std::to_string(stamp));
+    fs::create_directories(mTmpDir);
+    if (!fs::create_directory(workRoot))
+        throw std::runtime_error("Cannot create tile work directory " + workRoot.string());
+    using TileStats = TileCheckpoints::Stats;
+    const uint32_t threads = mNumThreads ? mNumThreads : std::max(1u, std::thread::hardware_concurrency());
+    const auto checkpoints = TileCheckpoints::directory(mConfig.tileCheckpoints, context, octree,
+                                                        edge, firstLevel, mConfig.maxPolygonsPerNode, threads);
+    const size_t parallelTiles = std::min({size_t(std::max(1u, mConfig.clipTileWorkers)), size_t(threads), active.size()});
+    const uint32_t analysisThreads = std::max(1u, threads / static_cast<uint32_t>(parallelTiles));
+    std::vector<TileStats> stats(parallelTiles);
+    for (auto& stat : stats) stat.nodes.resize(mMaxDepth + 1);
+    std::atomic<size_t> nextTile{0};
+    std::atomic<bool> failed{false};
+    stage.next("Clip, merge and analyze spatial tiles");
+    const auto bakeTile = [&](size_t ordinal, TileStats& stat) {
+        auto& tile = tiles[active[ordinal]];
+        const auto key = PolygonGenerator::makeNodeKey(tile.tile.level, tile.tile.cell);
+        fs::path checkpoint;
+        if (!checkpoints.empty()) {
+            checkpoint = checkpoints / (std::to_string(key) + ".tile");
+            if (TileCheckpoints::restore(checkpoint, key, stat, octree, context)) {
+                std::osyncstream(std::cout) << "  [Tiles] restored " << ordinal + 1 << "/" << active.size() << "\n";
+                return;
+            }
+            // A damaged or incomplete record is overwritten by a fresh fit of every LOD.
+            stat = TileStats{std::vector<uint64_t>(mMaxDepth + 1)};
+        }
+        std::osyncstream(std::cout) << "  [Tiles] bake " << ordinal + 1 << "/" << active.size()
+                                   << " at (" << tile.tile.cell.x << "," << tile.tile.cell.y << "," << tile.tile.cell.z << ")\n";
+        for (uint32_t lod = 0; lod <= mGeneratedLodLevels; ++lod) {
+            const uint32_t level = mMaxDepth - lod;
+            const std::string suffix = std::to_string(ordinal) + "_lod_" + std::to_string(lod);
+            auto clip = clipping.writeTile(tile, level, workRoot / ("clip_" + suffix));
+            const auto mergeDir = workRoot / ("merge_" + suffix);
+            struct Cleanup {
+                const ClipPhase::ClipResult& result;
+                const fs::path& mergeDir;
+                bool removeMerge;
+                bool leaf;
+                ~Cleanup() {
+                    ClipPhase::removeShards(result);
+                    if (!removeMerge) return;
+                    std::error_code ignored;
+                    fs::remove(mergeDir / (leaf ? "leaves.idx" : "nodes.idx"), ignored);
+                    fs::remove(mergeDir / "polygons.dat", ignored);
+                    fs::remove(mergeDir, ignored);
+                }
+            } cleanup{clip, mergeDir, !mKeepTemp, lod == 0};
+            const auto merged = MergePhase::executeLevel(clip, mergeDir, mMaxDepth, level,
+                                                          mConfig.maxPolygonsPerNode, &octree);
+            stat.nodes[level] += merged.totalNodes;
+            if (lod == 0) {
+                stat.polygons += merged.totalPolygons;
+                stat.maxPolygons = std::max(stat.maxPolygons, merged.maxPolyPerNode);
+            }
+            AnalyzePhase::executeNodes(merged.nodesIdxPath, merged.polygonsDatPath,
+                                       octree, context, analysisThreads, "tile LOD " + std::to_string(lod));
+        }
+        if (!checkpoint.empty()) TileCheckpoints::save(checkpoint, key, stat, octree, context);
+    };
+    const auto worker = [&](size_t index) {
+        try {
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t ordinal = nextTile.fetch_add(1, std::memory_order_relaxed);
+                if (ordinal >= active.size()) return;
+                TileStats tileStats{std::vector<uint64_t>(mMaxDepth + 1)};
+                bakeTile(ordinal, tileStats);
+                tiles[active[ordinal]].workers.clear();
+                auto& cumulative = stats[index];
+                for (uint32_t level = firstLevel; level <= mMaxDepth; ++level)
+                    cumulative.nodes[level] += tileStats.nodes[level];
+                cumulative.polygons += tileStats.polygons;
+                cumulative.maxPolygons = std::max(cumulative.maxPolygons, tileStats.maxPolygons);
+            }
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+            throw;
+        }
+    };
+    if (parallelTiles == 1) worker(0);
+    else {
+        std::vector<std::future<void>> jobs;
+        jobs.reserve(parallelTiles);
+        for (size_t index = 0; index < parallelTiles; ++index)
+            jobs.push_back(std::async(std::launch::async, worker, index));
+        for (auto& job : jobs) job.get();
+    }
+    std::vector<uint64_t> analyzed(mMaxDepth + 1, 0);
+    uint64_t totalPolygons = 0;
+    uint32_t maxPolygons = 0;
+    for (const auto& stat : stats) {
+        for (uint32_t level = firstLevel; level <= mMaxDepth; ++level)
+            analyzed[level] += stat.nodes[level];
+        totalPolygons += stat.polygons;
+        maxPolygons = std::max(maxPolygons, stat.maxPolygons);
+    }
+    for (uint32_t level = firstLevel; level <= mMaxDepth; ++level)
+        if (analyzed[level] != octree.levelNodeCounts[level])
+            throw std::runtime_error("Tile bake did not cover all occupied nodes at tree level " + std::to_string(level));
+
+    stage.next("Write tiled voxel binary and extensions");
+    writeOutput(outputPath, octree.octreeNodes, octree.gBuffer, octree.levelNodeCounts, totalPolygons, maxPolygons);
+    writeExtensions(outputPath, octree.octreeNodes.size());
+    if (!mKeepTemp) fs::remove(workRoot);
     stage.stop();
     std::cout << "Done." << std::endl;
     return true;

@@ -1,0 +1,32 @@
+"""Camera choices for the Moana voxel manifest. The island uses Y up."""
+import os
+from pathlib import Path
+
+from falcor import Camera, EnvMap, float3
+
+root = Path(os.getenv("MOANA_GRIDS", "C:/Users/user/MoanaVoxelBakes"))
+sceneBuilder.envMap = EnvMap.createFromFile(str(root / "camera/cloudy-sunset_4K-falcor-world.exr"))
+sceneBuilder.cameraSpeed = 500.0
+
+
+def add_view(name, eye, target, focal_mm, near, up=(0, 1, 0)):
+    camera = Camera(name)
+    camera.position = float3(*eye)
+    camera.target = float3(*target)
+    camera.up = float3(*up)
+    camera.frameHeight = 24.0
+    camera.aspectRatio = 16.0 / 9.0
+    camera.focalLength = focal_mm
+    camera.apertureRadius = 0.0
+    camera.farPlane = 320000.0
+    camera.nearPlane = near
+    sceneBuilder.addCamera(camera)
+
+
+add_view("Island aerial", (-8000, 104000, -32000), (16300, 3500, -32000), 44, 80)
+# Keep a slight tilt for mouse rotation with the Y-up controller.
+add_view("Island overhead", (17200, 107000, -31000), (17400, 0, -31000), 43, 80, (1, 0, 0))
+add_view("Coast aerial", (-4400, 8300, 4900), (2300, 360, -1480), 34, 12)
+add_view("Beach aerial", (-1800, 1650, 1300), (200, 90, -320), 30, 3)
+add_view("Frame 90", (-1139.0159, 23.286734, 1479.7947), (244.81433, 238.80714, 560.3801),
+         30.7349186, 2, (-0.107149, 0.991691, 0.07119))

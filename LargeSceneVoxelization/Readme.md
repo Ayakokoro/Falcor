@@ -1,5 +1,31 @@
 example use
 
+## PBRT v4 三角网格
+
+CPU 烘焙器可读取 `.pbrt` 中的 `Include`、`Import`、静态变换、对象实例、`plymesh`、`trianglemesh` 和 `curve`。场景入口用 `WorldBegin` 开始定义世界。`--pbrt-root` 指定相对资产路径的基准，默认使用入口文件所在目录。默认要求常量 RGB 的 `diffuse` 材质。`--pbrt-diffuse-fallback` 可将其余材质转换为常量漫反射，并跳过纹理透明度和位移效果。
+
+加载器按曲线宽度自适应采样二次或三次 Bézier 和均匀 B 样条。`cylinder` 细分为八边形管，`ribbon` 使用源文件的法线生成条带，`flat` 用两条固定交叉的条带近似 PBRT 随入射射线转向的形状。相邻且共用材质、变换和对象的曲线合并为一个三角网格，实例与各层 LOD 复用同一份几何。
+
+大型实例场景可使用 `--pbrt-instanced`，逐个烘焙已摆放的 `ObjectBegin` 原型和直接放在世界里的网格，生成 `RayMarchingPass` 可读取的 `voxelScene` JSON。`-r` 和 `--min-resolution` 此时作用于各原型的局部网格。
+
+整景使用单一世界网格时，`--clip-tile-size N` 可按八叉树对齐切块。`N` 是以叶体素计的边长，须为 2 的幂。烘焙器先找出全局占用，再裁剪、合并和分析每块的每一层。跨块三角形使用原坐标裁剪到相应节点。对 `-r 1024 --lod-levels 3`，实际块边长最小为 8，和最粗 LOD 的格子对齐。CPU 投影可使用 `--tile-workers N` 同时处理多块，并在这些块之间分配分析线程。默认同时处理一块。所有分块最终写入同一份网格。使用 `--clean` 及时释放分块的中间文件，使用 `--max-polygons-per-node 0` 取消节点多边形上限。原场景几何和全局八叉树仍保存在 RAM 中，临时空间取决于正在处理的分块。
+
+长时间的 CPU 分块烘焙可加 `--tile-checkpoints <目录>`。每块的所有 LOD 拟合完后会写入一份存档。重试时用同一个可执行文件、场景、目录和烘焙参数。程序会重新统计占用并构建八叉树，再恢复校验通过的块，缺失或损坏的块会重新拟合。可减小 `--tile-workers` 来降低并行内存用量。显式指定的存档目录会在 `--clean` 后保留。
+
+例如从仓库根目录烘焙修改过材质的 Moana `isMountainA` 子场景。入口文件与资产目录可以分开存放。
+
+```pbrt
+WorldBegin
+Include "materials.pbrt"
+Include "isMountainA/isMountainA.pbrt"
+```
+
+```powershell
+.\LargeSceneVoxelization\build\Release\LargeSceneVoxelization.exe mountain-entry.pbrt --pbrt-root "E:\syc\island\island\pbrt-v4" --pbrt-instanced --min-resolution 32 -s 16 --clean --no-visibility-bitmask -o mountain.json
+```
+
+将 `mountain.json` 传给 `RayMarchingPass` 的 `voxelScene` 属性。对照三角网格渲染时，两边使用同一相机和光照。
+
 ## 按场景比例设置网格
 
 `--min-resolution R` 指定最短轴的体素数，R 必须是正的 2 的幂。每轴使用 R 或 2R 个立方体体素。烘焙器按场景的世界空间包围盒选择留白最少的网格。例如 R 为 512 时，比例为 1∶1∶2 的场景使用 `512 × 512 × 1024`，接近立方体的场景可使用 `512 × 512 × 512`。超过 2∶1 的场景会在短轴上留白。日志中的 `Grid` 给出实际 XYZ 体素数、体素边长和树深。

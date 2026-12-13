@@ -109,6 +109,49 @@ def check_parent_without_leaves(executable, root):
     extension(cache / 'out.bin', 2)
 
 
+def check_spatial_tiles(executable, root):
+    # The large transformed mesh uses triangle bins while a smaller mesh uses
+    # an instance bin. Both cross tile boundaries at several LODs.
+    scene = root / 'tile-crossings.pbrt'
+    duplicate_indices = '0 1 2 ' * 1024
+    scene.write_text('WorldBegin\nObjectBegin "crossing"\n'
+                     'Shape "trianglemesh" "point3 P" '
+                     '[ 1 1 1 14 3 5 2 14 11 4 2 14 ] "integer indices" [ '
+                     + duplicate_indices + '2 1 3 ]\nObjectEnd\n'
+                     'ObjectInstance "crossing"\nAttributeBegin\n'
+                     'Translate 1 0 0\nObjectInstance "crossing"\nAttributeEnd\n'
+                     'Shape "trianglemesh" "point3 P" [ 2 6 6 3 10 7 7 5 13 ] '
+                     '"integer indices" [ 0 1 2 ]\n'
+                     'Shape "trianglemesh" "point3 P" [ 10.1 10.1 10.1 10.9 10.1 10.1 10.1 10.8 10.2 ]\n',
+                     encoding='ascii')
+    regular = root / 'tile-reference'
+    tiled = root / 'tile-exact'
+    checkpoints = root / 'checkpoints'
+    tile_flags = ['--clip-tile-size', '8', '--tile-checkpoints', str(checkpoints), '--clean']
+    options = ['--grid-layout', '0', '0', '0', '1', '16', '16', '16', '-l', '3', '--visibility-bitmask']
+    for cache, extra in ((regular, []), (tiled, tile_flags + ['--tile-workers', '2'])):
+        run = bake(executable, scene, cache, options + extra)
+        assert run.returncode == 0, run.stdout + run.stderr
+        if extra:
+            assert '[Tiles] bake 2/' in run.stdout
+            assert not list(cache.glob('tiles_*'))
+    for name in ('out.bin', 'out.bin.vmat', 'out.bin.vbm'):
+        assert (tiled / name).read_bytes() == (regular / name).read_bytes(), name
+
+    files = sorted(checkpoints.glob('*/*.tile'))
+    assert len(files) > 2
+    files[0].unlink()
+    files[1].write_bytes(files[1].read_bytes()[:-1])
+    resumed = root / 'tile-resumed'
+    run = bake(executable, scene, resumed, options + tile_flags)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.count('[Tiles] restored ') == len(files) - 2
+    for name in ('out.bin', 'out.bin.vmat', 'out.bin.vbm', 'out.bin.meta'):
+        assert (resumed / name).read_bytes() == (regular / name).read_bytes(), name
+    changed = bake(executable, scene, root / 'tile-changed', options + tile_flags + ['-s', '16'])
+    assert changed.returncode == 0 and '[Tiles] restored ' not in changed.stdout
+
+
 def check_write_failure(executable, scene, root):
     cache = root / 'retry'
     blocked = cache / 'clip_lod_1/thread_0001.bin'
@@ -143,6 +186,7 @@ def main():
         compare_levels(executable, scene, root)
         check_buffer_flush(executable, root)
         check_parent_without_leaves(executable, root)
+        check_spatial_tiles(executable, root)
         check_write_failure(executable, scene, root)
         check_pending_lod_cleanup(executable, scene, root)
 

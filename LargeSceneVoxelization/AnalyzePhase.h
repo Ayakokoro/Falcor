@@ -43,21 +43,19 @@ struct AnalyzeContext
 inline void analyzeNode(
     OctreeBuilder::OctreeResult& octree,
     uint32_t bfsIndex,
-    const std::vector<Polygon>& nodePolys,
+    uint64_t nodeKey,
+    std::vector<Polygon> nodePolys,
     const AnalyzeContext& ctx,
     BakedMaterialStore::Writer& materialWriter,
     BakeTiming::Worker* timings = nullptr,
     BakeProjectionBatch* batch = nullptr)
 {
-    const auto& bfsItem = octree.bfsOrder[bfsIndex];
-
     VoxelizationCore::NodeData node;
-    node.request.level = bfsItem.level;
-    node.request.cell = bfsItem.cellInt;
-    node.request.nodeKey = PolygonGenerator::makeNodeKey(
-        bfsItem.level, bfsItem.cellInt);
+    node.request.level = PolygonGenerator::levelFromKey(nodeKey);
+    node.request.cell = PolygonGenerator::cellFromKey(nodeKey);
+    node.request.nodeKey = nodeKey;
     BakeTiming::Scope copyTimer(timings, BakeTiming::Task::NodeCopy);
-    node.polygons = nodePolys;
+    node.polygons = std::move(nodePolys);
     node.storedPolygonCount = static_cast<uint32_t>(node.polygons.size());
     copyTimer.stop();
 
@@ -73,7 +71,7 @@ inline void analyzeNode(
     options.visibilityBitmask = ctx.visibilityMasks != nullptr;
     options.mirrorNormalSpread = ctx.mirrorNormalSpread;
     options.timings = timings;
-    options.deferProjectionMaps = batch && batch->deferMaps(nodePolys.size());
+    options.deferProjectionMaps = batch && batch->deferMaps(node.polygons.size());
     options.deferVisibleMaterial = options.deferProjectionMaps && batch->gpuVisible;
 
     const auto result = VoxelizationCore::analyzeNode(
@@ -86,7 +84,7 @@ inline void analyzeNode(
 }
 
 // Analyze a generic node-index file. The leaf path and every exact LOD path
-// share the same index/polygon layout; keyToBFSIndex resolves both leaves and
+// share the same index/polygon layout; findNode resolves both leaves and
 // internal nodes in the one octree built by the leaf merge.
 inline void executeNodes(
     const std::filesystem::path& indexPath,
@@ -184,8 +182,8 @@ inline void executeNodes(
                 continue;
             }
 
-            const auto bfsIt = octree.keyToBFSIndex.find(nodeIndex.nodeKey);
-            if (bfsIt == octree.keyToBFSIndex.end())
+            const uint32_t bfsIndex = octree.findNode(nodeIndex.nodeKey);
+            if (bfsIndex == OctreeNode::NoData)
             {
                 std::cerr << "  [Analyze] WARNING: nodeKey " << nodeIndex.nodeKey
                           << " is not present in the octree" << std::endl;
@@ -196,7 +194,7 @@ inline void executeNodes(
 
             try {
                 if (!polyIn) throw std::runtime_error("Truncated node polygon data.");
-                analyzeNode(octree, bfsIt->second, nodePolys, ctx, materialWriters[threadId], timings, batch);
+                analyzeNode(octree, bfsIndex, nodeIndex.nodeKey, std::move(nodePolys), ctx, materialWriters[threadId], timings, batch);
             } catch (const std::exception& error) {
                 failed = true;
                 if (batch) {

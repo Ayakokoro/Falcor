@@ -27,6 +27,8 @@ using PolygonSink = std::function<void(const int3&, const Polygon&)>;
 using ClipBackend = std::function<void(const InstancedScene&, const GridData&, uint32_t maxDepth,
                                        uint32_t targetLevel, uint32_t partitions, const PolygonSink&)>;
 
+constexpr float MinPolygonArea = 1e-8f;
+
 struct ClipResult {
     std::vector<std::filesystem::path> shardFiles;
     std::filesystem::path shardDir;
@@ -79,6 +81,11 @@ struct LevelTarget {
     std::string phaseName;
 };
 
+struct ClipTile {
+    int3 cell;
+    uint32_t level;
+};
+
 inline void removeShards(const ClipResult& result) noexcept {
     std::error_code ignored;
     for (const auto& path : result.shardFiles) {
@@ -91,30 +98,37 @@ inline void removeShards(const ClipResult& result) noexcept {
 
 // Evaluate each box against the original triangle. A rejected ancestor prunes
 // its subtree, irrespective of whether that ancestor is an output level.
-static void clipHierarchicalToShards(
+template<typename Sink>
+static void clipHierarchy(
     const TriangleRef& ref, Triangle& tri, const AABBInt& triAABB,
-    const int3& nodeCell, uint32_t level, uint32_t maxDepth,
-    const std::vector<PolygonSerializer::BufferedShardWriter*>& writersByLevel)
+    const int3& nodeCell, uint32_t level, uint32_t maxDepth, uint32_t targetLevel,
+    const Sink& sink, const ClipTile* tile = nullptr)
 {
     uint32_t scale = 1u << (maxDepth - level);
     float3 minPoint = float3(nodeCell) * (float)scale;
     float3 maxPoint = minPoint + float3((float)scale);
 
     Polygon polygon = VoxelizationUtility::BoxClipTriangle(minPoint, maxPoint, tri);
-    if (polygon.count < 3 || polygon.calcArea() <= 1e-8f)
+    if (polygon.count < 3 || polygon.calcArea() <= MinPolygonArea)
         return;
 
-    if (auto* writer = writersByLevel[level]) {
-        float invScale = 1.0f / (float)scale;
-        for (uint32_t vi = 0; vi < polygon.count; vi++)
-            polygon.vertices[vi] *= invScale;
-        polygon.normal = {tri.TBN[0].z, tri.TBN[1].z, tri.TBN[2].z};
-        polygon.triRef = ref;
-        writer->append(PolygonGenerator::makeNodeKey(level, nodeCell), polygon);
-    }
-    if (level + 1 == writersByLevel.size()) return;
+    sink(level, nodeCell, scale, ref, tri, polygon);
+    if (level == targetLevel) return;
 
     int childScale = (int)(scale >> 1);
+    // Keep the same ancestor clipping as a full-scene scan. Before reaching
+    // the tile, only the child on its path can contribute to this partition.
+    if (tile && level < tile->level) {
+        const int divisor = 1 << (tile->level - level - 1);
+        const int3 childCell = tile->cell / divisor;
+        const int3 childMin = childCell * childScale;
+        const int3 childMax = childMin + childScale - 1;
+        if (triAABB.xMax >= childMin.x && triAABB.xMin <= childMax.x &&
+            triAABB.yMax >= childMin.y && triAABB.yMin <= childMax.y &&
+            triAABB.zMax >= childMin.z && triAABB.zMin <= childMax.z)
+            clipHierarchy(ref, tri, triAABB, childCell, level + 1, maxDepth, targetLevel, sink, tile);
+        return;
+    }
     for (uint32_t ci = 0; ci < 8; ci++) {
         int3 childCell = nodeCell * 2 + int3(
             (int)(ci & 1), (int)((ci >> 1) & 1), (int)((ci >> 2) & 1));
@@ -125,8 +139,20 @@ static void clipHierarchicalToShards(
             triAABB.yMax < childMin.y || triAABB.yMin > childMax.y ||
             triAABB.zMax < childMin.z || triAABB.zMin > childMax.z)
             continue;
-        clipHierarchicalToShards(ref, tri, triAABB, childCell, level + 1, maxDepth, writersByLevel);
+        clipHierarchy(ref, tri, triAABB, childCell, level + 1, maxDepth, targetLevel, sink, tile);
     }
+}
+
+inline void writeClippedPolygon(
+    PolygonSerializer::BufferedShardWriter& writer, uint32_t level, const int3& cell,
+    uint32_t scale, const TriangleRef& ref, const Triangle& triangle, Polygon& polygon)
+{
+    const float invScale = 1.0f / float(scale);
+    for (uint32_t v = 0; v < polygon.count; ++v)
+        polygon.vertices[v] *= invScale;
+    polygon.normal = {triangle.TBN[0].z, triangle.TBN[1].z, triangle.TBN[2].z};
+    polygon.triRef = ref;
+    writer.append(PolygonGenerator::makeNodeKey(level, cell), polygon);
 }
 
 inline uint32_t workerCount(const InstancedScene& scene, uint32_t requested) {
@@ -163,6 +189,11 @@ static void clipWorker(
     const float3 invVoxelSize(1.0f / grid.voxelSize.x,
                               1.0f / grid.voxelSize.y,
                               1.0f / grid.voxelSize.z);
+    const auto writeNode = [&](uint32_t level, const int3& cell, uint32_t scale,
+                               const TriangleRef& ref, const Triangle& triangle, Polygon& polygon) {
+        if (auto* writer = writersByLevel[level])
+            writeClippedPolygon(*writer, level, cell, scale, ref, triangle, polygon);
+    };
 
     // Round-robin order matches the original single-level CPU shards.
     for (size_t i = threadId; i < scene.instances.size(); i += numThreads) {
@@ -177,7 +208,7 @@ static void clipWorker(
                 const auto triangleID = static_cast<uint32_t>(t);
                 Triangle tri = makeTriangle(mesh, instance.transform, triangleID, grid.gridMin, invVoxelSize, clipMax);
                 const TriangleRef ref{instance.meshID, triangleID, mesh.materialID, instIdx};
-                clipHierarchicalToShards(ref, tri, tri.calcAABBInt(), int3(0), 0, maxDepth, writersByLevel);
+                clipHierarchy(ref, tri, tri.calcAABBInt(), int3(0), 0, maxDepth, deepest, writeNode);
             }
             stats.trianglesProcessed += end - start;
             progress.fetch_add(end - start, std::memory_order_relaxed);

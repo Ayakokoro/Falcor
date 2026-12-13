@@ -54,6 +54,7 @@ if(NOT assimp_FOUND)
     set(ASSIMP_BUILD_ALL_IMPORTERS_BY_DEFAULT OFF CACHE BOOL "" FORCE)
     set(ASSIMP_BUILD_FBX_IMPORTER ON CACHE BOOL "" FORCE)
     set(ASSIMP_BUILD_OBJ_IMPORTER ON CACHE BOOL "" FORCE)
+    set(ASSIMP_BUILD_PLY_IMPORTER ON CACHE BOOL "" FORCE)
     set(ASSIMP_BUILD_GLTF_IMPORTER ON CACHE BOOL "" FORCE)
     set(ASSIMP_BUILD_BLEND_IMPORTER ON CACHE BOOL "" FORCE)
     set(ASSIMP_INSTALL OFF CACHE BOOL "" FORCE)
@@ -67,6 +68,9 @@ endif()
 # single-node reader and analysis implementation without introducing a DLL
 # ABI/export boundary on Windows.
 add_library(VoxelizationCore STATIC
+    PbrtSceneLoader.cpp
+    PbrtSceneLoader.h
+    PbrtCurveMesh.h
     VoxelizationCore.cpp
     VoxelizationCore.h
 )
@@ -225,6 +229,9 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_visibility_pipeline.py
                 $<TARGET_FILE:LargeSceneVoxelization> ${CMAKE_CURRENT_BINARY_DIR}/visibility-pipeline
                 $<TARGET_FILE:VoxelizationInspector>)
+        add_test(NAME PbrtPipeline
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pbrt_pipeline.py
+                $<TARGET_FILE:LargeSceneVoxelization> ${CMAKE_CURRENT_BINARY_DIR})
     endif()
 endif()
 
