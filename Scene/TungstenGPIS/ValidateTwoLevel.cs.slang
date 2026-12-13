@@ -53,6 +53,13 @@ void main(uint3 id : SV_DispatchThreadID)
     a.ell = asfloat(asuint(1.f) - 1u);
     a.gradientY.y = 0.f;
     float plateau = twoLevelScaleCut(a, a, 1.f, float2(1.f, 2.5f), true).x;
+    // A one-ULP excursion outside the selected pair must not restart a
+    // nearly constant ray segment. Keep the real interior crossing above.
+    uint edge = asuint(top ? 2.5f : 1.f);
+    a.ell = asfloat(top ? edge - 1u : edge + 1u);
+    c.ell = asfloat(top ? edge + 1u : edge - 1u);
+    c.gradientY.y = 0.f;
+    float rounded = twoLevelScaleCut(a, c, 1.f, float2(1.f, 2.5f), false).x;
     errors[id.x] = float4(origin.value - target.x, origin.slope - target.y, left - right,
-                          max(abs(cut.x - root), abs(plateau - 1.f)));
+                          max(abs(cut.x - root), max(abs(plateau - 1.f), abs(rounded - 1.f))));
 }

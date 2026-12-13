@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双层穿孔板 · 跨 LOD 联合可见性</title>
+<style>
+*{box-sizing:border-box}
+body{background:#0d141e;color:#eef4fa;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;margin:auto;padding:30px 20px 64px;max-width:1160px;font-variant-numeric:tabular-nums}
+h1,h2,h3,p,figure{margin:0}h1{font-size:clamp(23px,3vw,34px)}h2{font-size:21px}h3{font-size:16px}
+header small{color:#84dcca;letter-spacing:1.5px}p,small,th{color:#b0bfd0}p{margin:8px 0}b{color:#f6f9fe}
+nav,.strip,.legend,figcaption{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.strip,figcaption{justify-content:space-between}.strip{margin:12px 0}
+#controls{background:#0d141ef7;border-block:1px solid #344459;padding:10px 0;position:sticky;top:0;z-index:2}
+button{background:#182535;color:#d2dfed;border:1px solid #425268;border-radius:6px;padding:6px 10px;font:inherit;font-size:14px;cursor:pointer}
+button:hover{border-color:#99e2db}button[aria-pressed=true]{background:#b9f6e7;color:#0b2a2c;border-color:transparent}
+section{margin:26px 0}.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+article,figure{background:#121e2c;border:1px solid #2b3b4f;padding:14px;border-radius:10px;overflow:hidden}
+.legend{gap:15px;font-size:13px}.legend i{display:inline-block;margin-right:5px;width:11px;height:11px;border-radius:50%}
+svg{display:block;width:100%;margin:5px auto}#summary{color:#a2ebdf}
+.scroll{overflow:auto}table{white-space:nowrap;text-align:right;width:100%;font-size:14px;border-collapse:collapse}
+th,td{padding:8px 10px;border-bottom:1px solid #27374c}td:first-child,th:first-child{text-align:left}th{font-weight:normal}
+tr.selected{background:#213547}.pick tr{cursor:pointer}.pick tr:hover{background:#2b4056}
+.pick button{border:0;background:none;padding:0;text-decoration:underline;text-underline-offset:3px;color:#c8efeb}
+.frame{overflow:hidden;aspect-ratio:1;max-width:384px;margin:10px auto 0;background:#050b14}
+img{display:block;image-rendering:pixelated;width:100%}.zoom img{width:320%;transform:translate(-13%,-13%)}figcaption span{color:#ffbf83}
+details{border-top:1px solid #344459;padding-top:14px}summary{cursor:pointer;color:#a7e2f3}
+@media(max-width:840px){body{padding:14px}.pair{grid-template-columns:1fr}article,figure{padding:10px}#controls{position:static}}
+</style>
+<header><small>FALCOR　/　GPIS　·　双层穿孔板</small>
+<h1>网格变粗后，前后板的联合可见性保持了吗？</h1>
+<p>先看穿过前板后，射线撞上后板的概率如何随间距变化。再看能同时穿过两层的射线有多少，检查前板的放行率是否也发生了变化。</p></header>
+<div id="controls" class="strip">
+<nav id="model" aria-label="渲染器"></nav><nav id="method" aria-label="降采样方法"></nav><nav id="level" aria-label="当前层级"></nav>
+</div>
+<section>
+<h2>01　固定在孔壁的视线</h2>
+<div class="strip"><nav id="sweep" aria-label="变化参数"></nav><span id="legend" class="legend"></span></div>
+<p id="settings"></p>
+<div class="pair">
+<article><h3>穿过前半区后命中后半区的概率 q</h3>
+<svg id="q" viewBox="0 0 470 244" role="img" aria-label="各级网格与直接 GP 的条件命中率"></svg></article>
+<article><h3>双层通过率 T₁₂</h3>
+<svg id="through" viewBox="0 0 470 244" role="img" aria-label="各级网格与直接 GP 的双层通过率"></svg></article>
+</div>
+<p>横轴为板间距与原始相关长度之比 d / ℓ，采用对数刻度。粗线标出当前层和 L0，白圈表示独立计算的原始 GP 参考。点之间的连线只作阅读引导。</p>
+<p id="summary"></p>
+<div class="scroll"><table>
+<thead><tr><th>d / ℓ</th><th>直接 GP 的 q</th><th>L0 的 q</th><th>当前 q</th><th>q 标准误</th><th>Δq</th><th>前半区通过数</th><th>当前 T₁₂</th><th>ΔT₁₂</th><th>TV</th></tr></thead>
+<tbody id="curves"></tbody></table></div>
+<p id="samples"></p>
+<article id="control">
+<h3>保持单板统计，打乱两板的随机样本</h3>
+<p>在当前层的烘焙结果中移除前板，保留后半区和核参数。把后板射线换到另一帧，与通过前半区的射线重新配对。若打乱后后板更容易命中，说明沿射线的关联使双层穿透更容易发生。</p>
+<div class="scroll"><table>
+<thead><tr><th>d / ℓ</th><th>单独后板命中率</th><th>打乱后 q</th><th>原配对 q</th><th>打乱带来的变化</th><th>L0 打乱带来的变化</th><th>相对 L0 的变化量</th><th>T₁₂ − T₁T₂</th></tr></thead>
+<tbody id="paired"></tbody></table></div>
+<small>后四列单位为百分点。倒数第二列比较当前层与 L0 的打乱效应。最后一列是两个通过指示变量的协方差，T₁、T₂ 为单独通过前、后半区的概率。</small>
+</article>
+<details open><summary>只改变核能否恢复双层通过率？</summary>
+<p>射线全程保持正值，要求它在每一个采样点都为正。设 z = μ / σ，则目标高斯场的双层通过率至多为 Φ(min z)，其中 Φ 是标准正态分布函数。上界低于原始参考时，无论如何调整相关长度，都无法在保留这些单点分布的同时恢复参考通过率。反过来，上界足够高也不能保证外观保持。</p>
+<div class="scroll"><table><thead><tr><th>d / ℓ</th><th>前半区最小 z</th><th>后半区最小 z</th><th>当前 GP 上界</th><th>原始 GP 参考 T₁₂</th><th>当前实测 T₁₂</th></tr></thead>
+<tbody id="bounds"></tbody></table></div>
+<small>上界针对从正侧入射、全程为正的理想 GP。Macrofacet 的局部消光与离散求交都有各自的近似。</small></details>
+</section>
+<section>
+<h2>02　同一层级下的过滤方法</h2>
+<p id="compare"></p>
+<div class="scroll"><table><thead id="methodHead"></thead><tbody id="comparison" class="pick"></tbody></table></div>
+<p>各列的 Δq 保留正负号。末三列对当前扫描的各个间距比等权平均，单位均为百分点。选择一行即可将该方法应用到本页所有图表。</p>
+</section>
+<section>
+<h2>03　整板渲染与孔边局部</h2>
+<div class="strip"><nav id="scene" aria-label="整板场景"></nav><nav id="channel" aria-label="显示通道"></nav><nav id="crop" aria-label="放大范围"></nav></div>
+<p id="viewInfo"></p>
+<div class="pair" id="panels"></div>
+<p id="imageNote"></p>
+<div class="scroll"><table>
+<thead><tr><th>层级</th><th>格宽</th><th>前半区首碰</th><th>后半区首碰</th><th>双层通过率</th><th>条件率 q</th><th>Δq</th><th>TV</th><th>逐像素 TV</th></tr></thead>
+<tbody id="area" class="pick"></tbody></table></div>
+<p>仅统计距前板四个孔轮廓不超过 0.05 的 4,560 个像素。先汇总全部射线计数，再求条件率。逐像素 TV 先在每个像素上计算 TV 再取均值，会受到采样噪声影响。点击粗层行可切换层级。</p>
+</section>
+<section id="matched">
+<h2>04　匹配像素足迹</h2>
+<p>每当体素边长加倍，图像宽高就减半，使一个体素始终投影到约 0.89 像素。各行的 L0 都按该行的分辨率重新渲染。</p>
+<p id="matchedInfo"></p>
+<div class="scroll"><table>
+<thead><tr><th>层级</th><th>图像尺寸</th><th>spp</th><th>L0 的 q</th><th>当前 q</th><th>Δq</th><th>L0 的 T₁₂</th><th>当前 T₁₂</th><th>ΔT₁₂</th><th>TV</th><th>校正 RMS</th></tr></thead>
+<tbody id="matchedRows" class="pick"></tbody></table></div>
+<p>本组统计 L0 与粗层相同的板内区域，像素中心对应的 x、y 都在 [−0.85, 0.85] 内，包含孔内和板面。与上面的孔边窄带使用不同的统计范围。校正 RMS 为逐像素三类概率经采样噪声校正后的均方根误差，单位为百分点。未检出时不代表误差为零。</p>
+</section>
+<details open><summary>参考、误差与实验边界</summary>
+<p>每一层都从完整的双层原始场直接烘焙。按首碰点位于两板中心中分面的哪一侧，区分前半区和后半区。若降采样使碰撞出现在原有空隙中，仍按这个规则归类。</p>
+<p>记三类结果的概率为 F（前半区首碰）、R（后半区首碰）、T₁₂（双层穿透）。条件率 q = R / (R + T₁₂)。Δ 表示当前层减去同一渲染器的 L0。总变差 TV = (|ΔF| + |ΔR| + |ΔT₁₂|) / 2。Δ、TV 和标准误以百分点计。没有通过前半区的样本时，条件率及相关误差显示为“—”。</p>
+<p>白圈来自对原始孔壁两段区间的联合高斯采样，用于估计 L0 的参考概率。跨层稳定性和对原始 GP 的准确度需要分别判断。整板没有独立 GP 参考。移动后板也会改变孔壁与粗网格的相对位置。</p>
+<p>均值投影只对均值做最小二乘投影，振幅与相关长度直接抽取。方差补偿再加入均值残差方差，梯度拟合与自相关拟合进一步估计相关长度。直接抽点对三项参数都作抽取。</p>
+<p>Lattice 的基准长度固定为原始 ℓ，每级噪声格距为该级相关长度的 0.5 倍。两种渲染器都关闭八叉树，仅统计首碰，不计算材质与光照。网格层级与噪声格距分别控制。</p>
+</details>
+<script>
+const data=/*DATA*/;
+const labels={project:'均值投影',point:'直接抽点',variance:'方差补偿',gradient:'梯度拟合',acf:'自相关拟合',
+  lattice:'Lattice',macrofacet:'Macrofacet',long:'双层开孔 · 长相关',short:'双层开孔 · 短相关',original:'原结构 · 实心后板'};
+const levels=[0,1,2,3,4], colors=['#66dfbc','#9ec3ff','#dbb2fa','#ffbd74','#f17f88'];
+const state={model:'lattice',method:'project',level:3,sweep:'fixed_ell',scene:'long',channel:'rear',crop:false};
+const el=id=>document.getElementById(id);
+const key=(name,model,l,m)=>[name,model,l,l?m:'source'].join('/');
+const byCase=new Map(data.rows.map(r=>[key(r.name,r.model,r.level,r.method),r]));
+const at=(name,l=state.level,m=state.method)=>byCase.get(key(name,state.model,l,m));
+const pp=v=>Number.isFinite(v)?(v*100).toFixed(2):'—';
+const pct=v=>Number.isFinite(v)?pp(v)+'%':'—';
+const signed=v=>(v>0?'+':'')+pp(v);
+const ratio=r=>r.gap/r.ell;
+const tick=r=>Number(ratio(r).toFixed(2));
+const label=()=>labels[state.model]+' · '+labels[state.method]+' · L'+state.level;
+function buttons(id, options){
+  const box=el(id);box.replaceChildren();
+  for(const [v,title] of options){
+    const button=document.createElement('button');
+    button.textContent=title;button.setAttribute('aria-pressed',String(state[id]===v));
+    button.onclick=()=>{state[id]=v;render()};
+    box.append(button);
+  }
+}
+function row(id,values,pick,selected=false){
+  const tr=el(id).insertRow();
+  if(selected)tr.className='selected';
+  if(pick)tr.onclick=pick;
+  for(const [i,v] of values.entries()){
+    const cell=tr.insertCell();
+    if(i===0&&pick){
+      const button=document.createElement('button');button.textContent=v;cell.append(button);
+    }else cell.textContent=v;
+  }
+}
+function chart(metric,series){
+  const base=series[0], xmin=ratio(base[0]), xmax=ratio(base.at(-1));
+  const x=r=>52+380*Math.log(ratio(r)/xmin)/Math.log(xmax/xmin), y=v=>207-186*v;
+  let svg='<g font-size="13" fill="#b5c9da" text-anchor="middle">';
+  for(const v of [0,.25,.5,.75,1])
+    svg+='<path stroke="#314459" d="M44 '+y(v)+'H448"/><text x="19" y="'+(y(v)+4)+'">'+v*100+'%</text>';
+  for(const r of base)svg+='<text x="'+x(r)+'" y="231">'+tick(r)+'</text>';
+  for(const l of [...levels.filter(v=>v!==state.level&&v!==0),0,state.level]){
+    const active=l===state.level||l===0, rs=series[l], c=colors[l];
+    svg+='<g stroke="'+c+'" fill="'+c+'" opacity="'+(active?1:.55)+'">';
+    rs.forEach((r,i)=>{
+      if(!Number.isFinite(r[metric]))return;
+      const prev=rs[i-1];
+      if(prev&&Number.isFinite(prev[metric]))
+        svg+='<path stroke-width="'+(active?2.7:1.4)+'" d="M'+x(prev)+' '+y(prev[metric])+'L'+x(r)+' '+y(r[metric])+'"/>';
+      svg+='<circle cx="'+x(r)+'" cy="'+y(r[metric])+'" r="'+(active?4:2.5)+'"><title>L'+l+' · '+pct(r[metric])+'</title></circle>';
+    });
+    svg+='</g>';
+  }
+  for(const r of base){
+    const v=r['ref_'+metric];
+    if(Number.isFinite(v))svg+='<circle cx="'+x(r)+'" cy="'+y(v)+'" r="7" fill="none" stroke="white" stroke-width="1.6"><title>直接 GP · '+pct(v)+'</title></circle>';
+  }
+  el(metric).innerHTML=svg+'</g>';
+}
+function meanAbs(rs,k){
+  return rs.every(r=>Number.isFinite(r[k]))?rs.reduce((sum,r)=>sum+Math.abs(r[k]),0)/rs.length:null;
+}
+function curves(){
+  const names=data[state.sweep],series=levels.map(l=>names.map(name=>at(name,l)));
+  const selected=series[state.level],first=selected[0];
+  el('settings').textContent=state.sweep==='fixed_ell'?'固定原始 ℓ = 1.4、σ = 0.020，只移动后板。':
+    '固定 d = 0.7，改变原始 ℓ。最后一点采用原场景参数 σ = 0.002、ℓ = 0.045，其他点 σ = 0.020。';
+  el('legend').innerHTML='<span>○ 直接 GP</span>'+levels.map(l=>
+    '<span style="font-weight:'+(l===state.level?700:400)+'"><i style="background:'+colors[l]+'"></i>L'+l+'</span>').join('');
+  chart('q',series);chart('through',series);
+  el('summary').textContent=label()+'　格宽 '+first.step.toFixed(4)+'　·　平均 |Δq| '+pp(meanAbs(selected,'q_delta'))+
+    ' 个百分点　·　平均 TV '+pp(meanAbs(selected,'tv'))+' 个百分点';
+  el('curves').replaceChildren();
+  for(const [i,r] of selected.entries())
+    row('curves',[tick(r),pct(series[0][i].ref_q),pct(series[0][i].q),pct(r.q),pp(r.q_se),signed(r.q_delta),
+                  r.pass_count.toLocaleString(),pct(r.through),signed(r.through_delta),pp(r.tv)]);
+  el('samples').textContent='每个点共 '+first.samples.toLocaleString()+' 条射线。Δq 和 ΔT₁₂ 均以同一渲染器的 L0 为基准。';
+  el('control').hidden=state.model!=='lattice';
+  el('paired').replaceChildren();
+  if(!el('control').hidden){
+    const effect=r=>Number.isFinite(r.shuffled_q)&&Number.isFinite(r.q)?r.shuffled_q-r.q:null;
+    for(const [i,r] of selected.entries()){
+      const e=effect(r),base=effect(series[0][i]);
+      row('paired',[tick(r),pct(r.back_only_hit),pct(r.shuffled_q),pct(r.q),signed(e),signed(base),
+                    signed(e==null||base==null?null:e-base),signed(r.joint_excess)]);
+    }
+  }
+  el('bounds').replaceChildren();
+  for(const r of selected)row('bounds',[tick(r),r.front_min.toFixed(3),r.back_min.toFixed(3),
+    pct(r.gp_upper),pct(r.ref_through),pct(r.through)]);
+  el('compare').textContent=labels[state.model]+' · L'+state.level+'　按 d / ℓ 分列显示 Δq。';
+  el('methodHead').replaceChildren();el('comparison').replaceChildren();
+  row('methodHead',['过滤方法',...selected.map(tick),'平均 |Δq|','平均 |ΔT₁₂|','平均 TV']);
+  for(const m of data.methods){
+    const rs=names.map(name=>at(name,state.level,m));
+    row('comparison',[labels[m],...rs.map(r=>signed(r.q_delta)),...['q_delta','through_delta','tv'].map(k=>pp(meanAbs(rs,k)))],
+        ()=>{state.method=m;render()},m===state.method);
+  }
+}
+function views(){
+  const rs=levels.map(l=>at(state.scene,l)), chosen=rs[state.level];
+  el('viewInfo').textContent=label()+'　·　d = '+chosen.gap+'　ℓ = '+chosen.ell+'　σ = '+chosen.sigma+'　·　192 × 192，'+chosen.spp+' spp';
+  el('panels').replaceChildren();
+  for(const r of [rs[0],chosen]){
+    const fig=document.createElement('figure'), title=r.level?'L'+r.level+' · '+labels[r.method]:'L0 · 原始场';
+    fig.innerHTML='<figcaption><b>'+title+'</b><span>孔边后半区首碰率 '+pct(r.rear_hit)+'</span></figcaption>';
+    const frame=document.createElement('div'),img=document.createElement('img');
+    frame.className=state.crop?'frame zoom':'frame';
+    img.src='data:image/png;base64,'+data.images[r.key+'-'+state.channel];
+    img.alt=title+' · '+labels[state.scene];
+    frame.append(img);fig.append(frame);el('panels').append(fig);
+  }
+  el('imageNote').textContent=state.channel==='rear'?'橙色越亮，后半区首碰率越高。显示值放大三倍并截到 1，表格使用原始统计值。':
+    '蓝色为前半区首碰，橙色为后半区首碰，深色为双层穿透或未命中。';
+  el('area').replaceChildren();
+  for(const r of rs)
+    row('area',['L'+r.level,r.step.toFixed(4),pct(r.front_hit),pct(r.rear_hit),pct(r.through),pct(r.q),signed(r.q_delta),pp(r.tv),pp(r.pixel_tv)],
+        r.level?()=>{state.level=r.level;render()}:null,chosen===r);
+}
+function matched(){
+  el('matched').hidden=!data.matched?.length;
+  if(el('matched').hidden)return;
+  const rs=data.matched.filter(r=>r.model===state.model&&r.method===state.method&&r.name===state.scene)
+                       .sort((a,b)=>a.level-b.level);
+  el('matchedInfo').textContent=[state.model,state.method,state.scene].map(k=>labels[k]).join('　·　')+
+                                (rs.length?'':'　·　此组合暂无采样');
+  el('matchedRows').replaceChildren();
+  for(const r of rs)
+    row('matchedRows',['L'+r.level,r.width+' × '+r.width,r.spp,pct(r.q0),pct(r.q),signed(r.q_delta),pct(r.through0),
+                       pct(r.through),signed(r.through_delta),pp(r.tv),r.pixel_rmse==null?'未检出':pp(r.pixel_rmse)],
+        ()=>{state.level=r.level;render()},state.level===r.level);
+}
+function render(){
+  for(const [id,keys] of [['model',data.models],['method',data.methods],['scene',data.views]])
+    buttons(id,keys.map(k=>[k,labels[k]]));
+  buttons('level',levels.slice(1).map(l=>[l,'L'+l]));
+  buttons('sweep',[['fixed_ell','固定 ℓ，改变间距'],['fixed_gap','固定间距，改变 ℓ']]);
+  buttons('channel',[['rear','后半区首碰 ×3'],['layers','首碰分层']]);
+  buttons('crop',[[false,'全图'],[true,'左上孔 3.2×']]);
+  curves();views();matched();
+}
+render();
+</script>
+</html>

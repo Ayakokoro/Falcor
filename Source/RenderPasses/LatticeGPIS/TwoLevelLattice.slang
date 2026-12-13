@@ -159,7 +159,11 @@ float2 twoLevelScaleCut(LatticeProfile a, LatticeProfile b, float width, float2 
     float lower = min(b.ell, min(controls.x, controls.y));
     float upper = max(b.ell, max(controls.x, controls.y));
     float2 cut = float2(1.f, b.ell);
-    if (lower < bounds.x || upper > bounds.y)
+    // A trilinear interpolation can oscillate by a few ULPs around an
+    // exact scale boundary. Do not re-cut a span whose entire Bezier hull
+    // stays within the snapping precision used by twoLevelBlend().
+    const float tolerance = 8.f * 1.1920928955078125e-7f;
+    if (lower < bounds.x * (1.f - tolerance) || upper > bounds.y * (1.f + tolerance))
     {
         float4 poly = latticeHermite(float2(x, width * a.gradientY.y), float2(b.ell, width * b.gradientY.y));
         [loop] for (int i = 0; i < 2; ++i)

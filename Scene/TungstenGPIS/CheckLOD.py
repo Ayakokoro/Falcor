@@ -134,9 +134,7 @@ def inspect(path, lib, level, method, source=None, levels=()):
     return result, hashes
 
 
-def check(scene, levels, lib):
-    folder = ROOT / "build/TungstenGPIS/lod" / scene
-    src = ROOT / "Scene" / scene / f"{scene}.gpis"
+def check_fields(scene, src, folder, levels, lib):
     source, points = inspect(src, lib, 0, "source", levels=levels)
     assets = [source]
     for level in levels:
@@ -156,6 +154,12 @@ def check(scene, levels, lib):
     target = folder / "storage.json"
     target.write_text(report + "\n", encoding="utf-8")
     print(f"Validated {len(assets)} assets and wrote {target}")
+
+
+def check(scene, levels, lib):
+    folder = ROOT / "build/TungstenGPIS/lod" / scene
+    src = ROOT / "Scene" / scene / f"{scene}.gpis"
+    check_fields(scene, src, folder, levels, lib)
 
 
 if __name__ == "__main__":

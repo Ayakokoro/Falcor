@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双层穿孔板 · 条件可见性</title>
+<style>
+*{box-sizing:border-box}body{background:#0d141e;color:#eef4fa;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;margin:auto;padding:32px 22px 70px;max-width:1120px;font-variant-numeric:tabular-nums}
+h1,h2,h3,p,figure{margin:0}h1{font-size:clamp(22px,3.2vw,34px);letter-spacing:-.4px}h2{font-size:21px;margin-bottom:8px}h3{font-size:16px}
+header{border-bottom:1px solid #344459;padding-bottom:18px}p,small,th{color:#abbacc}p{margin:8px 0}b{color:#f6f9fe}
+header small{color:#84dcca;letter-spacing:1.5px}section{margin:28px 0}nav,.legend,figcaption,.split{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+nav{margin:12px 0}button{border:1px solid #425268;border-radius:6px;background:#182535;color:#d2dfed;padding:7px 12px;font:inherit;font-size:14px;cursor:pointer}
+button[aria-pressed=true]{background:#b9f6e7;color:#0b2a2c;border-color:transparent}button:hover{border-color:#8ed7e7}
+.split,figcaption{justify-content:space-between}.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+article,figure{border:1px solid #2b3b4f;border-radius:10px;background:#121e2c;padding:16px;overflow:hidden}
+.legend{gap:16px;font-size:13px;margin:10px 0}.legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+.scroll{overflow-x:auto}table{font-size:14px;width:100%;border-collapse:collapse;white-space:nowrap;text-align:right}td,th{padding:8px 11px;border-bottom:1px solid #27374c}td:first-child,th:first-child{text-align:left}th{font-weight:normal}
+#curves tr{cursor:pointer}tr.selected{background:#213547}#curves tr:hover{background:#2a4056}
+#plot{width:100%;display:block}#value{font-size:30px;color:#8ae5ce;letter-spacing:-.5px}#detail p{font-size:14px}
+.bar{display:flex;height:12px;border-radius:3px;overflow:hidden;margin:4px 0 9px}.bar span{display:block}
+img{width:100%;display:block;image-rendering:pixelated}.frame{margin:12px auto 0;max-width:384px;background:#050b14;overflow:hidden;aspect-ratio:1}
+.zoom img{width:320%;transform:translate(-13%,-13%)}figcaption span{color:#ffc785}
+summary{cursor:pointer;color:#a7e2f3}details{border-top:1px solid #2b3b4f;padding:15px 0}details p{font-size:14px}
+@media(max-width:760px){body{padding:14px}.pair{grid-template-columns:1fr}article,figure{padding:10px}.split{gap:0}}
+</style>
+<header><small>FALCOR　/　GPIS　 ·　 首碰实验</small>
+<h1>穿过前板的孔之后，还会碰到后板吗？</h1>
+<p>在两块对齐的穿孔板上，将一条视线固定在孔壁。改变两层中心间距 d，观察前板已经放行的射线中，有多少会撞上后板。两层共用同一个随机场。</p></header>
+<section><h2>01　同一条孔边射线</h2>
+<div class="split"><nav id="sweep"></nav><small>选择表格中的行查看分解</small></div>
+<div class="pair">
+<article><h3>穿过前板后命中后板的概率</h3>
+<div class="legend"><span><i style="background:white"></i>直接 GP</span><span><i style="background:#66ddbc"></i>Lattice</span><span><i style="background:#ffb76b"></i>Macrofacet</span></div>
+<svg id="plot" viewBox="0 0 472 242" role="img" aria-label="按间距与相关长度之比排列的条件概率"></svg>
+<small>横轴为 d / ℓ，按对数刻度绘制。白圈和绿色点重叠时表示两种估计相近。</small>
+</article>
+<article id="detail"><h3 id="case"></h3><div id="value"></div><p id="caption"></p>
+<div id="bars"></div>
+<div class="legend"><span><i style="background:#4ab5db"></i>前板首碰</span><span><i style="background:#ff9429"></i>后板首碰</span><span><i style="background:#42546c"></i>双层穿透</span></div>
+<small>条形图以全部射线为分母，橙色所占比例等于前板通过率乘条件后板命中率。</small>
+</article></div>
+<div class="scroll"><table><thead><tr><th>d / ℓ</th><th>直接 GP</th><th>Lattice</th><th>打乱配对</th><th>Macrofacet</th><th>Lattice 误差</th><th>Macrofacet 误差</th></tr></thead><tbody id="curves"></tbody></table></div>
+<p id="explain"></p><p>打乱配对只改变后板使用的帧种子，保留单板的全部样本。误差为相对直接 GP 参考的有符号差，单位为百分点。</p>
+</section>
+<section><h2>02　整板渲染与孔边放大</h2>
+<div class="split"><nav id="scene"></nav><nav id="zoom"></nav></div>
+<nav id="display"></nav><p id="parameters"></p>
+<div class="pair" id="panels"></div>
+<p id="key"></p>
+<div class="scroll"><table><thead><tr><th>孔边统计</th><th>前板通过率</th><th>单独后板通过率</th><th>双层通过率</th><th>后板首碰率</th><th>条件后板命中率</th></tr></thead><tbody id="area"></tbody></table></div>
+<p id="areaNote"></p></section>
+<details open><summary>参考计算和误差如何解读</summary>
+<p>记 T₁、T₂、T₁₂ 分别为前板、后板和双层场的通过率。条件后板命中率 q = 1 − T₁₂ / T₁。局部消光模型对两个分离的区间累加光学厚度，因此在同一射线上 T₁₂ ≈ T₁ T₂。共享 GP 下，前后两次通过事件的相关性会改变 T₁₂。</p>
+<p>单射线实验把孔壁的轴向距离剖面沿横向复制。板厚 2/9，壁内均值为零，壁外线性升高。CPU 在两段孔壁含端点的位置直接从平方指数核矩阵采样，k(s,t) = σ² exp[−(s−t)²/(2ℓ²)]。判定两段各自是否始终为正。核矩阵法使用离散采样点，忽略壁外陡坡上的额外穿零。它提供独立的数值参考。</p>
+<p id="uncertainty"></p><p>GPU 使用同一份三线性均值场，网格间距 1/90。两种 pass 都关闭八叉树、光照和反弹，仅取首碰掩码。Lattice 模式 2，基准长度为 ℓ，格距 0.5ℓ，支撑半径 3ℓ。只在同一条射线上共享随机样本。整板对照按原 OBJ 的尺寸重建距离场，复制孔后仍将两层放入同一个对象。没有给整板图片指定真值。</p>
+</details>
+<script>
+const data=/*DATA*/;
+const el=id=>document.getElementById(id), pct=x=>(100*x).toFixed(2)+'%', err=x=>(x>0?'+':'')+(100*x).toFixed(2);
+const names={gp:'直接 GP',lattice:'Lattice',macrofacet:'Macrofacet'};
+const state={sweep:'fixed_ell',row:'r05',scene:'long',display:'rear',zoom:'full'};
+function options(id,opts){
+  const nav=el(id);nav.replaceChildren();
+  for(const [v,label] of opts){
+    const b=document.createElement('button');b.textContent=label;b.setAttribute('aria-pressed',String(v===state[id]));
+    b.onclick=()=>{state[id]=v;if(id==='sweep')state.row='r05';render()};nav.append(b);
+  }
+}
+function line(id,values){
+  const tr=el(id).insertRow();
+  for(const v of values)tr.insertCell().textContent=v;
+  return tr;
+}
+function plot(rows){
+  const x=r=>46+390*Math.log2(r.ratio/rows[0].ratio)/Math.log2(rows.at(-1).ratio/rows[0].ratio);
+  const y=v=>206-186*v;
+  let svg='<g font-size="13" fill="#b5c9da" text-anchor="middle">';
+  for(const v of [0,.25,.5,.75,1])svg+='<path stroke="#314459" d="M44 '+y(v)+'H448"/><text x="19" y="'+(y(v)+4)+'">'+v*100+'%</text>';
+  for(const r of rows){
+    if(state.row===r.name)svg+='<path stroke="#748eae" stroke-dasharray="3 4" d="M'+x(r)+' 20V209"/>';
+    svg+='<text x="'+x(r)+'" y="230">'+(+r.ratio.toFixed(2))+'</text>';
+  }
+  for(const [k,c] of [['macrofacet','#ffb76b'],['gp','white'],['lattice','#66ddbc']]){
+    const points=rows.map(r=>x(r)+','+y(r[k].conditional)).join(' ');
+    if(k!=='gp')svg+='<polyline stroke="'+c+'" stroke-width="2.3" fill="none" points="'+points+'"/>';
+    for(const r of rows)svg+='<circle cx="'+x(r)+'" cy="'+y(r[k].conditional)+'" r="'+(k==='gp'?7:3.8)+'" fill="'+(k==='gp'?'none':c)+'" stroke="'+c+'"><title>'+names[k]+' '+pct(r[k].conditional)+'</title></circle>';
+  }
+  el('plot').innerHTML=svg+'</g>';
+}
+function probe(){
+  options('sweep',[['fixed_ell','固定 ℓ，改变板间距'],['fixed_gap','固定板间距，改变 ℓ']]);
+  const rows=data[state.sweep].map(k=>data.edge[k]),r=data.edge[state.row];
+  plot(rows);el('curves').replaceChildren();
+  for(const v of rows){
+    const tr=line('curves',[+v.ratio.toFixed(2),pct(v.gp.conditional),pct(v.lattice.conditional),pct(v.lattice.shuffled),pct(v.macrofacet.conditional),err(v.lattice_error),err(v.macrofacet_error)]);
+    tr.className=v.name===state.row?'selected':'';
+    tr.onclick=()=>{state.row=v.name;probe()};
+  }
+  el('case').textContent='d = '+r.gap+'　ℓ = '+r.ell+'　σ = '+r.sigma;
+  el('value').textContent=pct(r.lattice.back_alone_hit)+' → '+pct(r.lattice.conditional);
+  el('caption').textContent='Lattice 单独测后板，再仅看已穿过前板的射线。打乱前后板配对后得到 '+pct(r.lattice.shuffled)+'。';
+  el('bars').innerHTML=Object.entries(names).map(([k,n])=>{
+    const a=r[k];return '<div class="split"><b>'+n+'</b><small>'+[a.front_hit,a.rear_hit,a.both].map(pct).join('　')+'</small></div><div class="bar">'+
+    [a.front_hit,a.rear_hit,a.both].map((v,i)=>'<span style="width:'+100*v+'%;background:'+['#4ab5db','#ff9429','#42546c'][i]+'"></span>').join('')+'</div>';
+  }).join('');
+  el('explain').textContent=state.sweep==='fixed_ell'?'固定板厚、σ 和 ℓ，只移动后板。单板的通过率几乎不变。随着两板分离，前板是否放行对后板的影响逐渐减弱。':'固定 d = 0.7。最后一行采用原场景的 σ 和 ℓ，但仍测两片对齐的孔壁。改变 ℓ 也会改变每片板自身的穿透率。';
+  el('uncertainty').textContent='当前孔边测试的样本数为 '+Object.entries(names).map(([k,n])=>n+' '+r[k].samples.toLocaleString()).join('、')+'。条件命中率的估计标准误为 '+Object.entries(names).map(([k,n])=>n+' '+(100*r[k].se).toFixed(3)).join('、')+' 个百分点。CPU 检测点间距加倍后变化 '+(r.gp.discretization*100).toFixed(4)+' 个百分点。';
+}
+function render(){
+  probe();
+  options('scene',[['long','双层开孔 · 长相关'],['short','双层开孔 · 短相关'],['original','原结构 · 实心后板']]);
+  options('zoom',[['full','全图'],['crop','左上孔 3.2×']]);
+  options('display',[['rear','后板首碰 ×3'],['layers','首碰分层'],['band','统计范围']]);
+  const v=data.views[state.scene],s=v.lattice;
+  el('parameters').textContent='d = '+v.gap+'　ℓ = '+v.ell+'　σ = '+v.sigma+'　·　192 × 192　·　'+s.spp+' spp';
+  el('panels').replaceChildren();el('area').replaceChildren();
+  for(const m of ['lattice','macrofacet']){
+    const a=v[m],fig=document.createElement('figure'),key=state.scene+'-'+m+'-'+state.display;
+    fig.innerHTML='<figcaption><b>'+names[m]+'</b><span>孔边后板首碰率 '+pct(a.rear_hit)+'</span></figcaption><div class="frame '+(state.zoom==='crop'?'zoom':'')+'"><img alt="'+names[m]+' 双层板" src="data:image/png;base64,'+data.images[key]+'"></div>';
+    el('panels').append(fig);
+    line('area',[names[m],...[a.front,a.back,a.both,a.rear_hit,a.conditional].map(pct)]);
+  }
+  el('key').textContent={rear:'橙色越亮，后板越容易看见。显示值放大三倍并截到 1，表格统计原始概率。',layers:'蓝色为首碰前板，橙色为首碰后板，深色为穿透或未命中。颜色仅标记路径结果。',band:'黄色标出了统计用的孔边区域，放大只影响预览。'}[state.display];
+  el('areaNote').textContent='统计前板表面距四个孔轮廓不超过 0.05 的 '+s.pixels+' 个像素。条件概率按总射线数汇总，包含孔内外的视线、相机抖动和视差。上方的单射线实验单独控制了这些因素。';
+  if(state.scene==='original')el('areaNote').textContent+=' 实心后板对照中，'+(s.pixels*s.spp).toLocaleString()+' 条入射射线里，Lattice 记录 '+s.transmitted+' 条异常双层穿透，Macrofacet 记录 '+v.macrofacet.transmitted+' 条。表格中的百分比取两位小数。';
+}
+render();
+</script>
+</html>

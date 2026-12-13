@@ -120,6 +120,7 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
     cb["gGroundAlbedo"] = mOptions.sdfGroundAlbedo;
     cb["gGroundHalfExtent"] = mOptions.sdfGroundEnabled ? mOptions.sdfGroundHalfExtent : 0.f;
     cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo);
+    cb["gSdfPrimaryDistance"] = uint32_t(mOptions.sdfPrimaryDistance);
     cb["gUseRussianRoulette"] = uint32_t(mOptions.useRussianRoulette);
     cb["gRussianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
     cb["gMaxBounces"] = mOptions.maxBounces;
@@ -158,6 +159,7 @@ void MacrofacetGPISPass::renderUI(Gui::Widgets& w)
     if (o.sdfGroundEnabled) changed |= w.var("Ground albedo", o.sdfGroundAlbedo, 0.f, 1.f, .01f);
     changed |= w.checkbox("Direct sunlight only", o.sdfDirectOnly);
     changed |= w.checkbox("Show primary albedo", o.sdfPrimaryAlbedo);
+    if (o.sdfPrimaryAlbedo) changed |= w.checkbox("Primary distance in alpha", o.sdfPrimaryDistance);
     if (changed)
     {
         try { applyOptions(std::move(o), false); }

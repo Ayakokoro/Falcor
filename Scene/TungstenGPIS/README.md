@@ -61,6 +61,25 @@ python -B Scene/TungstenGPIS/ValidateMacrofacet.py
 
 第一个测试比较均匀薄层和正反梯度薄层的解析解。第二个实验在 Dragon 下分别渲染 1、4、16 spp 和独立的高采样参考图。它先检查原 Lattice 参数以及三个低采样检查点的逐像素一致性，再复用此前的 2048 spp 参考图。加 `--fresh` 可强制重算。各 pass 预热后单独测量 GPU 中位耗时，不含累积、加载或读回。两个报告在 `build/TungstenGPIS/macrofacet/DragonGPIS/report.html` 和其子目录 `ggx/report.html`。
 
+### Dragon 的 Macrofacet 跨 LOD 验证
+
+沿用 Release 环境，先按下文的 LOD 烘焙步骤生成并检查 Dragon 的 L1 至 L4。渲染需要 Falcor，离线分析使用 NumPy 和 SciPy。
+
+```powershell
+python -B Scene/TungstenGPIS/ValidateMacrofacetLOD.py
+python -B Scene/TungstenGPIS/AnalyzeMacrofacetLOD.py
+```
+
+打开 `build/TungstenGPIS/macrofacet-lod/DragonGPIS/report.html` 逐层查看原图、覆盖率和差异图。原始线性 RGB、首碰掩码和采集参数保存在 `raw/*.npz`。离线分析还生成 `metrics.json`、`metrics.csv` 和 `noise.csv`。同一版渲染器中断后可以在采集命令加 `--resume`，改过渲染器、相机或光照后请重新采集。两条命令均可用 `--methods project` 只比较均值投影法。
+
+实验固定相机、环境、主光、地面和 3σ 八叉树，关闭降噪。默认每张图 256×128，512 spp 分为 8 批，各层使用配对种子。Lattice 采用模式 2，每层格距为该层相关长度的 0.5 倍。Macrofacet GGX 和 Lattice 使用相同的材质模型，理想导体用于单独观察解析主光响应。GPU 耗时是预热后 8 帧、每帧 1 spp 的 GPIS 通道中位数。
+
+如果已有下文 `ResolutionStudy.py` 的同尺寸 Lattice L0 深度，且对应样本数下的首碰覆盖率逐像素完全一致，分析脚本还会估计体素投影边长。缺少匹配的深度时会省略该项。
+
+先比较各自 L0，衡量网格变粗对同一渲染器的影响。统一以 Lattice L0 为参考时还包含渲染模型的差异。CSV 的 `same_level_cov_rmse` 在同一网格上与 Lattice 比较。`response_cov_rmse` 先逐像素计算两种渲染器跨层覆盖率变化量之差，再估计其均方根。`partial_cov_rmse` 仅在参考模型的独立 L0 对照图上覆盖率为 5% 至 95% 的像素中计算。CSV 的覆盖率均为 0 至 1 的比例，报告的覆盖率误差乘 100 换算为百分点。
+
+每一批先计算测试图与参考图的差值 \(D_b\)。用不同批次的交叉乘积估计期望图像之间的均方误差 \(\sum_{b\ne c}\langle D_b D_c\rangle/[B(B-1)]\)，尖括号表示取像素及通道平均。该估计用于覆盖率和高斯平滑后的线性 RGB，平滑标准差为 2 像素。按批次做留一法估计标准误。有限样本可能得到非正估计，表中显示未检出，原始 MSE 保留符号。色调映射后的 MAE、PSNR 仍含噪声，另渲染一张独立种子的 L0 用来观察噪声量级。独立对照和配对比较的噪声相关性不同，不宜直接相减。
+
 ## 静态视角降噪
 
 沿用上面的 PowerShell 环境。默认 `--denoise off` 保留原来的累积管线。使用 `guided` 开启首碰统计引导，`plain` 只用亮度和方差做对照。两者都使用 [GPISDenoisePass](../../Source/RenderPasses/GPISDenoisePass)，在色调映射前累积和滤波。Tungsten 的四个入口和日出场景都支持这三个选项。

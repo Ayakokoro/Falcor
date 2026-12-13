@@ -70,6 +70,19 @@ sceneBuilder.addCamera(camera)
     np.testing.assert_array_equal(mask, multi_mask)
     assert np.isfinite(multi).all() and multi.mean() > value.mean()
 
+    # Primary-albedo mode can expose ray distance without changing the event.
+    # The slab is one to two units away along -Z, with a very narrow field of view.
+    for distance in (True, False):
+        gp.set_properties({"seed": 42, "sdfPrimaryAlbedo": True, "sdfPrimaryDistance": distance})
+        app.frame()
+        alpha = graph.get_output("Volume.color").to_numpy().reshape(-1, 4)[:, 3]
+        hit = mask[0] > 0
+        if distance:
+            assert np.all(alpha[~hit] == -1.)
+            assert np.all((alpha[hit] >= 1.) & (alpha[hit] <= 2.001))
+        else:
+            np.testing.assert_array_equal(alpha, mask[0])
+
     def cdf(x):
         return .5*(1.+math.erf(x/math.sqrt(2.)))
 

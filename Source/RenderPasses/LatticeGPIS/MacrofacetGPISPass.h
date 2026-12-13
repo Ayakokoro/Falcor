@@ -43,6 +43,7 @@ private:
         float3 sdfGroundAlbedo = float3(.33f, .305f, .255f);
         float sdfGroundHalfExtent = 600.f;
         bool sdfPrimaryAlbedo = false;
+        bool sdfPrimaryDistance = false;
         bool sdfDirectOnly = false;
         bool useRussianRoulette = true;
         uint32_t russianRouletteStartBounce = 3;
@@ -65,6 +66,7 @@ private:
             ar("sdfGroundAlbedo", sdfGroundAlbedo);
             ar("sdfGroundHalfExtent", sdfGroundHalfExtent);
             ar("sdfPrimaryAlbedo", sdfPrimaryAlbedo);
+            ar("sdfPrimaryDistance", sdfPrimaryDistance);
             ar("sdfDirectOnly", sdfDirectOnly);
             ar("useRussianRoulette", useRussianRoulette);
             ar("russianRouletteStartBounce", russianRouletteStartBounce);

@@ -30,7 +30,7 @@ struct Params
     float3 gGroundAlbedo;
     float gGroundHalfExtent;
     uint gSdfPrimaryAlbedo, gUseRussianRoulette, gRussianRouletteStartBounce;
-    uint gMaxBounces, gSdfDirectOnly, gPhase;
+    uint gMaxBounces, gSdfDirectOnly, gPhase, gSdfPrimaryDistance;
 };
 uniform Params CB;
 RWTexture2D<float4> gOutput;
@@ -215,7 +215,11 @@ void main(uint3 tid : SV_DispatchThreadID)
 #endif
         if (!volume && planeT <= 0.f)
         {
-            if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.f); return; }
+            if (CB.gSdfPrimaryAlbedo != 0u)
+            {
+                gOutput[pixel] = float4(0.f, 0.f, 0.f, CB.gSdfPrimaryDistance != 0u ? -1.f : 0.f);
+                return;
+            }
             radiance += beta*environment(direction,fromGround);
             break;
         }
@@ -229,7 +233,11 @@ void main(uint3 tid : SV_DispatchThreadID)
         {
             float2 rm = 0.f;
             float3 albedo = sdfHitAlbedo(hit.material,true,state,rm);
-            if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(albedo,1.f); return; }
+            if (CB.gSdfPrimaryAlbedo != 0u)
+            {
+                gOutput[pixel] = float4(albedo, CB.gSdfPrimaryDistance != 0u ? hit.distance : 1.f);
+                return;
+            }
             if (CB.gPhase == 0u)
             {
                 // Reflection Jacobian cancels v.n in the visible distribution.
