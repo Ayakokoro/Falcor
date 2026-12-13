@@ -13,9 +13,18 @@ if forest:
     graph_name = "Moana forest 1280x540"
     camera_file = "forest.pyscene"
 folder = Path(__file__).resolve().parent
+refined = folder / "scene-refined.json"
 if not (folder / "scene-hybrid.json").is_file():
     folder = Path(os.getenv("MOANA_GRIDS", "C:/Users/user/MoanaVoxelBakes")) / "hybrid"
-manifest = (folder / "scene-hybrid.json").resolve(strict=True)
+if forest and "moana_subset" in globals():
+    import hashlib
+    manifest = Path(moana_subset).resolve(strict=True)
+    graph_name = "Moana M1 subset " + hashlib.sha256(manifest.read_bytes()).hexdigest()[:12]
+elif forest and refined.is_file():
+    graph_name = "Moana refined forest 1280x540"
+    manifest = refined
+else:
+    manifest = (folder / "scene-hybrid.json").resolve(strict=True)
 if m.activeGraph is not None and m.activeGraph.name != graph_name:
     raise RuntimeError("Open the Moana script in a fresh Mogwai window to avoid loading the island twice.")
 

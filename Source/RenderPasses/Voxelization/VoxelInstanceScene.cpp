@@ -62,19 +62,48 @@ VoxelSceneManifest VoxelSceneManifest::read(const std::filesystem::path& path)
         FALCOR_CHECK(std::isfinite(manifest.oceanIor) && manifest.oceanIor > 1.f && manifest.oceanIor <= 3.f,
                      "Ocean eta must be in (1, 3].");
     }
+    if (json.contains("coast"))
+    {
+        FALCOR_CHECK(!manifest.oceanDirectory.empty(), "The coast shares the ocean triangle scene. Specify ocean.directory.");
+        const auto& coast = json.at("coast");
+        auto file = std::filesystem::u8path(coast.at("file").get<std::string>());
+        FALCOR_CHECK(!file.empty(), "Empty coast mesh filename in {}", path.string());
+        manifest.coastFile = (path.parent_path() / file).lexically_normal();
+        if (coast.contains("albedo"))
+        {
+            const auto& color = coast.at("albedo");
+            FALCOR_CHECK(color.is_array() && color.size() == 3, "Expected RGB coast albedo in {}", path.string());
+            for (uint32_t i = 0; i < 3; ++i)
+            {
+                float value = color.at(i).get<float>();
+                FALCOR_CHECK(std::isfinite(value) && value >= 0.f && value <= 1.f, "Invalid coast reflectance in {}", path.string());
+                manifest.coastAlbedo[i] = value;
+            }
+        }
+    }
     for (const auto& prototype : prototypes)
     {
         auto file = std::filesystem::u8path(prototype.at("file").get<std::string>());
         FALCOR_CHECK(!file.empty(), "Empty voxel prototype filename in {}", path.string());
         FALCOR_CHECK(manifest.oceanDirectory.empty() || file.filename() != "osOcean.bin",
                      "Exclude osOcean.bin when using the ocean triangle mesh.");
-        manifest.files.push_back((path.parent_path() / file).lexically_normal());
+        FALCOR_CHECK(manifest.coastFile.empty() || file.filename() != "isCoastline.bin",
+                     "Use the vegetation-only grid instead of isCoastline.bin with the coast triangle mesh.");
+        Prototype desc{(path.parent_path() / file).lexically_normal()};
+        if (prototype.contains("maxLODLevel"))
+        {
+            const auto& limit = prototype.at("maxLODLevel");
+            FALCOR_CHECK(limit.is_number_unsigned() && limit.get<uint64_t>() <= UINT32_MAX,
+                         "Invalid maxLODLevel for {} in {}. Expected a nonnegative 32-bit integer.", file.string(), path.string());
+            desc.maxLODLevel = limit.get<uint32_t>();
+        }
+        manifest.prototypes.push_back(std::move(desc));
     }
     for (const auto& entry : instances)
     {
         VoxelInstancePlacement p{};
         const auto& index = entry.at("prototype");
-        FALCOR_CHECK(index.is_number_unsigned() && index.get<uint64_t>() < manifest.files.size(), "Invalid voxel prototype index in {}", path.string());
+        FALCOR_CHECK(index.is_number_unsigned() && index.get<uint64_t>() < manifest.prototypes.size(), "Invalid voxel prototype index in {}", path.string());
         p.prototype = index.get<uint32_t>();
         if (entry.contains("transform"))
         {
@@ -101,15 +130,17 @@ VoxelSceneManifest VoxelSceneManifest::read(const std::filesystem::path& path)
 }
 
 VoxelInstanceScene::VoxelInstanceScene(ref<Device> device, RenderContext* context, const std::vector<VoxelGridAsset>& assets,
-                                       const std::vector<VoxelInstancePlacement>& instances)
+                                       const VoxelSceneManifest& manifest)
 {
     FALCOR_CHECK(device->isFeatureSupported(Device::SupportedFeatures::RaytracingTier1_1),
                  "Voxel instances require inline ray queries (ray tracing tier 1.1).");
     std::vector<GpuPrototype> prototypes;
     std::vector<RtAABB> bounds;
     uint32_t payloadBase = 0;
-    for (const auto& asset : assets)
+    FALCOR_CHECK(assets.size() == manifest.prototypes.size(), "Voxel asset count does not match the scene manifest.");
+    for (size_t i = 0; i < assets.size(); ++i)
     {
+        const auto& asset = assets[i];
         const auto& g = asset.grid;
         FALCOR_CHECK(all(g.voxelCount > uint3(0)) && g.voxelSize.x > 0 && std::isfinite(g.voxelSize.x)
                      && all(g.voxelSize == float3(g.voxelSize.x)), "Voxel prototypes must have positive, cubic cells.");
@@ -118,8 +149,11 @@ VoxelInstanceScene::VoxelInstanceScene(ref<Device> device, RenderContext* contex
             FALCOR_CHECK(std::isfinite(box.min[axis]) && std::isfinite(box.max[axis]) && box.min[axis] < box.max[axis],
                          "Voxel prototype has invalid local-space bounds.");
         FALCOR_CHECK(asset.splitEnds.back() <= UINT32_MAX - payloadBase, "Too many voxel scene payloads.");
+        // Both primary traversal and inherited ray LODs consult resources.y.
+        // Keep the baked level count and payload offsets intact on the host.
+        const uint32_t maxLod = std::min(asset.availableLODs, manifest.prototypes[i].maxLODLevel);
         prototypes.push_back({float4(g.gridMin, g.voxelSize.x), uint4(g.voxelCount, uint32_t(asset.nodeCounts.size() - 1)),
-                              uint4(payloadBase, asset.availableLODs, asset.hasMasks ? 1u : 0u, asset.firstBrickNode)});
+                              uint4(payloadBase, maxLod, asset.hasMasks ? 1u : 0u, asset.firstBrickNode)});
         payloadBase += asset.splitEnds.back();
         bounds.push_back(box);
         octrees.push_back(asset.octree);
@@ -152,7 +186,7 @@ VoxelInstanceScene::VoxelInstanceScene(ref<Device> device, RenderContext* contex
     }
     std::vector<RtInstanceDesc> descriptions;
     std::vector<GpuInstance> gpuInstances;
-    for (const auto& placement : instances)
+    for (const auto& placement : manifest.instances)
     {
         RtInstanceDesc d{};
         // DXR and Falcor both use three row-major float4 rows for this descriptor.

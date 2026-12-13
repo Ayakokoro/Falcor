@@ -5,7 +5,51 @@ import struct
 import subprocess
 import sys
 
-from test_visibility_pipeline import geometry, scratch_directory
+from test_visibility_pipeline import extension, geometry, scratch_directory
+
+
+def check_blocks(executable, root):
+    # A cross-boundary triangle, an isolated triangle, and a face in the X split plane.
+    model = root / 'split.obj'
+    model.write_text('v -1 -0.4 0\nv 1 -0.4 0\nv 0 0.4 0\n'
+                     'v -0.95 -0.1 0.1\nv -0.72 -0.1 0.1\nv -0.78 0.1 0.1\n'
+                     'v 0 -0.2 -0.1\nv 0 -0.2 0.1\nv 0 0.2 0.1\n'
+                     'vn 0 0 1\nvn -1 0 0\nf 1//1 2//1 3//1\nf 4//1 5//1 6//1\nf 7//2 8//2 9//2\n')
+    cmd = [str(executable), str(model), '-s', '8', '-l', '3', '-t', '2',
+           '--clip-tile-size', '8', '--no-visibility-bitmask', '--tmp-dir', str(root/'tiles'), '--clean']
+
+    def bake(label, args, layout=('-r', '32')):
+        output = root / (label + '.bin')
+        subprocess.run(cmd + ['-o', str(output), *layout] + args, check=True)
+        data, _, depth, _, start, base = geometry(output)
+        materials, _ = extension(output, 3, False)
+        values = {}
+        def visit(index, path):
+            first, mask, slot = struct.unpack_from('<3I', data, start + 12*index)
+            if slot != 0xffffffff:
+                values[path] = (data[base+176*slot:base+176*(slot+1)], materials[slot])
+            for j in range(8):
+                if mask & (1 << j):
+                    visit(first, path+(j,))
+                    first += 1
+        visit(0, ())
+        return values, struct.unpack_from('<3f', data), struct.unpack_from('<f', data, 12)[0], depth
+
+    all_nodes, origin, pitch, depth = bake('full', [])
+    fixed = ['--grid-layout', *map(str, origin), str(pitch), '32', '32', '32']
+    for j in sorted({key[0] for key in all_nodes}):
+        xyz = [(j >> k) & 1 for k in range(3)]
+        block = ['--grid-block', '2', *map(str, xyz)]
+        part, lo, step, level = bake('block'+str(j), block)
+        assert bake('fixed'+str(j), block, fixed) == (part, lo, step, level)
+        assert depth == level + 1 and step == pitch
+        assert all(math.isclose(a + b*16*pitch, c, abs_tol=1e-6) for a,b,c in zip(origin, xyz, lo))
+        assert part == {key[1:]: v for key,v in all_nodes.items() if key[0] == j}
+    for args in (['3','0','0','0'], ['2','2','0','0'], ['8','0','0','0']):
+        for layout in (['-r', '32'], fixed):
+            assert subprocess.run(cmd + layout + ['--grid-block', *args], cwd=root).returncode != 0
+    rectangular = fixed[:-1] + ['64']
+    assert subprocess.run(cmd + rectangular + ['--grid-block', '2', '0', '0', '0'], cwd=root).returncode != 0
 
 
 def check_layout(executable, root, extent, options, expected_counts, expected_depth, explicit_pitch=None):
@@ -45,6 +89,7 @@ def main():
     work = Path(sys.argv[2]).resolve()
     work.mkdir(parents=True, exist_ok=True)
     with scratch_directory(work) as root:
+        check_blocks(executable, root)
         minimum = ['--min-resolution', '512']
         check_layout(executable, root, (1, 1, 1.1), minimum, (512, 512, 512), 9)
         check_layout(executable, root, (1, 1, 2), minimum, (512, 512, 1024), 10)

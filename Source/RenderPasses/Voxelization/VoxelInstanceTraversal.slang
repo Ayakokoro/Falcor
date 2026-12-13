@@ -2,6 +2,9 @@
 
 float worldCellLength(HitResult hit, float3 direction)
 {
+#if USE_COAST_MESH
+    if (hit.placement.instanceID == kCoastInstance) return 0.f;
+#endif
     VoxelInstance inst = voxelInstances[hit.placement.instanceID];
     return voxelPrototypes[hit.placement.prototypeID].originAndPitch.w / length(inst.toLocal(direction,0));
 }
@@ -23,10 +26,22 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
 
 #if USE_OCEAN_MESH
     OceanHit ocean = {};
-    if (oceanEnabled && mode == OctreeQuery::FirstHit && drawMode == ABSDFDrawMode::Default)
+    uint meshMask = oceanEnabled ? kWaterMask : 0u;
+#if USE_COAST_MESH
+    // Direct-light shadows pass through water in the M1 reference, but
+    // opaque ground must still shadow both vegetation and other coast faces.
+    if (mode == OctreeQuery::Shadow && intersectMesh(desc, kCoastMask).t > 0.f)
+    {
+        best.hit = true;
+        best.placement.instanceID = kCoastInstance;
+        return best;
+    }
+    meshMask |= kCoastMask;
+#endif
+    if (meshMask != 0 && mode == OctreeQuery::FirstHit && drawMode == ABSDFDrawMode::Default)
     {
         if (cursor.hit) ocean = cursor.placement.ocean;
-        else ocean = intersectOcean(desc);
+        else ocean = intersectMesh(desc, meshMask);
         if (ocean.t > 0) desc.TMax = ocean.t;
     }
 #endif
@@ -136,6 +151,9 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
         best = (HitResult)0;
         best.hit = true;
         best.placement.instanceID = kOceanInstance;
+#if USE_COAST_MESH
+        if (ocean.triangle >= coastFirstTriangle) best.placement.instanceID = kCoastInstance;
+#endif
         best.placement.t = ocean.t;
         best.placement.segment = ray;
     }
@@ -147,6 +165,16 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
 InstanceRay outgoingInstanceRay(HitResult hit, float3 direction, float3 biasW, float radius)
 {
     InstanceRay ray = {};
+#if USE_COAST_MESH
+    if (hit.placement.instanceID == kCoastInstance)
+    {
+        CoastPoint pt = coastPoint(hit.placement.ocean, -hit.placement.segment.direction);
+        ray.origin = computeRayOrigin(pt.p, pt.ng);
+        ray.direction = direction;
+        ray.radius = radius;
+        return ray;
+    }
+#endif
     VoxelPrototype asset = voxelPrototypes[hit.placement.prototypeID];
     VoxelInstance inst = voxelInstances[hit.placement.instanceID];
     float pitch = asset.originAndPitch.w;
@@ -172,20 +200,26 @@ HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool s
 float calcLightVisibility(HitResult hit,float3 direction,float3 normal,float distance,RayCone cone,inout UniformSampleGenerator sg)
 {
     float3 biasW = normal*shadowBias;
+    InstanceRay ray = outgoingInstanceRay(hit,direction,biasW,cone.bias);
+#if USE_COAST_MESH
+    if (hit.placement.instanceID == kCoastInstance)
+        biasW = ray.origin - coastPoint(hit.placement.ocean, -hit.placement.segment.direction).p;
+#endif
     float limit = -1.0f;
     if (distance >= 0.0f)
     {
         limit = distance - dot(biasW,direction) - 2.0f*worldCellLength(hit,direction);
         if (limit <= 0) return 1;
     }
-    InstanceRay ray = outgoingInstanceRay(hit,direction,biasW,cone.bias);
     ray.inheritedWidth = worldCellLength(hit,direction)*hit.nodeSize;
     float coverage;
     float sample = 0;
 #if CHECK_COVERAGE
     sample = sampleNext1D(sg);
 #endif
-    HitResult blocker = traceInstanceScene(ray,limit,(HitResult)0,cone,(int)firstbithigh(hit.nodeSize),
+    // Mesh hits have nodeSize == 0. Use cone-based LOD for those shadow rays.
+    int lod = hit.nodeSize > 0 ? (int)firstbithigh(hit.nodeSize) : -1;
+    HitResult blocker = traceInstanceScene(ray,limit,(HitResult)0,cone,lod,
                                           OctreeQuery::Shadow,sample,coverage);
     return blocker.hit ? 0 : 1;
 }

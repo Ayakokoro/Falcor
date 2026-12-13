@@ -22,10 +22,17 @@ struct VoxelInstancePlacement
 
 struct VoxelSceneManifest
 {
-    std::vector<std::filesystem::path> files;
+    struct Prototype
+    {
+        std::filesystem::path file;
+        uint32_t maxLODLevel = UINT32_MAX; // Omitted means all baked levels. Zero selects leaves only.
+    };
+    std::vector<Prototype> prototypes;
     std::vector<VoxelInstancePlacement> instances;
     std::filesystem::path oceanDirectory;
     float oceanIor = 1.1f;
+    std::filesystem::path coastFile;
+    float3 coastAlbedo = float3(0.59f, 0.59f, 0.61f);
 
     static VoxelSceneManifest read(const std::filesystem::path& path);
 };
@@ -42,6 +49,6 @@ struct VoxelInstanceScene
     bool hasBricks = false;
 
     VoxelInstanceScene(ref<Device> device, RenderContext* context, const std::vector<VoxelGridAsset>& assets,
-                       const std::vector<VoxelInstancePlacement>& instances);
+                       const VoxelSceneManifest& manifest);
     void bind(const ShaderVar& root) const;
 };

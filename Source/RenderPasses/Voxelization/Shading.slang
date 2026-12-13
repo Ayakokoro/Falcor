@@ -96,6 +96,10 @@ struct FrostbiteCosBRDF
     {
         if (l.z <= 0 || v.z <= 0)
             return 0;
+#if VOXEL_LAMBERT_DIFFUSE
+        // Keep the original proposal distribution for the paired M1 experiment.
+        return diffuse * (l.z / Pi);
+#else
         float VdotH = dot(v, h);
         float energyBias = lerp(0.f, 0.5f, rough);
         float energyFactor = lerp(1.f, 1.f / 1.51f, rough);
@@ -104,6 +108,7 @@ struct FrostbiteCosBRDF
         float wiScatter = calcSchlick(fd0, fd90, l.z);
         float woScatter = calcSchlick(fd0, fd90, v.z);
         return wiScatter * woScatter * energyFactor * diffuse / Pi * l.z;
+#endif
     }
 
     void sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)
@@ -138,10 +143,14 @@ struct CookTorrenceCosBRDF
 
     float3 eval(float3 l, float3 v, float3 h)
     {
+#if VOXEL_LAMBERT_DIFFUSE
+        return 0.f;
+#else
         if (l.z <= 0 || v.z <= 0)
             return 0.f;
         float3 specColor = ggx(h.z, alpha) * fresnel(v, h, specular) / (1 + Lambda(l.z, alpha) + Lambda(v.z, alpha)) / 4 / max(1e-6, v.z);
         return specColor;
+#endif
     }
 
     void sample<T : ISampleGenerator>(float3 v, out float3 l, out float3 h, inout T sg)

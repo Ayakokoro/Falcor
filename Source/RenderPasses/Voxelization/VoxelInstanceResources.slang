@@ -50,7 +50,7 @@ struct InstanceHit
     float t;
     InstanceRay segment;
 #if USE_OCEAN_MESH
-    OceanHit ocean; // Nearest boundary on this segment, retained across null events.
+    OceanHit ocean; // Nearest water or coast triangle, retained across null events.
 #endif
 };
 

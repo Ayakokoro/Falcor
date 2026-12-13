@@ -8,7 +8,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from reference import pfm, out, bakes, native, coast, resolution, base, coast_header
 
-EXPOSURE = 2.75 if coast else 1.5
+M1_EXPOSURE = 2.75
+EXPOSURE = M1_EXPOSURE if coast else 1.5
 REGIONS = {
     'fine_forest': [57,91,403,317],
     'coarse_forest': [515,283,622,390],
@@ -33,8 +34,10 @@ def export_hdr(vox):
         subprocess.run([native.with_name('imgtool.exe'),'convert','--outfile',
                         out/(name+'.exr'),out/(name+'.pfm')],check=True)
 
-def display(array):
-    x = np.clip(array * 2**EXPOSURE, 0, 1)
+def display(array, *, exposure=None):
+    if exposure is None:
+        exposure = EXPOSURE
+    x = np.clip(array * 2**exposure, 0, 1)
     c = np.where(x <= 0.0031308, 12.92*x, 1.055*x**(1/2.4)-0.055)
     return Image.fromarray(np.rint(c*255).astype(np.uint8))
 

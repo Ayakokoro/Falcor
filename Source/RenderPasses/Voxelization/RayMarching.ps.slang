@@ -69,6 +69,10 @@ cbuffer CB
 #if USE_OCEAN_MESH
     bool oceanEnabled;
     float oceanIor;
+#if USE_COAST_MESH
+    uint coastFirstTriangle;
+    float3 coastAlbedo;
+#endif
 #endif
     float4 clearColor;
     uint2 selectedPixel;
@@ -187,6 +191,14 @@ bool hasVisibilityMasks(HitResult hit)
 
 float3 evalVisibleSurface(RayMarchingSurface surface, HitResult hit, float3 l, float3 v, float3 h)
 {
+#if USE_COAST_MESH
+    if (hit.placement.instanceID == kCoastInstance)
+    {
+        // The mesh has no voxel payload, internal visibility mask or GGX lobe.
+        CoastPoint pt = coastPoint(hit.placement.ocean, v);
+        return dot(pt.ng, l) > 0.f ? coastAlbedo * (max(dot(pt.ns, l), 0.f) / Pi) : 0.f;
+    }
+#endif
     VisibilityMaskPair pair = {};
 #if CHECK_VISIBILITY
     if (internalVisibilityMode == 1 && hasVisibilityMasks(hit))
@@ -783,6 +795,10 @@ float calcLightVisibility(HitResult hit, float3 direction, float3 mainNormal, fl
 float3 worldHitPoint(HitResult hit)
 {
 #if VOXEL_INSTANCED_SCENE
+#if USE_COAST_MESH
+    if (hit.placement.instanceID == kCoastInstance)
+        return coastPoint(hit.placement.ocean, -hit.placement.segment.direction).p;
+#endif
 #if USE_OCEAN_MESH
     if (hit.placement.instanceID == kOceanInstance)
         return hit.placement.segment.origin + hit.placement.t * hit.placement.segment.direction;
@@ -796,6 +812,21 @@ float3 worldHitPoint(HitResult hit)
 
 RayMarchingSurface hitSurface(HitResult hit, VisibleMaterialRecord material)
 {
+#if USE_COAST_MESH
+    if (hit.placement.instanceID == kCoastInstance)
+    {
+        // A single diffuse lobe reuses the light sampler and its MIS PDF.
+        CoastPoint pt = coastPoint(hit.placement.ocean, -hit.placement.segment.direction);
+        RayMarchingSurface sand = {};
+        sand.lobeCount = 1;
+        sand.weights[0] = 1.f;
+        sand.lobes[0].n = pt.ns;
+        buildTBN(sand.lobes[0].t, sand.lobes[0].b, pt.ns);
+        sand.lobes[0].frostBite.init(coastAlbedo, 1.f);
+        sand.lobes[0].cookTorrence.init(float3(0.f), 1.f);
+        return sand;
+    }
+#endif
     RayMarchingSurface surface = material.loadSurface(lobeBuffer[NonUniformResourceIndex(hit.payload.bufferIndex)]);
 #if VOXEL_INSTANCED_SCENE
     VoxelInstance inst = voxelInstances[hit.placement.instanceID];
@@ -889,7 +920,7 @@ float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout 
         shadow.Direction = ls.l;
         shadow.TMin = 0;
         shadow.TMax = 3.402823466e38f;
-        if (intersectOcean(shadow).t > 0) return 0;
+        if (intersectMesh(shadow, kWaterMask).t > 0) return 0;
     }
 #endif
     float visibility = calcLightVisibility(hit, ls.l, mainNormal, ls.distance, cone, shadowSg);
@@ -958,8 +989,15 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             continue;
         }
 #endif
-        VisibleMaterialRecord material = loadGBuffer(hit.payload);
-        float coverage = material.thresholdedCoverage(localDirection(hit,v), transmittanceThreshold, coverageBlend);
+        VisibleMaterialRecord material = {};
+        float coverage = 1.f;
+#if USE_COAST_MESH
+        if (hit.placement.instanceID != kCoastInstance)
+#endif
+        {
+            material = loadGBuffer(hit.payload);
+            coverage = material.thresholdedCoverage(localDirection(hit,v), transmittanceThreshold, coverageBlend);
+        }
 
         float coverageSample;
         bool passThrough = sampleNullEvent(coverage, sg, coverageSample);
@@ -1144,7 +1182,7 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
         coverageView ? OctreeQuery::Coverage : OctreeQuery::FirstHit, 0.0f, coverage);
     bool voxelHit = hit.hit;
 #if USE_OCEAN_MESH
-    voxelHit = voxelHit && hit.placement.instanceID != kOceanInstance;
+    voxelHit = voxelHit && hit.placement.instanceID != kOceanInstance && hit.placement.instanceID != kCoastInstance;
 #endif
     uint octreeMaxDepth = voxelHit ? voxelPrototypes[hit.placement.prototypeID].shapeAndDepth.w : 0;
 #else

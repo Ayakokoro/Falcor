@@ -19,10 +19,17 @@ struct TileWork {
     std::vector<std::vector<WorkItem>> workers;
 };
 
+// A cubic subtree of the scene-fitted grid, in units of whole blocks.
+// The default (one division) covers the complete scene.
+struct GridBlock {
+    uint32_t divisions = 1;
+    uint3 index{0};
+};
+
 class Job {
 public:
     Job(const InstancedScene& scene, const GridData& grid, uint32_t maxDepth,
-        uint32_t tileEdge, uint32_t threads)
+        uint32_t tileEdge, uint32_t threads, GridBlock block = {})
         : mScene(scene), mGrid(grid), mDepth(maxDepth),
           mTileLevel(maxDepth - (std::bit_width(tileEdge) - 1)),
           mTileEdge(tileEdge), mWorkers(ClipPhase::workerCount(scene, threads)),
@@ -30,13 +37,17 @@ public:
     {
         if (scene.instances.size() > UINT32_MAX)
             throw std::overflow_error("Too many instances for the clipping reference format.");
+        const int tiles = int((1u << mTileLevel) / block.divisions);
+        mFirstTile = int3(block.index) * tiles;
+        mLastTile = mFirstTile + int3(tiles - 1);
     }
 
     std::vector<TileWork> bin() const {
         std::unordered_map<uint64_t, TileWork> bins;
         const auto append = [&](const AABBInt& bounds, WorkItem item) {
-            const int3 lo = int3(bounds.xMin, bounds.yMin, bounds.zMin) / int(mTileEdge);
-            const int3 hi = int3(bounds.xMax, bounds.yMax, bounds.zMax) / int(mTileEdge);
+            const int3 lo = glm::max(mFirstTile, int3(bounds.xMin, bounds.yMin, bounds.zMin) / int(mTileEdge));
+            const int3 hi = glm::min(mLastTile, int3(bounds.xMax, bounds.yMax, bounds.zMax) / int(mTileEdge));
+            if (glm::any(glm::greaterThan(lo, hi))) return;
             for (int z = lo.z; z <= hi.z; ++z)
                 for (int y = lo.y; y <= hi.y; ++y)
                     for (int x = lo.x; x <= hi.x; ++x) {
@@ -57,6 +68,11 @@ public:
             if (mesh.triangles.empty()) continue;
             const uint32_t instanceID = static_cast<uint32_t>(i);
             const AABBInt bounds = instanceBounds(instance, mesh);
+            // Cull by the transformed bounding box before expanding instanced meshes.
+            // Keep original vertices in the global frame for triangles crossing a face.
+            if (glm::any(glm::lessThan(int3(bounds.xMax, bounds.yMax, bounds.zMax) / int(mTileEdge), mFirstTile)) ||
+                glm::any(glm::greaterThan(int3(bounds.xMin, bounds.yMin, bounds.zMin) / int(mTileEdge), mLastTile)))
+                continue;
             const uint64_t tileCount =
                 uint64_t(bounds.xMax / mTileEdge - bounds.xMin / mTileEdge + 1) *
                 (bounds.yMax / mTileEdge - bounds.yMin / mTileEdge + 1) *
@@ -205,6 +221,7 @@ private:
     uint32_t mWorkers;
     float3 mClipMax;
     float3 mInvVoxelSize;
+    int3 mFirstTile, mLastTile;
 };
 
 } // namespace SpatialClip

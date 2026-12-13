@@ -69,6 +69,97 @@ python -B scripts\moana_comparison\reference.py --coast
 
 `comparison.json` 的 `metrics` 对应全图及矩形选区。若有同一次 Falcor 输出的 `coast-diag.npy`，还会生成 `first-hit-id.png` 和 `first_hit.metrics`。这些分组使用 Falcor 单帧的第一次候选命中，包含向内收缩 2 像素后的统计。编号 0 合并海面和背景。分组反映对应屏幕位置，不能精确分离 1024 次采样中各物体的贡献。
 
+### 细化 isMountainB 的 M1 林区
+
+在新开的 Mogwai 窗口中，通过 File → Load Script 选择 `C:\Users\user\MoanaVoxelBakes\refined\M1-AB\open_refined.py`。该入口使用默认的体素反射模型，纯 Lambert 对照由下面的独立脚本生成。手动加载时使用 `hybrid\forest.pyscene` 和 `refined\M1-AB\scene-refined.json`，分辨率为 1280 × 540。
+
+保持原始包围盒不变，每轴分 16 段，局部烘焙 (4,5,14) 和 (5,5,14)，每块 512³，投影采样 1024，另带三层独立 LOD。旧网格使用零起点、右端不含的叶层坐标。替换区域为 X [256,384)、Y [320,384)、Z [896,960)。从旧网格副本中剔除这部分的四层数据，其他区域保留原始拟合。原始场景、原始网格和先前的 Lambert 对照均保留。
+
+以下命令在 Falcor 根目录执行，使用已编译且支持 `--grid-block` 的 Release 烘焙器。第一条命令可用同一版程序和参数恢复检查点。粗网格剔除只需运行一次，输出目录须为新目录。已生成 `coarse\isMountainB.bin.meta` 时可跳过剔除步骤。新的清单在细块与剔除后的粗网格通过检查后生成。
+
+```powershell
+python -B scripts\moana_comparison\bake_refined.py
+$root = 'C:\Users\user\MoanaVoxelBakes'
+$out = "$root\refined\M1-AB"
+python -B scripts\moana_comparison\cut_coarse.py "$root\grids\isMountainB\isMountainB.bin" "$out\coarse\isMountainB.bin" --min 256 320 896 --max 384 384 960
+python -B scripts\moana_comparison\prepare_refined.py
+& 'C:\Users\user\miniconda3\envs\gaussian_splatting\python.exe' -B -X utf8 scripts\moana_comparison\render_refined.py --manifest "$out\scene-refined.json" --out "$out\comparison"
+```
+
+### M1 只加载指定子场景
+
+选择文件为 `E:\syc\island\island\pbrt-v4\m1-forest-subset.pbrt`。在新开的 Mogwai 中通过 File → Load Script 运行 `C:\Users\user\MoanaVoxelBakes\subset\M1\open_subset.py`。每次运行都会根据文件中启用的 Include 更新同目录的 scene-subset.json 和 pbrt-entries.txt。只手动读 JSON 时不会重新解析 PBRT。
+
+默认保留 isMountainA、isMountainB、isCoastline、isDunesB 和三角形海面 osOcean。isMountainB 对应 M1-AB 的粗网格副本和 A、B 两块细网格。注释 osOcean 行可只加载四块陆地。取消 isPalmRig 行开头的 # 可额外加载独立棕榈树。isMountainB 要求前面有 isMountainA，isDunesB 要求前面有 isBayCedarA1/objects.pbrt。后者只定义可复用的对象。两侧共享这份预设的组件选择，Falcor 使用已烘焙的网格与 forest.pyscene，不会解析任意 PBRT 相机、材质或变换。
+
+首次部署要求已有 M1 对照和 M1-AB 细化清单。在 Falcor 根目录执行以下命令。第一行在 C 盘生成缺失 Ptex 的兼容副本并保留原始资源。后两行分别是项目参考和原版 PBRT 的独立用法，可按需执行。
+
+~~~powershell
+python -B scripts\moana_comparison\m1_subset.py --init
+python -B scripts\moana_comparison\m1_subset.py --render --spp 1024
+& .\build\isMountainA-pbrt-reference-build\Release\pbrt.exe --render-coord-sys world --outfile 'C:\Users\user\MoanaVoxelBakes\subset\M1\stock-1024spp.exr' 'E:\syc\island\island\pbrt-v4\m1-forest-subset.pbrt'
+~~~
+
+只更新清单时运行 `python -B scripts\moana_comparison\m1_subset.py`。用于数值对比的项目参考仍通过 moana-pbrt.exe 和 MOANA_ENTRIES 读取烘焙时的输入及曲线三角化结果。reference-header.pbrt 只提供相机和环境光。原版 PBRT 直接打开选景文件，缺失的 Ptex 颜色取 0.5、位移取 0，其他原生材质、曲线和水面路径仍与项目参考有差异。Mogwai 交互入口使用当前 Release 的默认反射模型。移除子场景也会移除它们产生的遮挡、阴影及透过海面可见的几何。
+
+原版配置将路径深度设为 3，为水面折射的进入和离开留出路径长度。项目版沿用深度 1 的直接照明设置，单独处理水面穿透。两者水面亮度可能有明显差别。当前子集没有独立的 isBeach 等组件，M1 画面下方能看到地表边界。若要比较体素化本身，建议用项目版参考并将体素反射模型设为 Lambert。
+
+### M1 树冠细节与 LOD 对照
+
+在 `C:\Users\user\MoanaVoxelBakes\subset\M1\detail` 打开 `compare.html` 可查看同一相机下的三组 1024 spp 结果。原入口 `open_subset.py` 保持自动选层。新开 Mogwai 后，载入 `open_leaf.py` 只限制 isDunesB 使用最细层，或载入 `open_detail.py` 同时细化右上角的 isMountainB。二者仍从同一份 PBRT 文件选择组件。
+
+体素清单中每个 prototype 可指定非负整数 `maxLODLevel`，省略时沿用烘焙的可用层数。0 表示该原型只用叶层，保留原有文件和所有已上传的 LOD 数据。此上限也影响访问该原型的次级射线。固定叶层适合本次 M1 对照，切换到更远的摄像机仍会使用叶层。
+
+右上角 C 为 256³，D、E 各为 128³，体素边长均与 A、B 相同。以下步骤复用已完成的 M1-AB 及子集。前三个细块只需烘焙一次。最后一条命令要求默认四块陆地、海面和已有的项目参考 pbrt-32spp.pfm，使用编译了原型 LOD 上限的 Release 版插件。
+
+```powershell
+python -B scripts\moana_comparison\bake_refined.py --corner
+python -B scripts\moana_comparison\prepare_refined.py --corner
+python -B scripts\moana_comparison\m1_subset.py --variant leaf
+python -B scripts\moana_comparison\m1_subset.py --variant detail
+& 'C:\Users\user\miniconda3\envs\gaussian_splatting\python.exe' -B -X utf8 scripts\moana_comparison\compare_detail.py
+```
+
+#### 三组纯 Lambert 对照
+
+在已有的三组默认着色结果上，运行下面的命令。两次渲染按顺序执行可降低提交内存峰值。已有相同子场景的 1024 spp 项目版 PBRT 参考时可以跳过第一行。
+
+```powershell
+python -B scripts\moana_comparison\m1_subset.py --render --spp 1024
+& 'C:\Users\user\miniconda3\envs\gaussian_splatting\python.exe' -B -X utf8 scripts\moana_comparison\compare_detail.py --lambert
+```
+
+输出在 `C:\Users\user\MoanaVoxelBakes\subset\M1\detail\lambert`。打开 `compare.html` 检查三种 LOD 与局部细化方案，`brdf.html` 对照细化场景的默认着色和 Lambert，`pbrt.html` 对照同一选景的项目版 PBRT。缺少对应的 PBRT 文件时只输出 Falcor 对照，补齐后在第二行加 `--report-only` 可以重新导出页面和指标。更换子场景、机位或环境光后，需要重新渲染对应的参考图和默认着色图。
+
+三组渲染均在临时的 Release 副本中把陆地可见瓣的反射项设为单面 Lambert，保留原始法线分布、覆盖率、可见性、采样与匹配的概率密度以及三角形海面。每组都检查相机、网格清单和着色器摘要，并逐像素比对原始首命中诊断。Mogwai 日常使用的 Release 着色器保持不变。EXR 保存线性 RGB，PNG 和对照页面统一使用 +2.75 EV。
+
+### M1 三角形沙滩和体素植被
+
+在新版 Release Mogwai 中选择 File → Load Script，打开 `C:\Users\user\MoanaVoxelBakes\subset\M1\detail\lambert\hybrid\open_coast.py`。脚本自动加载 M1 远景、`scene-coast.json`、环境光、Lambert 着色和 +2.75 EV 预览。原来的 `open_detail.py` 仍使用体素沙滩。
+
+- 复用原 `scene-detail.json` 中的山体与沙丘设置。海岸原型替换为 `isCoastlineVegetation.bin`，保留 xgGrass、xgFibers、xgPalmDebris。这个网格沿用原海岸的原点、体素间距、1024³ 分辨率和四层 LOD。
+- 新清单的 `coast.file` 指向 `isCoastline_geometry_00001.ply`。原 PBRT 的两份沙滩 PLY 在同一位置、同一材质且内容相同，只需一份。着色采用 `coast.albedo` 的线性 RGB 漫反射率。加载器使用这个场景的二进制 PLY 布局，需要同时配置 `ocean.directory`。不要再叠加原 `isCoastline.bin`。
+- 海面和沙底参与最近交点排序，直接光的阴影穿过水面、受沙底与体素遮挡。取消勾选 Ocean mesh 可单独观察沙底。体素拾取、LOD 与覆盖率诊断仍只显示体素。RayMarchingPass 的 `lambertDiffuse` 默认关闭，启用后只切换体素的反射模型，沙底始终采用 Lambert。
+
+在已有 M1 局部细化、Lambert 和 PBRT 参考结果的机器上，可从 Falcor 根目录重现。先编译 Release 的 Voxelization 插件并同步着色器。植被烘焙支持从分块检查点续跑，原始 PBRT 文件与旧体素清单保持不变。
+
+```powershell
+$python = 'C:\Users\user\miniconda3\envs\gaussian_splatting\python.exe'
+& $python -B -X utf8 scripts\moana_comparison\bake_coast_vegetation.py
+& $python -B -X utf8 scripts\moana_comparison\coast_hybrid.py
+```
+
+`coast_hybrid.py` 默认渲染 1024 spp 并调用本机 `flip.exe`。可用 `MOANA_FLIP` 指定可执行文件。加 `--prepare-only` 仅生成清单和入口，加 `--spp 8` 可在独立目录快速预览，加 `--report-only` 则根据已有图像重做报告。输出目录中的 `compare.html` 对照新旧沙滩，`pbrt.html` 对照 PBRT，`flip.csv` 保存原始 EXR 与 +2.75 EV PNG 的 FLIP 结果。
+
+若水线附近的植物碎屑仍呈格状，可再执行以下两步。需要支持一起使用 `--grid-layout` 和 `--grid-block` 的新版 LargeSceneVoxelization。
+
+```powershell
+& $python -B -X utf8 scripts\moana_comparison\refine_coast_vegetation.py
+& $python -B -X utf8 scripts\moana_comparison\coast_hybrid.py --refine
+```
+
+细化版从植被粗网格副本中移除叶格索引范围 `[480,608) × [448,576) × [496,624)`，使用同一批输入几何重烘此区。新网格体素间距约 9.496 个世界单位，保留四级数据，在当前 M1 视角锁定为最细一级。合并前会检查边界和同尺度占据格。使用 `hybrid\refined\open_coast.py` 打开，两个版本的图像和清单分别保存。
+
 ## 第 90 帧比较条件
 
 - 两侧读取 island.pbrt 中启用的 LookAt、FOV、screenwindow、光圈半径和对焦距离，输出 1920 × 804，每像素 1024 个样本。Falcor 在 1920 × 1080 内扩展垂直视野，再取第 138 到 941 行，不缩放。Falcor 每帧采样一次镜头圆盘并朝向焦点，近似 PBRT 的逐样本薄透镜。

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -19,19 +20,23 @@ namespace
 // Match the two float3 fields in OceanVertex and one uint3 per triangle.
 using Vertex = std::array<float, 6>;
 using Triangle = std::array<uint32_t, 3>;
-using PlyFace = std::array<uint8_t, 13>;
-static_assert(sizeof(Vertex) == 24 && sizeof(Triangle) == 12 && sizeof(PlyFace) == 13);
+static_assert(sizeof(Vertex) == 24 && sizeof(Triangle) == 12);
 
-// Accept the exact binary schema shipped with Moana. Reject a changed property
-// layout before interpreting any bytes as vertex data or allocating GPU memory.
-struct OceanPly
+// The original sand mesh has two extra floats per vertex and a trailing
+// face_indices integer per face. Neither is used by the constant sand material.
+template<bool IsCoast>
+struct MoanaPly
 {
+    using PlyVertex = std::array<float, IsCoast ? 8 : 6>;
+    using PlyFace = std::array<uint8_t, IsCoast ? 17 : 13>;
+    static_assert(sizeof(PlyVertex) == (IsCoast ? 32 : 24) && sizeof(PlyFace) == (IsCoast ? 17 : 13));
+
     std::ifstream file;
     uint32_t vertexCount, triangleCount;
 
-    explicit OceanPly(const std::filesystem::path& path) : file(path, std::ios::binary)
+    explicit MoanaPly(const std::filesystem::path& path) : file(path, std::ios::binary)
     {
-        FALCOR_CHECK(file, "Cannot open ocean mesh {}", path.string());
+        FALCOR_CHECK(file, "Cannot open Moana mesh {}", path.string());
         auto line = [&]()
         {
             std::string s;
@@ -44,7 +49,7 @@ struct OceanPly
         };
         auto expect = [&](std::string_view property)
         {
-            FALCOR_CHECK(line() == property, "Expected '{}' in ocean mesh {}", property, path.string());
+            FALCOR_CHECK(line() == property, "Expected '{}' in Moana mesh {}", property, path.string());
         };
         auto count = [&](std::string_view prefix)
         {
@@ -61,10 +66,16 @@ struct OceanPly
         vertexCount = count("element vertex ");
         for (auto name : {"x", "y", "z", "nx", "ny", "nz"})
             expect(std::string("property float ") + name);
+        if constexpr (IsCoast)
+        {
+            expect("property float u");
+            expect("property float v");
+        }
         triangleCount = count("element face ");
         expect("property list uint8 int vertex_indices");
+        if constexpr (IsCoast) expect("property int face_indices");
         expect("end_header");
-        const uint64_t bodySize = uint64_t(vertexCount) * sizeof(Vertex) + uint64_t(triangleCount) * sizeof(PlyFace);
+        const uint64_t bodySize = uint64_t(vertexCount) * sizeof(PlyVertex) + uint64_t(triangleCount) * sizeof(PlyFace);
         FALCOR_CHECK(uint64_t(file.tellg()) + bodySize == std::filesystem::file_size(path), "Unexpected PLY size in {}", path.string());
     }
 
@@ -72,13 +83,23 @@ struct OceanPly
     {
         constexpr uint32_t chunkSize = 65536;
         std::vector<Vertex> points(chunkSize);
+        std::vector<PlyVertex> coastPoints(IsCoast ? chunkSize : 0);
         for (uint32_t i = 0; i < vertexCount; )
         {
             const uint32_t n = std::min(chunkSize, vertexCount - i);
-            FALCOR_CHECK(file.read(reinterpret_cast<char*>(points.data()), n * sizeof(Vertex)), "Truncated ocean vertices");
+            if constexpr (IsCoast)
+            {
+                FALCOR_CHECK(file.read(reinterpret_cast<char*>(coastPoints.data()), n * sizeof(PlyVertex)), "Truncated coast vertices");
+                for (uint32_t j = 0; j < n; ++j)
+                    std::copy_n(coastPoints[j].begin(), points[j].size(), points[j].begin());
+            }
+            else
+            {
+                FALCOR_CHECK(file.read(reinterpret_cast<char*>(points.data()), n * sizeof(Vertex)), "Truncated ocean vertices");
+            }
             for (uint32_t j = 0; j < n; ++j)
                 for (float v : points[j])
-                    FALCOR_CHECK(std::isfinite(v), "Non-finite ocean vertex {}", vertexBase + i + j);
+                    FALCOR_CHECK(std::isfinite(v), "Non-finite Moana vertex {}", vertexBase + i + j);
             context->updateBuffer(vertices, points.data(), (vertexBase + i) * sizeof(Vertex), n * sizeof(Vertex));
             i += n;
         }
@@ -88,15 +109,15 @@ struct OceanPly
         for (uint32_t i = 0; i < triangleCount; )
         {
             const uint32_t n = std::min(chunkSize, triangleCount - i);
-            FALCOR_CHECK(file.read(reinterpret_cast<char*>(faces.data()), n * sizeof(PlyFace)), "Truncated ocean faces");
+            FALCOR_CHECK(file.read(reinterpret_cast<char*>(faces.data()), n * sizeof(PlyFace)), "Truncated Moana faces");
             for (uint32_t j = 0; j < n; ++j)
             {
-                FALCOR_CHECK(faces[j][0] == 3, "Ocean face {} is not triangular", faceBase + i + j);
+                FALCOR_CHECK(faces[j][0] == 3, "Moana face {} is not triangular", faceBase + i + j);
                 // The leading byte count makes each PLY index triplet unaligned.
                 std::memcpy(triangles[j].data(), faces[j].data() + 1, sizeof(Triangle));
                 for (uint32_t& index : triangles[j])
                 {
-                    FALCOR_CHECK(index < vertexCount, "Invalid index in ocean face {}", faceBase + i + j);
+                    FALCOR_CHECK(index < vertexCount, "Invalid index in Moana face {}", faceBase + i + j);
                     index += vertexBase;
                 }
             }
@@ -139,7 +160,7 @@ ref<RtAccelerationStructure> buildOceanAS(ref<Device> device, RenderContext* con
     if (compact)
     {
         const uint64_t bytes = align_to(kAccelerationStructureByteAlignment, sizes->getElement(context, 0));
-        FALCOR_CHECK(bytes > 0, "Ocean BLAS build failed");
+        FALCOR_CHECK(bytes > 0, "Moana mesh BLAS build failed");
         if (bytes < info.resultDataMaxSize)
         {
             auto packed = allocate(bytes);
@@ -154,56 +175,85 @@ ref<RtAccelerationStructure> buildOceanAS(ref<Device> device, RenderContext* con
 }
 } // namespace
 
-OceanMesh::OceanMesh(ref<Device> device, RenderContext* context, const std::filesystem::path& oceanDirectory)
+OceanMesh::OceanMesh(
+    ref<Device> device,
+    RenderContext* context,
+    const std::filesystem::path& oceanDirectory,
+    const std::filesystem::path& coastFile
+)
 {
     FALCOR_CHECK(device->isFeatureSupported(Device::SupportedFeatures::RaytracingTier1_1), "Ocean mesh requires inline ray queries.");
-    OceanPly first(oceanDirectory / "osOcean_geometry_00001.ply");
-    OceanPly second(oceanDirectory / "osOcean_geometry_00002.ply");
-    const auto nv = uint64_t(first.vertexCount) + second.vertexCount;
-    const auto nt = uint64_t(first.triangleCount) + second.triangleCount;
-    FALCOR_CHECK(nv * sizeof(Vertex) <= UINT32_MAX && nt * sizeof(Triangle) <= UINT32_MAX, "Ocean mesh exceeds GPU buffer limits");
-    vertexCount = uint32_t(nv);
-    triangleCount = uint32_t(nt);
-    vertices = device->createStructuredBuffer(sizeof(Vertex), vertexCount, ResourceBindFlags::ShaderResource);
-    indices = device->createStructuredBuffer(sizeof(Triangle), triangleCount, ResourceBindFlags::ShaderResource);
+    MoanaPly<false> first(oceanDirectory / "osOcean_geometry_00001.ply");
+    MoanaPly<false> second(oceanDirectory / "osOcean_geometry_00002.ply");
+    std::optional<MoanaPly<true>> coast;
+    if (!coastFile.empty()) coast.emplace(coastFile);
+    const auto nv = uint64_t(first.vertexCount) + second.vertexCount + (coast ? coast->vertexCount : 0);
+    const auto nt = uint64_t(first.triangleCount) + second.triangleCount + (coast ? coast->triangleCount : 0);
+    FALCOR_CHECK(nv * sizeof(Vertex) <= UINT32_MAX && nt * sizeof(Triangle) <= UINT32_MAX, "Moana mesh exceeds GPU buffer limits");
+    vertexCount = first.vertexCount + second.vertexCount;
+    triangleCount = first.triangleCount + second.triangleCount;
+    coastTriangleCount = coast ? coast->triangleCount : 0;
+    vertices = device->createStructuredBuffer(sizeof(Vertex), uint32_t(nv), ResourceBindFlags::ShaderResource);
+    indices = device->createStructuredBuffer(sizeof(Triangle), uint32_t(nt), ResourceBindFlags::ShaderResource);
     first.upload(context, vertices.get(), indices.get(), 0, 0);
     second.upload(context, vertices.get(), indices.get(), first.vertexCount, first.triangleCount);
+    if (coast) coast->upload(context, vertices.get(), indices.get(), vertexCount, triangleCount);
     context->resourceBarrier(vertices.get(), Resource::State::NonPixelShader);
     context->resourceBarrier(indices.get(), Resource::State::NonPixelShader);
 
-    RtGeometryDesc geometry{};
-    geometry.type = RtGeometryType::Triangles;
-    geometry.flags = RtGeometryFlags::Opaque;
-    auto& triangles = geometry.content.triangles;
-    triangles.vertexFormat = ResourceFormat::RGB32Float;
-    triangles.vertexData = vertices->getGpuAddress();
-    triangles.vertexCount = vertexCount;
-    triangles.vertexStride = sizeof(Vertex);
-    triangles.indexFormat = ResourceFormat::R32Uint;
-    triangles.indexData = indices->getGpuAddress();
-    triangles.indexCount = triangleCount * 3;
+    // Each BLAS sees only its own indices. Indices already include the vertex
+    // offset, so the vertex buffer always starts at the first ocean vertex.
+    auto buildBlas = [&](uint32_t firstTriangle, uint32_t count, uint32_t vertexLimit)
+    {
+        RtGeometryDesc geometry{};
+        geometry.type = RtGeometryType::Triangles;
+        geometry.flags = RtGeometryFlags::Opaque;
+        auto& triangles = geometry.content.triangles;
+        triangles.vertexFormat = ResourceFormat::RGB32Float;
+        triangles.vertexData = vertices->getGpuAddress();
+        triangles.vertexCount = vertexLimit;
+        triangles.vertexStride = sizeof(Vertex);
+        triangles.indexFormat = ResourceFormat::R32Uint;
+        triangles.indexData = indices->getGpuAddress() + firstTriangle * sizeof(Triangle);
+        triangles.indexCount = count * 3;
 
-    RtAccelerationStructureBuildInputs bottom{};
-    bottom.kind = RtAccelerationStructureKind::BottomLevel;
-    bottom.descCount = 1;
-    bottom.geometryDescs = &geometry;
-    mBlas = buildOceanAS(device, context, bottom);
+        RtAccelerationStructureBuildInputs bottom{};
+        bottom.kind = RtAccelerationStructureKind::BottomLevel;
+        bottom.descCount = 1;
+        bottom.geometryDescs = &geometry;
+        return buildOceanAS(device, context, bottom);
+    };
+    mBlas = buildBlas(0, triangleCount, vertexCount);
+    if (coast) mCoastBlas = buildBlas(triangleCount, coastTriangleCount, uint32_t(nv));
 
-    RtInstanceDesc instance{};
-    instance.transform[0][0] = instance.transform[1][1] = instance.transform[2][2] = 1.0f;
-    instance.instanceMask = 0xff;
-    instance.flags = RtGeometryInstanceFlags::TriangleFacingCullDisable;
-    instance.accelerationStructure = mBlas->getGpuAddress();
-    auto instanceBuffer = device->createBuffer(sizeof(instance), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, &instance);
+    // Ocean.slang uses mask 1 for water and 2 for opaque ground. The coast
+    // instance's primitive index is relative to the end of the ocean range.
+    std::array<RtInstanceDesc, 2> instances{};
+    const uint32_t instanceCount = coast ? 2u : 1u;
+    for (uint32_t i = 0; i < instanceCount; ++i)
+    {
+        auto& instance = instances[i];
+        instance.transform[0][0] = instance.transform[1][1] = instance.transform[2][2] = 1.0f;
+        instance.instanceID = i;
+        instance.instanceMask = 1u << i;
+        instance.flags = RtGeometryInstanceFlags::TriangleFacingCullDisable;
+        instance.accelerationStructure = (i == 0 ? mBlas : mCoastBlas)->getGpuAddress();
+    }
+    auto instanceBuffer = device->createBuffer(
+        instanceCount * sizeof(RtInstanceDesc), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, instances.data()
+    );
     context->resourceBarrier(instanceBuffer.get(), Resource::State::NonPixelShader);
     RtAccelerationStructureBuildInputs top{};
     top.kind = RtAccelerationStructureKind::TopLevel;
-    top.descCount = 1;
+    top.descCount = instanceCount;
     top.instanceDescs = instanceBuffer->getGpuAddress();
     tlas = buildOceanAS(device, context, top);
-    // Drain deferred releases before the remaining nineteen voxel grids are loaded.
+    // Drain deferred releases before the voxel grids are loaded.
     device->wait();
     logInfo("Ocean: {} vertices, {} triangles, {} MiB compacted BLAS", vertexCount, triangleCount, mBlas->getDesc().getSize() >> 20);
+    if (coast)
+        logInfo("Coast: {} vertices, {} triangles, {} KiB compacted BLAS ({})",
+                coast->vertexCount, coastTriangleCount, mCoastBlas->getDesc().getSize() >> 10, coastFile.string());
 }
 
 void OceanMesh::bind(const ShaderVar& root) const

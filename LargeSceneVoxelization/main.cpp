@@ -97,6 +97,7 @@ int main(int argc, char* argv[]) {
     uint32_t sampleFrequency = 1024;
     uint32_t lodLevels = 0;
     uint32_t clipTileSize = 0;
+    SpatialClip::GridBlock gridBlock;
     uint32_t clipTileWorkers = 1;
     std::filesystem::path tileCheckpoints;
     uint32_t maxPolygonsPerNode = SAFE_PER_NODE_POLYGON_LIMIT;
@@ -147,13 +148,22 @@ int main(int argc, char* argv[]) {
                 resolution = n;
                 hasCubicResolution = true;
             }
-        } else if (arg == "--grid-layout") {
+        } else if (arg == "--grid-block" || arg == "--grid-layout") {
             auto read = [&](auto& value) {
                 if (i + 1 >= argc) return false;
                 const std::string_view word = argv[++i];
                 const auto [end, error] = std::from_chars(word.data(), word.data() + word.size(), value);
                 return error == std::errc{} && end == word.data() + word.size();
             };
+            if (arg == "--grid-block") {
+                auto& b = gridBlock;
+                if (!read(b.divisions) || !read(b.index.x) || !read(b.index.y) || !read(b.index.z) ||
+                    !std::has_single_bit(b.divisions) || glm::any(glm::greaterThanEqual(b.index, uint3(b.divisions)))) {
+                    std::cerr << "--grid-block requires a power-of-two division count and zero-based X Y Z indices.\n";
+                    return 1;
+                }
+                continue;
+            }
             ExplicitGridLayout layout;
             if (!read(layout.origin.x) || !read(layout.origin.y) || !read(layout.origin.z) || !read(layout.pitch) ||
                 !read(layout.counts.x) || !read(layout.counts.y) || !read(layout.counts.z)) {
@@ -232,6 +242,15 @@ int main(int argc, char* argv[]) {
         std::cerr << "Specify only one of -r, --min-resolution or --grid-layout.\n";
         return 1;
     }
+    if (gridBlock.divisions > 1) {
+        uint32_t side = hasCubicResolution ? std::bit_ceil(resolution) : 0u;
+        if (gridLayout && gridLayout->counts == uint3(gridLayout->counts.x))
+            side = gridLayout->counts.x;
+        if (!clipTileSize || pbrtInstanced || gridBlock.divisions > (side >> std::min(lodLevels, 31u))) {
+            std::cerr << "--grid-block requires -r or a cubic --grid-layout, and --clip-tile-size, with enough cells per block for all LODs.\n";
+            return 1;
+        }
+    }
     if (clipTileSize && (useSlangClip || useInMemory)) {
         std::cerr << "--clip-tile-size uses disk-backed CPU clipping.\n";
         return 1;
@@ -259,6 +278,7 @@ int main(int argc, char* argv[]) {
                   << "  -s <N>            Ray samples per octahedral direction (default: 1024)\n"
                   << "  --clip-backend <cpu|slang>  Clip triangles at the leaf and exact LOD levels (default: cpu)\n"
                   << "  --clip-tile-size <N>  Partition CPU clipping into aligned N-cell cubes (power of two)\n"
+                  << "  --grid-block <D X Y Z>  Bake one block from -r or a cubic --grid-layout, D divisions per axis, zero-based\n"
                   << "  --tile-workers <N>  Bake independent CPU tiles concurrently (default: 1)\n"
                   << "  --tile-checkpoints <dir>  Save and reuse completed CPU tiles across attempts\n"
                   << "  --projection-backend <cpu|slang>  Projection maps, visible materials and visibility masks (default: cpu)\n"
@@ -301,6 +321,7 @@ int main(int argc, char* argv[]) {
     config.pbrtDiffuseFallback = pbrtDiffuseFallback;
     config.lodLevels = lodLevels;
     config.clipTileSize = clipTileSize;
+    config.gridBlock = gridBlock;
     config.clipTileWorkers = clipTileWorkers;
     config.tileCheckpoints = tileCheckpoints;
     config.maxPolygonsPerNode = maxPolygonsPerNode;

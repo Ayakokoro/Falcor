@@ -217,6 +217,7 @@ Properties RayMarchingPass::getProperties() const
     Properties props;
     props["showEnvironmentBackground"] = mRenderBackGround;
     props["outputVoxelFootprint"] = mOutputVoxelFootprint;
+    props["lambertDiffuse"] = mLambertDiffuse;
     props["backgroundColor"] = mClearColor;
     return props;
 }
@@ -225,10 +226,13 @@ void RayMarchingPass::setProperties(const Properties& props)
 {
     const bool showEnvironment = props.get("showEnvironmentBackground", mRenderBackGround);
     const bool footprint = props.get("outputVoxelFootprint", mOutputVoxelFootprint);
+    const bool lambert = props.get("lambertDiffuse", mLambertDiffuse);
     const float3 color = props.get("backgroundColor", mClearColor);
     FALCOR_CHECK(all(isfinite(color)) && all(color >= float3(0.f)), "backgroundColor must contain three finite, nonnegative linear RGB values.");
     mOptionsChanged |= showEnvironment != mRenderBackGround || any(color != mClearColor);
     mOptionsChanged |= footprint != mOutputVoxelFootprint;
+    mOptionsChanged |= lambert != mLambertDiffuse;
+    mLambertDiffuse = lambert;
     mOutputVoxelFootprint = footprint;
     mRenderBackGround = showEnvironment;
     mClearColor = color;
@@ -503,16 +507,16 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     if (instanced)
         manifest = VoxelSceneManifest::read(path);
     else
-        manifest.files.push_back(path);
+        manifest.prototypes.push_back({path});
 
     // Release triangle build scratch space before loading the voxel payloads.
     std::unique_ptr<OceanMesh> ocean;
     if (!manifest.oceanDirectory.empty())
-        ocean = std::make_unique<OceanMesh>(mpDevice, context, manifest.oceanDirectory);
+        ocean = std::make_unique<OceanMesh>(mpDevice, context, manifest.oceanDirectory, manifest.coastFile);
     std::vector<VoxelGridAsset> assets;
-    for (const auto& file : manifest.files)
-        assets.push_back(loadGrid(file));
-    auto instances = instanced ? std::make_unique<VoxelInstanceScene>(mpDevice, context, assets, manifest.instances) : nullptr;
+    for (const auto& prototype : manifest.prototypes)
+        assets.push_back(loadGrid(prototype.file));
+    auto instances = instanced ? std::make_unique<VoxelInstanceScene>(mpDevice, context, assets, manifest) : nullptr;
     if (!instanced) context->submit(true);
 
     // Upload and validate the entire selection before replacing any resident resources.
@@ -555,12 +559,15 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     mpVoxelInstances = std::move(instances);
     mpOcean = std::move(ocean);
     mOceanIor = manifest.oceanIor;
+    mCoastAlbedo = manifest.coastAlbedo;
     mOceanEnabled = true;
     mExtensionStatus = instanced ? fmt::format("Loaded {} voxel prototypes and {} instances.", assets.size(), manifest.instances.size())
                                 : (anyMasks ? "Visible material + paired masks" : "Visible material; no masks (Q=1)");
     std::cout << mExtensionStatus << std::endl;
     if (mpOcean)
         std::cout << "Ocean mesh: " << mpOcean->triangleCount << " triangles, eta=" << mOceanIor << std::endl;
+    if (mpOcean && mpOcean->coastTriangleCount)
+        std::cout << "Coast mesh: " << mpOcean->coastTriangleCount << " triangles, albedo=" << ToString(mCoastAlbedo) << std::endl;
     mpFullScreenPass = nullptr;
     mpDisplayNDFPass = nullptr;
     mFrameIndex = 0;
@@ -659,6 +666,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             const bool bricks = mpVoxelInstances ? mpVoxelInstances->hasBricks : bool(mLeafBrickBuffer);
             defines.add("USE_LEAF_BRICKS", bricks ? "1" : "0");
             defines.add("USE_OCEAN_MESH", mpOcean ? "1" : "0");
+            defines.add("USE_COAST_MESH", mpOcean && mpOcean->coastTriangleCount ? "1" : "0");
             if (mpVoxelInstances)
             {
                 defines.add("VOXEL_INSTANCED_SCENE", "1");
@@ -674,6 +682,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         mpFullScreenPass->addDefine("CHECK_COVERAGE", mCheckCoverage ? "1" : "0");
         mpFullScreenPass->addDefine("DEBUG", mDebug ? "1" : "0");
         mpFullScreenPass->addDefine("MAX_BOUNCE", std::to_string(mMaxBounce));
+        mpFullScreenPass->addDefine("VOXEL_LAMBERT_DIFFUSE", mLambertDiffuse ? "1" : "0");
         mpFullScreenPass->addDefine("VOXEL_COVERAGE_VIEW", mDrawMode == static_cast<uint32_t>(ABSDFDrawMode::Coverage) ? "1" : "0");
 
         ref<EnvMap> pEnvMap = mpScene->getEnvMap();
@@ -721,6 +730,11 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
                 mpOcean->bind(var);
                 cb["oceanEnabled"] = mOceanEnabled;
                 cb["oceanIor"] = mOceanIor;
+                if (mpOcean->coastTriangleCount)
+                {
+                    cb["coastFirstTriangle"] = mpOcean->triangleCount;
+                    cb["coastAlbedo"] = mCoastAlbedo;
+                }
             }
         }
         else
@@ -918,6 +932,9 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         widget.text("Ray-Marching Buffer Count: " + std::to_string(mBufferCount));
     }
     if (!mExtensionStatus.empty()) widget.text(mExtensionStatus);
+    mOptionsChanged |= widget.checkbox("Lambert diffuse (voxels)", mLambertDiffuse);
+    if (mpOcean && mpOcean->coastTriangleCount)
+        widget.text(fmt::format("Coast mesh: {} triangles (Lambert)", mpOcean->coastTriangleCount));
     if (mpOcean)
     {
         mOptionsChanged |= widget.checkbox("Ocean mesh", mOceanEnabled);

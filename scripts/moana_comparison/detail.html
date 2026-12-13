@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>M1 森林海岸 · 树冠细节对照</title>
+<style>
+*{box-sizing:border-box}body{background:#101820;color:#ecf2f7;max-width:1392px;margin:auto;padding:24px;font:16px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h1{font-size:24px;margin:0}small,p{color:#b0c0ce}p{margin:8px 0 14px}
+nav{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}button{cursor:pointer;border:1px solid #496277;border-radius:5px;background:#182530;color:inherit;font:inherit;padding:4px 16px}
+button[aria-pressed=true]{color:#7ef4d2;border-color:#7ef4d2}
+#views{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}figure{margin:0;min-width:0}figcaption{margin-bottom:6px}canvas,img{display:block;width:100%}
+canvas{image-rendering:pixelated}#stage{position:relative}#stage img:not(.show){display:none}#box{position:absolute;outline:2px solid #8dfbdd;outline-offset:2px;pointer-events:none}
+@media(max-width:720px){#views{grid-template-columns:1fr}body{padding:12px}}
+</style>
+<h1>M1 森林海岸 · 树冠细节对照</h1>
+<small>Falcor　 /　 1280 × 540　 /　 1024 spp　 /　 +@@exposure@@ EV　 /　 默认反射模型</small>
+<nav id="regions"></nav>
+<section id="views"></section>
+<p id="note"></p>
+<nav id="frames"></nav>
+<div id="stage">@@images@@<div id="box"></div></div>
+<p>上排放大同一选区的原始像素。下方按钮切换整图。中图只让 isDunesB 使用最细层，右图还补烘了 isMountainB 的三个小块。相机、海面、材质和采样数均保持一致。</p>
+<script>
+const regions=@@regions@@;
+const get=id=>document.getElementById(id), frames=[...document.querySelectorAll('#stage img')];
+const labels=frames.map(f=>f.alt), box=get('box');
+const crops=labels.map(label=>{
+  const fig=document.createElement('figure'),cap=document.createElement('figcaption'),cv=document.createElement('canvas');
+  cap.textContent=label;fig.append(cap,cv);get('views').append(fig);return cv;
+});
+function buttons(name,entries,first,select){
+  const b=entries.map((title,i)=>{
+    const el=document.createElement('button');el.textContent=title;get(name).append(el);
+    el.onclick=()=>{b.forEach((other,k)=>other.setAttribute('aria-pressed',i===k));select(i)};
+    return el;
+  });b[first].click();
+}
+buttons('frames',labels,2,i=>frames.forEach((f,k)=>f.classList.toggle('show',i===k)));
+buttons('regions',Object.keys(regions),0,i=>{
+  const [x,y,r,b]=Object.values(regions)[i],w=r-x,h=b-y;
+  Object.assign(box.style,{left:x/12.8+'%',top:y/5.4+'%',width:w/12.8+'%',height:h/5.4+'%'});
+  frames.forEach((f,k)=>{
+    const c=crops[k];c.width=w;c.height=h;
+    f.onload=()=>c.getContext('2d').drawImage(f,x,y,w,h,0,0,w,h);
+    if(f.complete)f.onload();
+  });
+  get('note').textContent=i===0?'右上角的粗网格在 LOD 0 已经约为 8 像素。补烘后，新块的体素边长约为 1 像素。':'沿岸树冠主要来自 isDunesB。锁定最细层后，体素边长从约 1.89 像素降至 0.94 像素。';
+});
+</script>
+</html>

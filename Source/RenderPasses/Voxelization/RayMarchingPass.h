@@ -57,6 +57,8 @@ private:
     std::unique_ptr<OceanMesh> mpOcean;
     float mOceanIor = 1.1f;
     bool mOceanEnabled = true;
+    float3 mCoastAlbedo = float3(0.f);
+    bool mLambertDiffuse = false;
     bool mFileListInitialized = false;
     std::string mFileListError;
 

@@ -50,6 +50,7 @@ struct VoxelizationConfig {
     // lodLevels=1 additionally generates tree level maxDepth-1, etc.
     uint lodLevels = 0;
     uint clipTileSize = 0;
+    SpatialClip::GridBlock gridBlock;
     uint clipTileWorkers = 1;
     std::filesystem::path tileCheckpoints;
 
@@ -709,8 +710,13 @@ inline bool SceneVoxelization::processSpatial(
     namespace fs = std::filesystem;
     const uint32_t firstLevel = mMaxDepth - mGeneratedLodLevels;
     // Tile boundaries must also be cell boundaries at the coarsest baked level.
-    const uint32_t edge = std::clamp(mConfig.clipTileSize, 1u << mGeneratedLodLevels, 1u << mMaxDepth);
-    SpatialClip::Job clipping(scene, mGrid, mMaxDepth, edge, mNumThreads);
+    const auto& block = mConfig.gridBlock;
+    if (!std::has_single_bit(block.divisions) || block.divisions > (1u << firstLevel) ||
+        glm::any(glm::greaterThanEqual(block.index, uint3(block.divisions))))
+        throw std::invalid_argument("Invalid block index, or block too small for requested LODs.");
+    const uint32_t blockEdge = (1u << mMaxDepth) / block.divisions;
+    const uint32_t edge = std::clamp(mConfig.clipTileSize, 1u << mGeneratedLodLevels, blockEdge);
+    SpatialClip::Job clipping(scene, mGrid, mMaxDepth, edge, mNumThreads, block);
     stage.next("Bin triangles and instances by clip tile");
     auto tiles = clipping.bin();
     std::cout << "  [Tiles] " << tiles.size() << " candidates, edge=" << edge << " leaf cells\n";
@@ -839,6 +845,25 @@ inline bool SceneVoxelization::processSpatial(
             throw std::runtime_error("Tile bake did not cover all occupied nodes at tree level " + std::to_string(level));
 
     stage.next("Write tiled voxel binary and extensions");
+    if (block.divisions > 1) {
+        // Only one descendant was retained on each level above this block.
+        // Payloads are cell-local, in BFS order, so their indices do not change.
+        const uint32_t skip = std::bit_width(block.divisions) - 1;
+        for (uint32_t i = 0; i < skip; ++i)
+            if (octree.levelNodeCounts[i] != 1 || octree.octreeNodes[i].dataIndex != OctreeNode::NoData)
+                throw std::runtime_error("Invalid ancestor of grid block.");
+        if (octree.levelNodeCounts[skip] != 1)
+            throw std::runtime_error("Expected a single root for the requested grid block.");
+        octree.octreeNodes.erase(octree.octreeNodes.begin(), octree.octreeNodes.begin() + skip);
+        octree.levelNodeCounts.erase(octree.levelNodeCounts.begin(), octree.levelNodeCounts.begin() + skip);
+        for (auto& node : octree.octreeNodes)
+            if (node.childMask) node.childBase -= skip;
+        octree.maxDepth = mMaxDepth -= skip;
+        mGrid.gridMin += float3(block.index * blockEdge) * mGrid.voxelSize;
+        mGrid.voxelCount = uint3(blockEdge);
+        std::cout << "  [Block] edge=" << blockEdge << " pitch=" << mGrid.voxelSize.x
+                  << " maxDepth=" << mMaxDepth << std::endl;
+    }
     writeOutput(outputPath, octree.octreeNodes, octree.gBuffer, octree.levelNodeCounts, totalPolygons, maxPolygons);
     writeExtensions(outputPath, octree.octreeNodes.size());
     if (!mKeepTemp) fs::remove(workRoot);
