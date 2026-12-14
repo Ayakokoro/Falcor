@@ -1,0 +1,57 @@
+"""Moana PBRT-v4 lighting in the same world space as the baked island."""
+import json
+import os
+from pathlib import Path
+import re
+
+from falcor import EnvMap, RectLight, Transform, float3
+
+root = Path(os.getenv("MOANA_GRIDS", "C:/Users/user/MoanaVoxelBakes"))
+pbrt = Path(os.getenv("MOANA_PBRT", "E:/syc/island/island/pbrt-v4"))
+sky = (root / "camera/islandsunVIS-falcor-world.exr").resolve(strict=True)
+sceneBuilder.envMap = EnvMap.createFromFile(str(sky))
+
+# The PBRT quads have alpha=0. They illuminate the scene without being visible
+# to camera rays or blocking other lights, just like Falcor analytic lights.
+selected = json.loads((root / "hybrid/native_lights.json").read_text(encoding="utf-8"))
+world = (pbrt / "island.pbrt").read_text(encoding="utf-8").split("WorldBegin", 1)[1]
+quads = dict(re.findall(r"# quad light w/ simple triangle mesh:\s*(\w+)\s+AttributeBegin(.*?)AttributeEnd",
+                        world, re.S))
+
+
+def values(block, field):
+    match = re.search(re.escape(field) + r"\s*\[([^\]]+)\]", block)
+    if not match:
+        raise ValueError(f"Missing Moana light parameter {field}")
+    return [float(x) for x in match[1].split()]
+
+
+for name in selected:
+    block = quads[name]
+    matrix = values(block, "Transform")
+    points = values(block, '"point3 P"')
+    x, y = points[:2]
+    if (len(matrix) != 16 or x <= 0 or y <= 0
+            or points != [x, y, 0, -x, y, 0, -x, -y, 0, x, -y, 0]
+            or values(block, '"integer indices"') != [0, 2, 1, 0, 3, 2]
+            or values(block, '"float alpha"') != [0]):
+        raise ValueError(f"Unexpected PBRT quad layout for {name}")
+    # PBRT's column-major rigid transform maps the emitter normal to -Z
+    # (triangle 0,2,1). Falcor emits along +Z and its right-handed lookAt
+    # points -Z at the target. Orient at the origin to avoid large-coordinate
+    # cancellation, then translate the [-1,1]^2 light to its world center.
+    xf = Transform(position=float3(0, 0, 0), target=float3(*matrix[8:11]),
+                   up=float3(*matrix[4:7]), scaling=float3(x, y, 1))
+    xf.translation = float3(*matrix[12:15])
+    light = RectLight(name)
+    light.transformMatrix = xf.matrix
+    light.intensity = float3(*values(block, '"rgb L"'))
+    sceneBuilder.addLight(light)
+
+# Reuse the existing camera definitions and preserve horizontal FOV when
+# cropping the 16:9 cameras to the 1280 x 540 viewport.
+for filename in ("wide.pyscene", "forest.pyscene", "aerial.pyscene"):
+    sceneBuilder.importScene(str(root / "hybrid" / filename))
+for camera in sceneBuilder.cameras:
+    camera.frameHeight *= camera.aspectRatio / (1280 / 540)
+    camera.aspectRatio = 1280 / 540

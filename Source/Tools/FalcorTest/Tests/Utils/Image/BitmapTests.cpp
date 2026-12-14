@@ -30,6 +30,29 @@
 
 namespace Falcor
 {
+CPU_TEST(Bitmap_HalfExrPixelStride)
+{
+    // Adjacent pixels must have distinct channels to expose a 4-float read from a 3-float source.
+    float pixels[] = {0.125f, 0.25f, 0.5f, 0.75f, 2.f, 4.f, 8.f, 0.5f};
+    const auto path = getRuntimeDirectory() / "test_half_pixel_stride.exr";
+    for (bool alpha : {false, true})
+    {
+        auto flags = Bitmap::ExportFlags::Uncompressed | Bitmap::ExportFlags::ExrFloat16;
+        if (alpha) flags |= Bitmap::ExportFlags::ExportAlpha;
+        Bitmap::saveImage(path, 2, 1, Bitmap::FileFormat::ExrFile, flags, ResourceFormat::RGBA32Float, true, pixels);
+        auto bmp = Bitmap::createFromFile(path, true);
+        std::filesystem::remove(path);
+        EXPECT(bmp != nullptr);
+        if (!bmp) continue;
+        EXPECT_EQ(uint32_t(bmp->getFormat()), uint32_t(ResourceFormat::RGBA16Float));
+        EXPECT_EQ(bmp->getSize(), 8 * sizeof(uint16_t));
+        if (bmp->getSize() != 8 * sizeof(uint16_t)) continue;
+        auto data = reinterpret_cast<const uint16_t*>(bmp->getData());
+        for (uint32_t i = 0; i < 8; ++i)
+            EXPECT_EQ(data[i], float16_t(!alpha && i % 4 == 3 ? 1.f : pixels[i]).toBits());
+    }
+}
+
 GPU_TEST(Bitmap_LinearRamp_PNG)
 {
     const auto path = getRuntimeDirectory() / "test_linear_ramp.png";

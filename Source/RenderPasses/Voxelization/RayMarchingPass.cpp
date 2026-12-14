@@ -258,7 +258,7 @@ RenderPassReflection RayMarchingPass::reflect(const CompileData& compileData)
     return reflector;
 }
 
-VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath)
+VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath, RenderContext* context, ref<Buffer>& staging)
 {
     GridData gd{};
 
@@ -345,12 +345,33 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
     std::cout << "Octree: maxDepth=" << maxDepth << ", totalNodes=" << totalNodes
               << ", filePayloads=" << fileRecords << ", residentPayloads=" << totalVoxels << std::endl;
 
-    // Create GPU buffer for octree nodes
+    // DeviceLocal initializers use frame-lifetime upload storage. Loading all
+    // prototypes in one frame would keep a second copy of the entire island.
+    const auto upload = [&](uint32_t stride, uint32_t count, ResourceBindFlags flags, const void* data)
+    {
+        const size_t bytes = size_t(stride) * count;
+        if (bytes < (1u << 20))
+            return mpDevice->createStructuredBuffer(stride, count, flags, MemoryType::DeviceLocal, data);
+
+        constexpr size_t chunkSize = 64u << 20;
+        if (!staging)
+            staging = mpDevice->createBuffer(chunkSize, ResourceBindFlags::None, MemoryType::Upload);
+        auto buffer = mpDevice->createStructuredBuffer(stride, count, flags);
+        for (size_t offset = 0; offset < bytes; offset += chunkSize)
+        {
+            const size_t size = std::min(chunkSize, bytes - offset);
+            staging->setBlob(static_cast<const std::byte*>(data) + offset, 0, size);
+            context->copyBufferRegion(buffer.get(), offset, staging.get(), 0, size);
+            context->submit(true); // Finish reading the staging buffer before reusing it.
+        }
+        return buffer;
+    };
+
     // Fully clipped scenes still traverse an empty root and return the background.
     const OctreeNode emptyRoot{};
-    auto pOctreeBuffer = mpDevice->createStructuredBuffer(
+    auto pOctreeBuffer = upload(
         sizeof(OctreeNode), std::max(1u, totalNodes), ResourceBindFlags::ShaderResource,
-        MemoryType::DeviceLocal, totalNodes ? octreeNodes.data() : &emptyRoot
+        totalNodes ? octreeNodes.data() : &emptyRoot
     );
 
     ref<Buffer> leafBrickBuffer;
@@ -359,8 +380,8 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
         const auto bricks = buildLeafBricks(octreeNodes, levelStart, totalVoxels);
         if (!bricks.empty())
         {
-            leafBrickBuffer = mpDevice->createStructuredBuffer(sizeof(uint3), static_cast<uint32_t>(bricks.size()),
-                ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, bricks.data());
+            leafBrickBuffer = upload(sizeof(uint3), static_cast<uint32_t>(bricks.size()),
+                ResourceBindFlags::ShaderResource, bricks.data());
             std::cout << "Transmission leaf bricks: " << bricks.size() << " (" << bricks.size() * sizeof(uint3) << " bytes)\n";
         }
         else
@@ -459,44 +480,29 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
             usedInRun += count;
             if (usedInRun == run.count) { ++runIndex; usedInRun = 0; }
         }
-        areaBuffers[b] = mpDevice->createStructuredBuffer(sizeof(ProjectedAreaFile::Record), uint32_t(areaChunk.size()),
-            ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, areaChunk.data());
+        areaBuffers[b] = upload(sizeof(ProjectedAreaFile::Record), uint32_t(areaChunk.size()),
+            ResourceBindFlags::ShaderResource, areaChunk.data());
         // Keep an explicit zero record bound when no mask was baked.
-        maskBuffers[b] = mpDevice->createStructuredBuffer(sizeof(uint32_t),
-            (maskReader ? allocated : 1u) * VisibilityMask::WordsPerRecord,
-            ResourceBindFlags::ShaderResource);
         const VisibilityMask::Data empty{};
-        maskBuffers[b]->setBlob(maskReader ? maskChunk.data() : &empty, 0,
-            (maskReader ? size_t(allocated) : 1) * sizeof(empty));
+        maskBuffers[b] = upload(sizeof(uint32_t), (maskReader ? allocated : 1u) * VisibilityMask::WordsPerRecord,
+            ResourceBindFlags::ShaderResource, maskReader ? maskChunk.data() : &empty);
 
         std::cout << "Visible lobes[" << b << "]: " << lobeChunk.size()
                   << ", materialBytes=" << (size_t(allocated) * materialStride +
                       std::max(size_t(1), lobeChunk.size()) * sizeof(PackedVisibleLobe)) << std::endl;
         // An all-empty split still needs a bindable descriptor. No material references this element.
         if (lobeChunk.empty()) lobeChunk.emplace_back();
-        lobeBuffers[b] = mpDevice->createStructuredBuffer(sizeof(PackedVisibleLobe), static_cast<uint32_t>(lobeChunk.size()),
-            ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, lobeChunk.data());
-        gBuffers[b] = mpDevice->createStructuredBuffer(
-            materialStride, allocated,
-            ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
-            MemoryType::DeviceLocal
-        );
-        pBuffers[b] = mpDevice->createStructuredBuffer(
-            sizeof(Ellipsoid), allocated,
-            ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
-            MemoryType::DeviceLocal
-        );
+        lobeBuffers[b] = upload(sizeof(PackedVisibleLobe), static_cast<uint32_t>(lobeChunk.size()),
+            ResourceBindFlags::ShaderResource, lobeChunk.data());
+        const auto flags = ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess;
+        gBuffers[b] = upload(materialStride, allocated, flags, visibleChunk.data());
+        pBuffers[b] = upload(sizeof(Ellipsoid), allocated, flags, pChunk.data());
         std::cout << "gBuffer[" << b << "]: " << (gBuffers[b] ? "OK" : "NULL!")
                   << " (" << (size_t(counts[b]) * materialStride / (1024.0 * 1024.0)) << " MB)"
                   << std::endl;
         std::cout << "pBuffer[" << b << "]: " << (pBuffers[b] ? "OK" : "NULL!")
                   << " (" << (size_t(counts[b]) * sizeof(Ellipsoid) / (1024.0 * 1024.0)) << " MB)"
                   << std::endl;
-        if (gBuffers[b])
-            gBuffers[b]->setBlob(visibleChunk.data(),
-                0, size_t(allocated) * materialStride);
-        if (pBuffers[b])
-            pBuffers[b]->setBlob(pChunk.data(), 0, size_t(allocated) * sizeof(Ellipsoid));
     }
 
     VoxelGridAsset asset;
@@ -535,8 +541,9 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     if (!manifest.oceanDirectory.empty())
         ocean = std::make_unique<OceanMesh>(mpDevice, context, manifest.oceanDirectory, manifest.coastFile);
     std::vector<VoxelGridAsset> assets;
+    ref<Buffer> staging;
     for (const auto& prototype : manifest.prototypes)
-        assets.push_back(loadGrid(prototype.file));
+        assets.push_back(loadGrid(prototype.file, context, staging));
     auto instances = instanced ? std::make_unique<VoxelInstanceScene>(mpDevice, context, assets, manifest) : nullptr;
     if (!instanced) context->submit(true);
 
@@ -719,6 +726,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         mpFullScreenPass->addDefine("VOXEL_COVERAGE_VIEW", mDrawMode == static_cast<uint32_t>(ABSDFDrawMode::Coverage) ? "1" : "0");
 
         ref<EnvMap> pEnvMap = mpScene->getEnvMap();
+        mpFullScreenPass->addDefine("USE_ANALYTIC_LIGHTS", mpScene->useAnalyticLights() ? "1" : "0");
         mpFullScreenPass->addDefine("USE_ENV_MAP", pEnvMap ? "1" : "0");
         if (pEnvMap)
         {

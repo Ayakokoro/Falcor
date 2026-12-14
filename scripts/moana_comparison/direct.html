@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moana · PBRT 与 Falcor 直接光照</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;padding:clamp(14px,3vw,48px);max-width:1440px;background:#101616;color:#e8efed;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+header,nav,footer,.labels{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+h1{font-size:clamp(20px,2.3vw,32px);letter-spacing:.02em;margin:0;font-weight:550}
+small,footer,p{color:#a8b5b2;font-size:14px}
+nav{justify-content:flex-start;margin:22px 0 14px;gap:8px}
+button,select{cursor:pointer;background:#1b2726;color:#dde8e4;border:1px solid #364341;border-radius:6px;font:inherit;padding:6px 13px}
+button[aria-pressed=true]{background:#c5e8de;color:#132824;border-color:#c5e8de}
+button:hover{border-color:#aacdc3}
+aside{margin-left:auto;display:flex;gap:6px}
+figure{margin:0;position:relative;overflow:hidden;aspect-ratio:1280/540;--cut:50%;border-radius:6px;background:#070a0a}
+img{position:absolute;inset:0;width:100%;height:100%;user-select:none;pointer-events:none}
+#left{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+#bar{position:absolute;top:0;bottom:0;left:var(--cut);width:2px;background:#fff;box-shadow:0 0 7px #000b;pointer-events:none}
+#bar:after{content:"↔";position:absolute;top:50%;transform:translate(-50%,-50%);background:#fff;color:#121918;width:32px;height:32px;text-align:center;line-height:30px;border-radius:50%;font-size:20px}
+figure:focus-within{outline:2px solid #c5e8de;outline-offset:3px}
+input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:ew-resize;touch-action:pan-y}
+.labels{padding:9px 0;font-size:14px}
+footer{margin-top:14px;border-top:1px solid #34403e;padding:16px 0}
+a{color:#c5e8de;text-underline-offset:4px}
+</style>
+<header><h1>Moana · 直接光照</h1><small>1280 × 540 &nbsp; / &nbsp; 1024 spp &nbsp; / &nbsp; 0 EV</small></header>
+<nav aria-label="机位">
+  <button data-view="frame90" aria-pressed="true">第 90 帧</button>
+  <button data-view="forest" aria-pressed="false">M1 森林</button>
+  <select id="material" aria-label="Falcor 体素材质">
+    <option value="lambert">Falcor · Lambert 漫反射</option>
+    <option value="original">Falcor · 原体素材质</option>
+  </select>
+  <aside><button data-cut="100">PBRT</button><button data-cut="50">对照</button><button data-cut="0">Falcor</button></aside>
+</nav>
+<div class="labels"><span>左 · PBRT 三角形漫反射</span><span id="model">右 · Falcor 体素漫反射</span></div>
+<figure id="stage">
+  <img id="right" alt="Falcor 体素与三角形海面">
+  <img id="left" alt="PBRT 三角形参考">
+  <span id="bar" aria-hidden="true"></span>
+  <input id="slider" type="range" min="0" max="100" step="0.1" value="50" aria-label="拖动分界线">
+</figure>
+<footer>
+  <a id="pbrt" download>PBRT 线性 EXR</a>
+  <span>拖动分界线或用方向键比较。两侧均使用同一片天空和 6 盏面光源。</span>
+  <a id="falcor" download>Falcor 线性 EXR</a>
+</footer>
+<p>两边均保留三角形海面的镜面反射和折射，关闭漫反射间接光。切换 Falcor 材质只改变体素的反射模型。预览采用相同的线性曝光与 sRGB 显示转换。</p>
+<script>
+const el=id=>document.getElementById(id);
+const views=document.querySelectorAll('[data-view]');
+let activeView='frame90';
+function show(name){
+  activeView=name;
+  for(const button of views) button.setAttribute('aria-pressed',String(button.dataset.view===name));
+  const lambert=el('material').value==='lambert';
+  const ref='pbrt-'+name+'-1024';
+  const result=name+(lambert?'-lambert':'')+'-1024';
+  el('model').textContent=lambert?'右 · Falcor 体素漫反射':'右 · Falcor 原体素材质';
+  el('left').src=ref+'.png';
+  el('right').src=result+'.png';
+  el('pbrt').href=ref+'.exr';
+  el('falcor').href=result+'.exr';
+}
+function split(value){
+  el('slider').value=value;
+  el('stage').style.setProperty('--cut',value+'%');
+  el('bar').hidden=Number(value)===0 || Number(value)===100;
+}
+for(const b of views)b.onclick=()=>show(b.dataset.view);
+el('material').onchange=()=>show(activeView);
+for(const b of document.querySelectorAll('[data-cut]'))b.onclick=()=>split(b.dataset.cut);
+el('slider').oninput=e=>split(e.target.value);
+show(activeView);
+</script>
+</html>

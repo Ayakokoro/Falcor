@@ -5,7 +5,8 @@ from pathlib import Path
 from falcor import Camera, EnvMap, float3
 
 root = Path(os.getenv("MOANA_GRIDS", "C:/Users/user/MoanaVoxelBakes"))
-sceneBuilder.envMap = EnvMap.createFromFile(str(root / "camera/cloudy-sunset_4K-falcor-world.exr"))
+if sceneBuilder.envMap is None:
+    sceneBuilder.envMap = EnvMap.createFromFile(str(root / "camera/cloudy-sunset_4K-falcor-world.exr"))
 sceneBuilder.cameraSpeed = 350.0
 
 

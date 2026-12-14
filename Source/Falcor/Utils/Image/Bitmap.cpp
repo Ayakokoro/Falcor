@@ -267,16 +267,18 @@ static FIBITMAP* convertToRGBA16Float(FIBITMAP* pDib)
 
     for (uint32_t y = 0; y < height; y++)
     {
-        const FIRGBAF* src_pixel = (FIRGBAF*)src_bits;
+        const auto* rgb = reinterpret_cast<const FIRGBF*>(src_bits);
+        const auto* rgba = reinterpret_cast<const FIRGBAF*>(src_bits);
         FIRGBA16* dst_pixel = (tagFIRGBA16*)dst_bits;
 
         for (uint32_t x = 0; x < width; x++)
         {
-            // Convert pixels to float16_t directly, while adding a "dummy" alpha of 1.0 if source format doesn't have alpha.
-            dst_pixel[x].red = float16_t(src_pixel[x].red).toBits();
-            dst_pixel[x].green = float16_t(src_pixel[x].green).toBits();
-            dst_pixel[x].blue = float16_t(src_pixel[x].blue).toBits();
-            dst_pixel[x].alpha = float16_t(type == FIT_RGBAF ? src_pixel[x].alpha : 1.0f).toBits();
+            // RGB float rows have a 12-byte pixel stride, not the 16-byte RGBA stride.
+            const FIRGBAF pixel = type == FIT_RGBAF ? rgba[x] : FIRGBAF{rgb[x].red, rgb[x].green, rgb[x].blue, 1.f};
+            dst_pixel[x].red = float16_t(pixel.red).toBits();
+            dst_pixel[x].green = float16_t(pixel.green).toBits();
+            dst_pixel[x].blue = float16_t(pixel.blue).toBits();
+            dst_pixel[x].alpha = float16_t(pixel.alpha).toBits();
         }
         src_bits += src_pitch;
         dst_bits += dst_pitch;

@@ -5,13 +5,20 @@ from pathlib import Path
 from falcor import RenderGraph, createPass
 
 forest = globals().get("moana_forest", False)
-wide = forest or globals().get("moana_wide", False)
+native = globals().get("moana_native", False)
+wide = native or forest or globals().get("moana_wide", False)
 width, height = (1280, 540) if wide else (1920, 1080)
 graph_name = "Moana hybrid 1280x540" if wide else "Moana hybrid"
 camera_file = "wide.pyscene" if wide else "aerial.pyscene"
+exposure = 1.5
 if forest:
     graph_name = "Moana forest 1280x540"
     camera_file = "forest.pyscene"
+    exposure = 2.75
+elif native:
+    graph_name = "Moana original sky and six quads"
+    camera_file = "native.pyscene"
+    exposure = 0.0
 folder = Path(__file__).resolve().parent
 refined = folder / "scene-refined.json"
 if not (folder / "scene-hybrid.json").is_file():
@@ -41,14 +48,14 @@ if m.activeGraph is None:
         else:
             os.environ["MOANA_GRIDS"] = previous_root
     settings = m.scene.renderSettings
-    settings.useAnalyticLights = False
+    settings.useAnalyticLights = native
     settings.useEmissiveLights = False
     settings.useEnvLight = True
     m.scene.renderSettings = settings
     g = RenderGraph(graph_name)
     g.addPass(createPass("RayMarchingPass", {
         "voxelScene": str(manifest), "outputResolution": 1280 if wide else 0, "drawMode": 0,
-        "maxBounce": 0, "showEnvironmentBackground": True,
+        "maxBounce": 0, "showEnvironmentBackground": True, "lambertDiffuse": native,
     }), "Ray")
     g.addPass(createPass("AccumulatePass", {
         "precisionMode": "Single", "autoReset": True, "maxFrameCount": 1024,
@@ -56,12 +63,15 @@ if m.activeGraph is None:
     }), "Average")
     g.addPass(createPass("ToneMapper", {
         "useSceneMetadata": False, "autoExposure": False, "operator": "Linear",
-        "exposureCompensation": 2.75 if forest else 1.5,
+        "exposureCompensation": exposure,
     }), "Preview")
     g.addEdge("Ray.color", "Average.input")
     g.addEdge("Average.output", "Preview.src")
     g.markOutput("Preview.dst")
     m.addGraph(g)
     m.setActiveGraph(g)
-m.scene.camera = m.scene.cameras[0 if wide else 4]
+if native:
+    m.scene.camera = next(camera for camera in m.scene.cameras if camera.name == "Frame 90")
+else:
+    m.scene.camera = m.scene.cameras[0 if wide else 4]
 m.scene.camera.aspectRatio = width / height

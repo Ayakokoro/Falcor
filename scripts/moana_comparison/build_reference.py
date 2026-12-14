@@ -8,8 +8,9 @@ scripts=Path(__file__).resolve().parent
 repo=scripts.parents[1]
 source=repo/'build/isMountainA-pbrt-reference-src/src/pbrt/cpu'
 build=repo/'build/isMountainA-pbrt-reference-build'
-coast = '--coast' in sys.argv
-work=repo/('build/moana-coast-pbrt' if coast else 'build/moana-frame90')
+batch = '--batch' in sys.argv
+coast = batch or '--coast' in sys.argv
+work=repo/('build/moana-batch-pbrt' if batch else 'build/moana-coast-pbrt' if coast else 'build/moana-frame90')
 work.mkdir(exist_ok=True)
 embree=Path('E:/syc/dyagn/build/vcpkg_installed/x64-windows')
 lsv=repo/'LargeSceneVoxelization'
@@ -39,9 +40,26 @@ includes=[scripts,work,lsv,deps/'glm-src',deps/'stb-src',deps/'assimp-src/includ
 cl+=' '+' '.join('/I"'+str(d)+'"' for d in includes)
 compile_extra = ''
 extra_obj = ''
+main_obj = 'pbrt_exe.dir/Release/pbrt.obj'
+if batch:
+    # All camera headers share one world-space MOANA_ENTRIES aggregate. Keep
+    # the regular executable's multi-file parsing unchanged for other uses.
+    cmd_source = (source.parent/'cmd/pbrt.cpp').read_text(encoding='utf8')
+    start = cmd_source.index('BasicScene scene;')
+    end = cmd_source.index('CleanupPBRT();',start)
+    block = cmd_source[start:end]
+    assert block.count('ParseFiles(&builder, filenames);') == 1
+    block = block.replace('ParseFiles(&builder, filenames);',
+                          'ParseFiles(&builder, pstd::span<const std::string>(&header, 1));')
+    loop = 'for (const auto &header : filenames) {\n' + block + '\n}\n'
+    (work/'batch.cpp').write_text(cmd_source[:start]+loop+cmd_source[end:],encoding='utf8')
+    main_obj = f'"{work}/batch.obj"'
+    (work/'batch.rsp').write_text(cl+f' /bigobj /Fo{main_obj} "{work}/batch.cpp"')
+    compile_extra += f'cl @"{work}/batch.rsp"\nif errorlevel 1 exit /b 1\n'
+    cl += ' /DMOANA_BATCH=1'
 if coast:
     # Isolate the direct-light comparison in a separate copy of PathIntegrator.
-    # The input has one environment, ideal dielectric water and diffuse meshes.
+    # The input has one environment, optional invisible lights, ideal water and diffuse meshes.
     # Keep both MIS strategies after the diffuse hit, skipping water for both.
     code=(source/'integrators.cpp').read_text(encoding='utf8')
     start=code.index('SampledSpectrum PathIntegrator::Li(')
@@ -60,13 +78,13 @@ if coast:
         ++depth;''')
     (work/'integrators.cpp').write_text(code[:start]+body+code[end:],encoding='utf8')
     (work/'path.rsp').write_text(cl+f' /bigobj /Fo"{work}/integrators.obj" "{work}/integrators.cpp"')
-    compile_extra=f'cl @"{work}/path.rsp"\nif errorlevel 1 exit /b 1\n'
+    compile_extra+=f'cl @"{work}/path.rsp"\nif errorlevel 1 exit /b 1\n'
     extra_obj=f'"{work}/integrators.obj" '
     cl+=' /DMOANA_COAST=1'
 cl+=f' /arch:AVX2 /bigobj /Fo"{work}/adapter.obj" "{work}/adapter.cpp"'
 link=flags('link')
 libs=link[link.index('RELEASE\\LIBPBRT.LIB'):link.index('/MANIFEST')].strip()
-link=f'/nologo /INCREMENTAL:NO /OUT:"{work}/moana-pbrt.exe" "{work}/adapter.obj" {extra_obj}pbrt_exe.dir/Release/pbrt.obj {libs} "{embree}/lib/embree3.lib" "{lsv}/build/Release/VoxelizationCore.lib" "{deps}/assimp-build/lib/Release/assimp-vc143-mt.lib"'
+link=f'/nologo /INCREMENTAL:NO /OUT:"{work}/moana-pbrt.exe" "{work}/adapter.obj" {extra_obj}{main_obj} {libs} "{embree}/lib/embree3.lib" "{lsv}/build/Release/VoxelizationCore.lib" "{deps}/assimp-build/lib/Release/assimp-vc143-mt.lib"'
 (work/'cl.rsp').write_text(cl)
 (work/'link.rsp').write_text(link)
 cmd=work/'build.cmd'

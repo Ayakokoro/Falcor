@@ -35,7 +35,8 @@ def prepare(root, ocean):
     folder = root / "hybrid"
     folder.mkdir(exist_ok=True)
     (folder / "scene-hybrid.json").write_text(json.dumps(scene, indent=2) + "\n", encoding="utf-8")
-    for name in ("open_hybrid.py", "aerial.pyscene", "open_wide.py", "wide.pyscene", "open_forest.py", "forest.pyscene"):
+    for name in ("open_hybrid.py", "aerial.pyscene", "open_wide.py", "wide.pyscene", "open_forest.py", "forest.pyscene",
+                 "open_native.py", "native.pyscene", "native_lights.json"):
         copyfile(Path(__file__).with_name(name), folder / name)
     print(f"{len(prototypes)} voxel prototypes, {len(instances)} placements, 2 ocean meshes")
     print(folder / "open_hybrid.py")

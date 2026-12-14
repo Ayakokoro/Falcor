@@ -30,7 +30,7 @@ public:
     virtual bool onMouseEvent(const MouseEvent& mouseEvent) override;
 
 private:
-    VoxelGridAsset loadGrid(const std::filesystem::path& binaryPath);
+    VoxelGridAsset loadGrid(const std::filesystem::path& binaryPath, RenderContext* context, ref<Buffer>& staging);
     void loadSelection(RenderContext* context);
     void readFileRange(std::ifstream& f, size_t& offset, size_t bytes, void* dst, size_t fileSize);
     bool useTransmissionRoulette() const { return mTransmissionRoulette && mTransmissionRouletteSurvival < 1.f; }

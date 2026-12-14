@@ -180,6 +180,12 @@ static void addObject(PbrtScene& db,PbrtObject& src,uint32_t matBase, bool ocean
 }
 
 pb::Primitive load() {
+#if defined(MOANA_BATCH)
+    if (marker) {
+        std::cout<<"Reusing world-space Moana aggregate"<<std::endl;
+        return marker;
+    }
+#endif
     const char* path=std::getenv("MOANA_ENTRIES");
     const char* root=std::getenv("MOANA_PBRT");
     if(!path||!root) throw std::runtime_error("Missing Moana entry list or asset root");

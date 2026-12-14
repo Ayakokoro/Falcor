@@ -913,7 +913,7 @@ float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout 
 {
     float3 posW = worldHitPoint(hit);
     LightSample ls = {};
-    bool valid = sampleLight(posW, v, surface, sg, ls);
+    bool valid = sampleSceneLight(posW, v, surface, sg, ls);
 
     if (!valid || ls.pdf <= 0 || all(ls.h == 0))
         return 0;
@@ -1139,7 +1139,7 @@ float3 lambertShading(HitResult hit, float3 v, inout UniformSampleGenerator sg, 
     float3 posW = worldHitPoint(hit);
 
     LightSample ls = {};
-    bool valid = sampleLight(posW, v, surface, sg, ls);
+    bool valid = sampleSceneLight(posW, v, surface, sg, ls);
 
     // Ambient fallback (no valid light sample)
     float3 ambient = baseColor * 0.04;

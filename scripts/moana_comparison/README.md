@@ -25,6 +25,39 @@ python -B scripts\moana_comparison\prepare_hybrid.py
 - 海面使用硬件三角形求交，按距离与体素交点排序。按菲涅耳概率采样反射或折射，每条路径最多经过八次水体界面。体素的 `maxBounce` 独立计数，设为 0 时也能看到倒影和水下岩石。默认 `Ocean IOR` 为原始 PBRT 水材质的 1.1。水体不额外着色，俯视时能清楚看到海底。
 - 默认的直接照明预览在最后一处体素表面使用直线阴影近似，未模拟折射焦散和水体体积散射。下面的 PBRT 对比使用原有漫反射实验设置，不适合作为混合版海面的物理参考。
 
+## Moana 原版天空和 6 盏矩形面光源
+
+在新开的 Release 版 Mogwai 中用 File → Load Script 打开 `C:\Users\user\MoanaVoxelBakes\hybrid\open_native.py`。它使用整岛混合清单、Lambert 漫反射体素和三角形海面，以 1280 × 540 打开 `Frame 90`。在 Scene → Selected Camera 中可选 `Whole island 27 deg` 和 `M1 - Forest coast 1 to 1` 等机位。原始 16∶9 机位保持水平视野，上下裁切。预览使用线性映射，曝光补偿为 0 EV，静止时最多累积 1024 spp。
+
+在 Scene → Render Settings 关闭 `Use analytic lights` 可以只看天空照明。Scene → Lights 可逐盏调整灯光。原来的 `open_hybrid.py` 和 `open_wide.py` 继续使用 cloudy-sunset。
+
+首次在其他机器上部署时，先编译当前版本的 Falcor 和 Voxelization，确保 Release 着色器已同步。以下命令需要已烘焙的网格、原始 PBRT-v4 场景，以及安装了 NumPy、Pillow、OpenEXR 的 Python。只需转换一次天空，无需重新烘焙体素。
+
+```powershell
+$env:MOANA_GRIDS = 'C:\Users\user\MoanaVoxelBakes'
+$env:MOANA_PBRT = 'E:\syc\island\island\pbrt-v4'
+python -B scripts\moana_comparison\convert_island_sky.py --output "$env:MOANA_GRIDS\camera\islandsunVIS-falcor-world.exr"
+python -B scripts\moana_comparison\prepare_hybrid.py --ocean "$env:MOANA_PBRT\osOcean"
+& .\build\windows-ninja-msvc\bin\Release\Mogwai.exe --script "$env:MOANA_GRIDS\hybrid\open_native.py"
+```
+
+`convert_island_sky.py` 将 PBRT 等面积 PNG 按 sRGB 解码、应用天空变换并重采样为 8192 × 4096 的线性半精度 EXR。Falcor 的环境光强度为 1，旋转为零。`native.pyscene` 每次从 `island.pbrt` 读取选定灯具的尺寸、刚体变换和 RGB 辐亮度。选用太阳、3 盏远岸棕榈主光、近岸棕榈主光 0005 和反弹光 0002，共 6 盏，原版共有 22 盏。原版灯板的 alpha 为 0，因此只参与直接采光。体素着色器按入射光强从各盏灯的候选样本中选择一个，再发出阴影射线。整岛预览保持 `maxBounce=0`。
+
+### 同灯光的 PBRT 直接照明参考
+
+在 Falcor 仓库根目录执行以下命令。它们沿用本地 PBRT-v4 CPU Release 构建、Embree 3 和烘焙器的场景读取逻辑。需要先按上一节部署 `hybrid` 目录。PBRT 与 Falcor 都从 `hybrid/native_lights.json` 取灯名，从原始 `island.pbrt` 读取灯光参数。
+
+```powershell
+python -B scripts\moana_comparison\build_reference.py --batch
+python -B scripts\moana_comparison\native_reference.py
+```
+
+默认以 1280 × 540、1024 spp 顺序渲染 `frame90` 和 `forest`，两个机位共用整岛加速结构。可用 `--views frame90` 单独渲染，或用 `--views island --spp 128` 渲染整岛俯视图。输出位于 `captures/moana-native-lighting`。其中的 `pbrt-*.pbrt` 是项目版 PBRT 的相机和灯光头文件。渲染脚本通过 `MOANA_ENTRIES` 传入 20 个几何入口，直接用原版 pbrt.exe 打开这些头文件会缺少整岛几何。
+
+项目版使用 `path` 积分器和 `maxdepth=1`。最多允许 8 次相机路径上的镜面水面事件。遇到首个漫反射表面后只评估直接光，后续射线仅测试可见性，不再计算其他表面的反射。阴影直线穿过海水，与 Falcor 的 `maxBounce=0` 预览一致。原版 PBRT 的路径深度会把水面事件也算进去。PBRT 陆地使用烘焙输入的漫反射颜色，Falcor 使用体素中的漫反射率、法线分布和可见性数据。
+
+运行 `python -B scripts\moana_comparison\render_native.py` 可用 Mogwai 渲染相同机位的 1024 spp 漫反射结果。Mogwai 内嵌 Python 使用的 NumPy 路径可通过 `MOANA_PACKAGES` 设置。输出为 `frame90-lambert-1024.exr` 和 `forest-lambert-1024.exr` 及同名 PNG。两个机位的 PBRT 和 Falcor 结果都存在时，打开 `captures/moana-native-lighting/direct.html` 可拖动分界线对照。已有原体素材质渲染时也可在页面切换。交互窗口中取消勾选 RayMarchingPass → Lambert diffuse (voxels) 即可恢复原体素反射模型。海面仍保留镜面反射和折射。
+
 ## 1280 × 540 下接近每像素一个体素的俯视机位
 
 运行上面的 `prepare_hybrid.py` 后，在新开的 Mogwai 窗口通过 File → Load Script 打开 `C:\Users\user\MoanaVoxelBakes\hybrid\open_wide.py`。脚本将帧缓冲、RayMarchingPass 和累积输出设为 1280 × 540，使用同一份混合清单。原来的 `open_hybrid.py` 仍以 1920 × 1080 打开第 90 帧。

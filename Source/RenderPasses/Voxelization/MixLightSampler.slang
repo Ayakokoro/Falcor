@@ -4,12 +4,16 @@ import Scene.SceneTypes;
 import Scene.Scene;
 import Scene.Lights.EnvMap;
 import Rendering.Lights.EnvMapSampler;
+import Rendering.Lights.LightHelpers;
 import Rendering.Lights.EmissiveLightSamplerHelpers;
 import Rendering.Lights.EmissiveLightSamplerInterface;
 import Utils.Sampling.SampleGeneratorInterface;
 
 #define LIGHT_TYPES 3
-#define MAX_LIGHT_COUNT 4
+
+#ifndef USE_ANALYTIC_LIGHTS
+#define USE_ANALYTIC_LIGHTS 0
+#endif
 
 const static float MinLightDistance = 1e-6;
 
@@ -21,7 +25,7 @@ struct LightSample
     float3 l;
     float3 h;
     float distance;
-    float3 lightColor; // 对于点光源和有向光，表示光照度；对于其他光源，表示亮度
+    float3 lightColor; // Analytic samples include the light's sampling and selection weights.
     float pdf;
 };
 
@@ -56,78 +60,33 @@ bool checkHitEmissive(float3 posW, float tolerance, out float3 lightColor)
 
 bool inline sampleGeneralLight<S : ISampleGenerator>(float3 posW, float3 v, inout S sg, inout LightSample ls)
 {
-    uint lightCount = min(gScene.lightCount, MAX_LIGHT_COUNT - 1);
-    float totalIlluminance = 0;
-
-    float3 lightColor = 0;
-    float maxDistance = 0;
-
-    float3[MAX_LIGHT_COUNT] lightColors;
-    float[MAX_LIGHT_COUNT] illuminances;
-    float3[MAX_LIGHT_COUNT] dirs;
-    float[MAX_LIGHT_COUNT] distances;
-
-    for (uint i = 0; i < lightCount; i++)
+    // Sample each active light, then resample one candidate for the shadow ray.
+    // This keeps a large, distant key light competitive with many local lights.
+    float totalWeight = 0.f;
+    float selectedWeight = 0.f;
+    for (uint i = 0; i < gScene.getLightCount(); ++i)
     {
         LightData light = gScene.getLight(i);
-        switch (light.type)
+        AnalyticLightSample candidate;
+        if (!sampleLight(posW, light, sg, candidate)) continue;
+        float weight = candidate.Li.r + candidate.Li.g + candidate.Li.b;
+        if (weight <= 0.f) continue;
+        totalWeight += weight;
+        if (selectedWeight == 0.f || sampleNext1D(sg) * totalWeight < weight)
         {
-        case LightType::Point:
-            float3 toL = light.posW - posW;
-            dirs[i] = normalize(toL);
-            distances[i] = length(toL);
-            float sqrDistance = max(dot(toL, toL), 1e-4f);
-
-            float spot = 1.0f;
-            if (light.openingAngle < PI)
-            {
-                float cosTerm = dot(light.dirW, -dirs[i]);
-                float cosOuter = light.cosOpeningAngle;
-                float innerAng = max(light.openingAngle - light.penumbraAngle, 0.0f);
-                float cosInner = cos(innerAng);
-
-                float t = saturate((cosTerm - cosOuter) / max(cosInner - cosOuter, 1e-6f));
-                spot = t * t * (3.0f - 2.0f * t);
-
-                if (light.penumbraAngle <= 0.0f)
-                    spot = (cosTerm >= cosOuter) ? 1.0f : 0.0f;
-            }
-            lightColors[i] = light.intensity * spot / sqrDistance;
-            break;
-        case LightType::Directional:
-            dirs[i] = -light.dirW;
-            lightColors[i] = light.intensity;
-            distances[i] = -1;
-            break;
-        }
-        illuminances[i] = (lightColors[i].x + lightColors[i].y + lightColors[i].z);
-        totalIlluminance += illuminances[i];
-    }
-
-    if (totalIlluminance == 0)
-        return false;
-
-    float r = Next(sg) * totalIlluminance;
-    uint selected = lightCount;
-    for (uint i = 0; i < lightCount; i++)
-    {
-        if (illuminances[i] > 0)
-        {
-            r -= illuminances[i];
-            if (r <= 0)
-            {
-                selected = i;
-                break;
-            }
+            selectedWeight = weight;
+            ls.lightColor = candidate.Li;
+            ls.l = candidate.dir;
+            ls.distance = (light.type == LightType::Directional || light.type == LightType::Distant)
+                ? -1.f : candidate.distance;
         }
     }
-    if (selected >= lightCount)
-        return false;
-    ls.lightColor = lightColors[selected];
-    ls.l = dirs[selected];
+    if (selectedWeight == 0.f) return false;
+    // Li already includes the area-to-solid-angle Jacobian. Only undo the
+    // discrete selection here, leaving the outer light-type PDF to the caller.
+    ls.lightColor *= totalWeight / selectedWeight;
     ls.h = normalizeSafe(ls.l + v);
-    ls.distance = distances[selected];
-    ls.pdf = illuminances[selected] / totalIlluminance;
+    ls.pdf = 1.f;
     return true;
 }
 
@@ -184,10 +143,14 @@ bool inline sampleEnvMap<S : ISampleGenerator>(float3 posW, float3 v, RayMarchin
     return true;
 }
 
-inline bool sampleLight<S : ISampleGenerator>(float3 posW, float3 v, RayMarchingSurface surface, inout S sg, inout LightSample ls)
+inline bool sampleSceneLight<S : ISampleGenerator>(float3 posW, float3 v, RayMarchingSurface surface, inout S sg, inout LightSample ls)
 {
     float weights[LIGHT_TYPES]; // 一般光源，环境光，自发光
+#if USE_ANALYTIC_LIGHTS
     weights[0] = gScene.getLightCount() > 0 ? 1 : 0;
+#else
+    weights[0] = 0;
+#endif
 #if USE_ENV_MAP
     weights[1] = 1;
 #else
