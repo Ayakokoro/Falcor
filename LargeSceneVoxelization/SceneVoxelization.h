@@ -34,6 +34,7 @@ struct ExplicitGridLayout {
 
 struct VoxelizationConfig {
     bool visibilityBitmask = true;
+    bool projectedAreaVisibility = false;
     bool detailedTimings = false;
     uint baseResolution = 512;     // N = 2^D
     uint minResolution = 0;        // When set, each axis uses R or 2R cells.
@@ -190,7 +191,8 @@ public:
             if (!result.success) throw std::runtime_error(result.error);
             storeBakedNode(result, gen.gBuffer[dataIndex], node, {materialWriter, dataIndex},
                            mConfig.visibilityBitmask ? &mVisibilityMasks[dataIndex] : nullptr, timings,
-                           options.deferProjectionMaps ? batch.get() : nullptr);
+                           options.deferProjectionMaps ? batch.get() : nullptr,
+                           mConfig.projectedAreaVisibility ? &mProjectedAreas.at(dataIndex) : nullptr);
         }
         if (batch) finishProjectionLevel({&batch, 1});
 
@@ -238,10 +240,12 @@ private:
     uint mGeneratedLodLevels = 0;
     BakedMaterialStore mVisibleMaterials;
     std::vector<VisibilityMask::Data> mVisibilityMasks;
+    std::vector<ProjectedAreaFile::Record> mProjectedAreas;
 
     void initExtensions(size_t count) {
         mVisibleMaterials.reset(count);
         mVisibilityMasks.assign(mConfig.visibilityBitmask ? count : 0, {});
+        mProjectedAreas.assign(mConfig.projectedAreaVisibility ? count : 0, {});
     }
 
     // Loaded textures: materialID -> texture
@@ -487,7 +491,11 @@ private:
             throw std::runtime_error("Invalid voxel metadata destination: " + metaPath.string());
         std::ofstream f(outputPath, std::ios::binary);
         if (!f) throw std::runtime_error("Cannot open output: " + outputPath);
-        f.write(reinterpret_cast<const char*>(&outGrid), sizeof(GridData));
+        // GridData's alignment gap is part of the v4 fingerprint. Do not serialize stack bytes.
+        auto* header = reinterpret_cast<char*>(&outGrid);
+        std::fill(header + offsetof(GridData, voxelCount) + sizeof(outGrid.voxelCount),
+                  header + offsetof(GridData, solidVoxelCount), char(0));
+        f.write(header, sizeof(GridData));
         f.write(reinterpret_cast<const char*>(&mMaxDepth), sizeof(uint32_t));
         f.write(reinterpret_cast<const char*>(nodeCounts.data()), nodeCounts.size() * sizeof(uint32_t));
         f.write(reinterpret_cast<const char*>(nodes.data()), nodes.size() * sizeof(OctreeNode));
@@ -498,6 +506,12 @@ private:
 
     void writeExtensions(const std::string& outputPath, size_t totalNodes) const {
         const auto voxel = VisibleMaterialFile::fingerprint(outputPath);
+        if (mConfig.projectedAreaVisibility) {
+            ProjectedAreaFile::write(outputPath + ".vpa", mProjectedAreas, voxel);
+            std::cout << "Total projected areas: " << mProjectedAreas.size() << " records in " << outputPath << ".vpa\n";
+        } else if (std::filesystem::is_regular_file(outputPath + ".vpa")) {
+            std::filesystem::remove(outputPath + ".vpa");
+        }
         VisibleMaterialFile::Fingerprint masks;
         if (mConfig.visibilityBitmask) {
             VisibilityMaskFile::write(outputPath + ".vbm", mVisibilityMasks, voxel);
@@ -626,7 +640,8 @@ inline bool SceneVoxelization::processDisk(
         mBaseColorTextures, mSpecularTextures, mMetallicTextures, mNormalMapTextures,
         mVisibleMaterials,
         mVisibilityMasks.empty() ? nullptr : &mVisibilityMasks,
-        mConfig.detailedTimings, mMakeProjectionBatch, mConfig.mirrorNormalSpread
+        mConfig.detailedTimings, mMakeProjectionBatch, mConfig.mirrorNormalSpread,
+        mConfig.projectedAreaVisibility ? &mProjectedAreas : nullptr
     };
     stage.next("Analyze leaves");
     AnalyzePhase::execute(mergeResult, actx, mNumThreads);
@@ -739,7 +754,8 @@ inline bool SceneVoxelization::processSpatial(
         scene, mGrid, mMaxDepth, mConfig.sampleFrequency,
         mBaseColorTextures, mSpecularTextures, mMetallicTextures, mNormalMapTextures,
         mVisibleMaterials, mVisibilityMasks.empty() ? nullptr : &mVisibilityMasks,
-        mConfig.detailedTimings, mMakeProjectionBatch, mConfig.mirrorNormalSpread
+        mConfig.detailedTimings, mMakeProjectionBatch, mConfig.mirrorNormalSpread,
+        mConfig.projectedAreaVisibility ? &mProjectedAreas : nullptr
     };
 
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();

@@ -26,6 +26,7 @@ import Utils.Sampling.UniformSampleGenerator;
 StructuredBuffer<VisibleMaterialRecord> gBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<PackedVisibleLobe> lobeBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<uint> visibilityMaskBuffer[RAY_MARCHING_BUFFER_COUNT];
+StructuredBuffer<ProjectionAreaFunc> totalProjectedAreaBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<Ellipsoid> pBuffer[RAY_MARCHING_BUFFER_COUNT];
 #if VOXEL_INSTANCED_SCENE
 #define LOCAL_OCTREE prototypeOctrees[NonUniformResourceIndex(job.prototypeID)]
@@ -189,6 +190,13 @@ bool hasVisibilityMasks(HitResult hit)
 #endif
 }
 
+float areaVisibility(HitResult hit, float3 l)
+{
+    VoxelPayloadAddress addr = hit.payload;
+    ProjectionAreaFunc total = totalProjectedAreaBuffer[NonUniformResourceIndex(addr.bufferIndex)][addr.localIndex];
+    return projectedAreaVisibility(loadGBuffer(addr).polygonsProjAreaFunc, total, localDirection(hit, l));
+}
+
 float3 evalVisibleSurface(RayMarchingSurface surface, HitResult hit, float3 l, float3 v, float3 h)
 {
 #if USE_COAST_MESH
@@ -201,6 +209,8 @@ float3 evalVisibleSurface(RayMarchingSurface surface, HitResult hit, float3 l, f
 #endif
     VisibilityMaskPair pair = {};
 #if CHECK_VISIBILITY
+    if (internalVisibilityMode == 3)
+        return surface.eval(l, v, h) * areaVisibility(hit, l);
     if (internalVisibilityMode == 1 && hasVisibilityMasks(hit))
         pair = loadVisibilityMaskPair(hit.payload, localDirection(hit,l), localDirection(hit,v));
 #endif
@@ -874,6 +884,7 @@ float3 debugShading(HitResult hit, float3 v)
         break;
     case ABSDFDrawMode::InternalVisibility:
     {
+        if (internalVisibilityMode == 3) return float3(areaVisibility(hit, maskIncidentDirection));
         if (!hasVisibilityMasks(hit) || internalVisibilityMode == 2) return float3(1);
         VisibilityMaskQuery q = queryVisibilityMask(loadVisibilityMaskPair(hit.payload, localDirection(hit,maskIncidentDirection), localDirection(hit,v)),
             maskLobe, material.lobeCount);

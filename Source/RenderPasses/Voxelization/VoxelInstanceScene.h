@@ -5,12 +5,13 @@
 struct VoxelGridAsset
 {
     GridData grid{};
-    std::vector<ref<Buffer>> materials, lobes, ellipsoids, masks;
+    std::vector<ref<Buffer>> materials, lobes, ellipsoids, masks, projectedAreas;
     std::vector<uint32_t> splitEnds, nodeCounts;
     ref<Buffer> octree, bricks;
     uint32_t firstBrickNode = UINT32_MAX;
     uint32_t availableLODs = 0, formatVersion = 0;
     bool hasMasks = false;
+    bool hasProjectedAreas = false;
     std::string lodMode, producer;
 };
 

@@ -26,6 +26,12 @@ def commit_free():
 
 
 def inspect_grid(path, index, divisions=16):
+    width = 1024 // divisions
+    return inspect_region(path, tuple(width * i for i in index), width, 8)
+
+
+def inspect_region(path, low, width, scale):
+    """Validate a cubic replacement with origin and extent given in parent cells."""
     with (src/"isMountainB.bin").open("rb") as f:
         parent = struct.unpack("<6f3I", f.read(36))
     assert parent[6:] == (1024,1024,1024)
@@ -33,10 +39,10 @@ def inspect_grid(path, index, divisions=16):
         header = f.read(100)
     origin = struct.unpack_from("<3f", header)
     pitch = struct.unpack_from("<3f", header, 12)
-    assert pitch == (parent[3]/8,)*3
-    edge = 8192 // divisions
+    assert pitch == (parent[3]/scale,)*3
+    edge = width * scale
     depth = edge.bit_length()-1
-    assert max(abs(origin[k]-parent[k]-edge*index[k]*pitch[0]) for k in range(3)) < 0.01
+    assert max(abs(origin[k]-parent[k]-low[k]*parent[3]) for k in range(3)) < 0.01
     assert struct.unpack_from("<3I",header,24) == (edge,)*3
     assert struct.unpack_from("<I",header,56)[0] == depth
     counts = struct.unpack_from(f"<{depth+1}I",header,60)

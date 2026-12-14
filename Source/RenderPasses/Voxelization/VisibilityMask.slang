@@ -4,11 +4,17 @@
 BEGIN_NAMESPACE_FALCOR
 
 // Mirrored by VisibilityMaskFormat.h; host static_asserts check these values.
-static const uint kVisibilityMaskResolution = 4;
-static const uint kVisibilityMaskDirectionCount = 16;
-static const uint kVisibilityMaskSampleCount = 32;
+#ifndef LSV_MASK_RESOLUTION
+#define LSV_MASK_RESOLUTION 4
+#endif
+static const uint kVisibilityMaskResolution = LSV_MASK_RESOLUTION;
+static const uint kVisibilityMaskDirectionCount = kVisibilityMaskResolution * kVisibilityMaskResolution;
+#ifndef LSV_MASK_SAMPLES
+#define LSV_MASK_SAMPLES 32
+#endif
+static const uint kVisibilityMaskSampleCount = LSV_MASK_SAMPLES;
 static const uint kVisibilityMaskMaxLobes = 8;
-static const uint kVisibilityMaskWordsPerRecord = 17;
+static const uint kVisibilityMaskWordsPerRecord = kVisibilityMaskDirectionCount * (kVisibilityMaskSampleCount / 32) + 1;
 
 enum class InternalVisibilityMode : uint32_t
 {
@@ -38,8 +44,12 @@ struct VisibilityMaskTaps
 
 struct VisibilityMaskPair
 {
+#if LSV_MASK_SAMPLES > 32
+    float2 totals[kVisibilityMaskMaxLobes]; // Joint and outgoing counts, reduced before taking their ratio.
+#else
     uint4 incidentMasks;
     uint4 outgoingMasks;
+#endif
     float4 outgoingWeights;
     float4 sharedOutgoingWeights;
     float4 residualIncidentWeights;
@@ -101,12 +111,9 @@ VisibilityMaskTaps visibilityMaskTaps(float3 direction)
     return taps;
 }
 
-VisibilityMaskPair makeVisibilityMaskPair(VisibilityMaskTaps incident, VisibilityMaskTaps outgoing,
-    uint4 incidentMasks, uint4 outgoingMasks, uint metadata)
+VisibilityMaskPair makeVisibilityMaskPair(VisibilityMaskTaps incident, VisibilityMaskTaps outgoing, uint metadata)
 {
     VisibilityMaskPair pair = {};
-    pair.incidentMasks = incidentMasks;
-    pair.outgoingMasks = outgoingMasks;
     pair.outgoingWeights = outgoing.weights;
     pair.metadata = any(incident.weights > 0.0f) ? metadata : 0;
 
@@ -129,17 +136,57 @@ VisibilityMaskPair makeVisibilityMaskPair(VisibilityMaskTaps incident, Visibilit
     return pair;
 }
 
+float2 visibilityMaskCounts(VisibilityMaskPair pair, uint4 incidentMasks, uint4 outgoingMasks, uint bits)
+{
+    uint4 visible = outgoingMasks & bits;
+    float4 outgoingCounts = float4(countbits(visible));
+    float4 residualCounts;
+    [unroll] for (uint a = 0; a < 4; ++a)
+    {
+        float4 jointCounts = float4(countbits(visible & incidentMasks[a]));
+        residualCounts[a] = dot(pair.conditionalOutgoingWeights, jointCounts);
+    }
+    float joint = dot(pair.sharedOutgoingWeights, outgoingCounts) + dot(pair.residualIncidentWeights, residualCounts);
+    return float2(joint, dot(pair.outgoingWeights, outgoingCounts));
+}
+
 VisibilityMaskPair loadVisibilityMaskPair(StructuredBuffer<uint> maskWords, uint first, float3 incidentDirection, float3 outgoingDirection)
 {
     VisibilityMaskTaps incident = visibilityMaskTaps(incidentDirection);
     VisibilityMaskTaps outgoing = visibilityMaskTaps(outgoingDirection);
-    uint4 incidentMasks, outgoingMasks;
+    VisibilityMaskPair pair = makeVisibilityMaskPair(incident, outgoing, maskWords[first + kVisibilityMaskWordsPerRecord - 1]);
+#if LSV_MASK_SAMPLES > 32
+    uint count = countbits(pair.metadata & 0xffu);
+    [loop] for (uint k = 0; k < count; ++k)
+    {
+        uint begin = kVisibilityMaskSampleCount * k / count;
+        uint end = kVisibilityMaskSampleCount * (k + 1) / count;
+        float2 totals = 0;
+        [loop] for (uint word = begin / 32; word <= (end - 1) / 32; ++word)
+        {
+            uint base = word * 32;
+            uint lo = max(base, begin) - base;
+            uint hi = min(base + 32, end) - base;
+            uint bits = (0xffffffffu >> (32 - (hi - lo))) << lo;
+            uint offset = first + word * kVisibilityMaskDirectionCount;
+            uint4 mi, mo;
+            [unroll] for (uint t = 0; t < 4; ++t)
+            {
+                mi[t] = maskWords[offset + incident.ids[t]];
+                mo[t] = maskWords[offset + outgoing.ids[t]];
+            }
+            totals += visibilityMaskCounts(pair, mi, mo, bits);
+        }
+        pair.totals[k] = totals;
+    }
+#else
     [unroll] for (uint tap = 0; tap < 4; ++tap)
     {
-        incidentMasks[tap] = maskWords[first + incident.ids[tap]];
-        outgoingMasks[tap] = maskWords[first + outgoing.ids[tap]];
+        pair.incidentMasks[tap] = maskWords[first + incident.ids[tap]];
+        pair.outgoingMasks[tap] = maskWords[first + outgoing.ids[tap]];
     }
-    return makeVisibilityMaskPair(incident, outgoing, incidentMasks, outgoingMasks, maskWords[first + kVisibilityMaskDirectionCount]);
+#endif
+    return pair;
 }
 
 VisibilityMaskQuery queryVisibilityMask(VisibilityMaskPair pair, uint compactLobe, uint materialLobeCount)
@@ -151,23 +198,19 @@ VisibilityMaskQuery queryVisibilityMask(VisibilityMaskPair pair, uint compactLob
         return result;
     if ((pair.metadata & (1u << (8 + compactLobe))) == 0)
         return result;
+#if LSV_MASK_SAMPLES > 32
+    float2 totals = pair.totals[compactLobe];
+#else
     uint begin = kVisibilityMaskSampleCount * compactLobe / count;
     uint end = kVisibilityMaskSampleCount * (compactLobe + 1) / count;
     uint bits = (0xffffffffu >> (kVisibilityMaskSampleCount - (end - begin))) << begin;
-    uint4 visible = pair.outgoingMasks & bits;
-    float4 outgoingCounts = float4(countbits(visible));
-    result.outgoingSamples = dot(pair.outgoingWeights, outgoingCounts);
+    float2 totals = visibilityMaskCounts(pair, pair.incidentMasks, pair.outgoingMasks, bits);
+#endif
+    result.outgoingSamples = totals.y;
     if (result.outgoingSamples <= 1e-12f)
         return result;
 
-    float4 residualCounts;
-    [unroll] for (uint a = 0; a < 4; ++a)
-    {
-        float4 jointCounts = float4(countbits(visible & pair.incidentMasks[a]));
-        residualCounts[a] = dot(pair.conditionalOutgoingWeights, jointCounts);
-    }
-    float joint = dot(pair.sharedOutgoingWeights, outgoingCounts) + dot(pair.residualIncidentWeights, residualCounts);
-    result.value = saturate(joint / result.outgoingSamples);
+    result.value = saturate(totals.x / result.outgoingSamples);
     result.supported = true;
     return result;
 }

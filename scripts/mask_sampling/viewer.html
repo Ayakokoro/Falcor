@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双向可见性 · 表面采样对照</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:28px 3%;max-width:1800px;color:#172d40;background:#f5f7fa;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header{font-size:13px;letter-spacing:.1em;color:#087464;font-weight:600}h1{margin:.15em 0;font-size:30px}h2{font-size:21px;margin:24px 0 7px}p{margin:6px 0 10px;color:#455d72}
+select{padding:8px;border:1px solid #c7d4df;border-radius:6px;font:inherit;background:white;color:inherit;max-width:100%}
+nav,aside{display:flex;flex-wrap:wrap;gap:15px;align-items:center;margin:16px 0 10px}a{color:#00695d;text-underline-offset:3px}
+#panes,#diff{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:16px}
+figure{margin:0;min-width:0}img{width:100%;aspect-ratio:1;image-rendering:pixelated;display:block}
+figcaption,article{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;padding:5px 0}figcaption{font-size:16px;font-weight:600}figcaption a,article,aside,footer{font-size:14px;font-weight:400}
+section{overflow:auto;border-radius:8px;border:1px solid #dae5eb}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;background:white}
+td,th{padding:7px 11px;border-bottom:1px solid #e5ebf2}th{background:#e8eff6;color:#415871;font-size:14px}td:first-child,th:first-child{text-align:left}
+#rows tr{cursor:pointer}#rows tr:hover,tr.selected{background:#dbf3ec}.pos{color:#006f61}.neg{color:#b04222}footer{margin-top:19px}
+#legend{font-size:14px;color:#4d647b;align-self:center}#legend b{font-size:21px;color:#17344f}
+@media(max-width:1060px){#panes,#diff{grid-template-columns:repeat(3,minmax(0,1fr))}h1{font-size:25px}}
+@media(max-width:710px){#panes,#diff{grid-template-columns:repeat(2,minmax(0,1fr))}#legend{grid-column:span 2}}
+</style>
+<header>FALCOR　 /　 方向光　 /　 纯漫反射　 /　 1024 SPP</header>
+<h1>每个体素需要多少个表面样本？</h1>
+<p id="summary"></p>
+<nav>
+<select id="case" aria-label="选择场景与光向"></select>
+<select id="ev" aria-label="预览曝光"><option value="">预览 0 EV</option><option value="-ev2">预览 +2 EV</option><option value="-ev4">预览 +4 EV</option></select>
+<a id="panel">五图对照</a><a id="record">实验参数</a><a href="summary.csv">误差 CSV</a><a href="bakes.csv">烘焙 CSV</a>
+</nav>
+<div id="panes"></div>
+<p>图下为全图线性 RGB RMSE，百分比相对 32 样本计算。预览用统一的 ACES 拟合曲线和 sRGB 编码，EXR 保留原始线性数值。</p>
+<h2>哪些像素发生了变化？</h2>
+<div id="diff"></div>
+<p id="note"></p>
+<h2>相对 Mesh PT 的误差</h2>
+<p>点击任意一行可切换上方预览。最后三列为 RMSE 的相对变化，负值表示改善。</p>
+<section><table><thead><tr><th>场景与光向</th><th>关闭掩码</th><th>32 样本</th><th>128 样本</th><th>512 样本</th><th>128 对 32</th><th>512 对 32</th><th>512 对 128</th></tr></thead><tbody id="rows"></tbody></table></section>
+<h2>采样支持和存储代价</h2>
+<p>每格依次列出 32、128、512 样本的结果。缺样率统计有效 lobe 正面方向中心里，出射可见样本数为零的比例。渲染器会插值相邻方向，实际回退频率与这个比例可能不同。</p>
+<section><table><thead><tr><th>网格</th><th>体素记录数</th><th>正面方向缺样率 (%)</th><th>掩码 (MiB)</th><th>整套网格 (MiB)</th><th>烘焙 (s)</th></tr></thead><tbody id="cost"></tbody></table></section>
+<footer>
+<p>每个体素将表面样本均分给有效材质 lobe，16 个方向共享这些样本。所有档位都保留同一随机序列的起始样本，方向分辨率固定为 4×4 八面体贴图。单个种子只能用于这轮配对对照。</p>
+<p>使用白色方向光，RGB 强度均为 π。黑色背景，关闭环境光、自发光和高光，保留椭球、覆盖率及跨体素阴影。Arcade 使用平整海报模型，GI 为 3 次反弹。相机和光照与上一轮 Mesh PT 参考图一致。</p>
+<p>整套网格统计 .bin、.vmat 和 .vbm 的总字节数。烘焙为相同选项下的单次进程耗时，含场景载入与写盘。三个档位均不生成额外的投影面积比表。</p>
+</footer>
+<script>
+const data=__DATA__, grids=__GRIDS__;
+const el=k=>document.getElementById(k), labels={ref:"Mesh PT",off:"关闭掩码",mask32:"32 样本",mask128:"128 样本",mask512:"512 样本"};
+const title=r=>r.scene+" · "+r.size+"³ · "+r.mode+" · "+r.light, pct=x=>(x>0?"+":"")+x.toFixed(3)+"%";
+const median=key=>data.map(r=>r[key]).sort((a,b)=>a-b)[Math.floor(data.length/2)];
+function show(i){
+  let r=data[i], ev=el("ev").value, dir=r.id+"/";
+  el("case").value=String(i);
+  el("panel").href=dir+"comparison"+ev+".png";
+  el("record").href=dir+"metrics.json";
+  const pic=(name,src)=>'<a href="'+src+'"><img alt="'+name+'" src="'+src+'"></a>';
+  el("panes").innerHTML=Object.entries(labels).map(([k,label])=>{
+    let sub=k=="ref"?"平均 Y "+r.ref_y.toFixed(7):"RMSE "+r[k+"_rmse"].toFixed(7);
+    let v=r[k+"_vs_32_pct"];
+    if(v)sub+='<span class="'+(v<0?'pos':'neg')+'">'+pct(v)+'</span>';
+    return '<figure><figcaption>'+label+'<a href="'+dir+k+'.exr">EXR</a></figcaption>'+pic(label,dir+k+ev+".png")+'<article>'+sub+'</article></figure>';
+  }).join("");
+  el("diff").innerHTML=[["step1","32 → 128",r.delta_32_128_rmse],["step2","128 → 512",r.delta_128_512_rmse],["total","32 → 512",r.delta_32_512_rmse],["gain","32 → 512 对 PT 的变化",0]].map(([k,label,value])=>
+    '<figure><figcaption>'+label+'</figcaption>'+pic(label,dir+k+".png")+'<article>'+(value?"两图 RMSE "+value.toFixed(7):'<span class="pos">青绿更接近</span><span class="neg">橙红更偏离</span>')+'</article></figure>'
+  ).join("")+'<div id="legend"><b>'+r.changed_2codes_pct.toFixed(2)+'%</b><br>在 0 EV 下，32 和 512 样本之间，至少一个通道相差 2 个或更多 8 位色阶的像素占比。仅统计关闭掩码时有光照的像素。</div>';
+  el("note").textContent="前三图显示每像素 RGB 均方根差，第四图显示相对 PT 的逐像素误差降低量。四图共用线性刻度，上限 "+r.map_limit.toPrecision(4)+" 取本组 32 与 512 差值的第 99 百分位，超出范围截断。";
+  Array.from(el("rows").rows).forEach((tr,j)=>tr.classList.toggle("selected",j===i));
+}
+el("summary").textContent=data.length+" 组对照中，512 样本有 "+data.filter(r=>r.mask512_vs_32_pct<0).length+" 组比 32 样本更接近 Mesh PT。128 和 512 相对 32 的 RMSE 变化中位数分别为 "+pct(median("mask128_vs_32_pct"))+" 和 "+pct(median("mask512_vs_32_pct"))+"。";
+data.forEach((r,i)=>{
+  el("case").add(new Option(title(r),i));
+  let tr=el("rows").insertRow();
+  tr.insertCell().textContent=title(r);
+  for(let k of ["off","mask32","mask128","mask512"])tr.insertCell().textContent=r[k+"_rmse"].toFixed(7);
+  for(let n of [r.mask128_vs_32_pct,r.mask512_vs_32_pct,r.mask512_vs_128_pct]){
+    let cell=tr.insertCell();cell.textContent=pct(n);cell.className=n<0?"pos":"neg";
+  }
+  tr.onclick=()=>{show(i);window.scrollTo(0,0)};
+});
+grids.forEach(g=>{
+  let tr=el("cost").insertRow(), r=data.find(r=>r.id==g.grid+"/project");
+  tr.insertCell().textContent=r.scene+" · "+r.size+"³";
+  tr.insertCell().textContent=g.records.toLocaleString();
+  for(let [k,d,f] of [["missing_pct",1,3],["vbm_bytes",1048576,2],["total_bytes",1048576,2],["seconds",1,2]])
+    tr.insertCell().textContent=[32,128,512].map(n=>(g[k+"_"+n]/d).toFixed(f)).join(" / ");
+});
+el("case").onchange=el("ev").onchange=()=>show(Number(el("case").value));
+show(data.findIndex(r=>r.id=="cypress-256/side"));
+</script>
+</html>

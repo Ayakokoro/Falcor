@@ -848,7 +848,7 @@ void computeSplittingMap(Float4Map& output,
                          const AnalysisContext& context,
                          float nodeScale, const AnalysisOptions& options,
                          const VisibleMaterialFile::Data& visibleMaterial,
-                         const VisibilityMask::Data* visibilityMask)
+                         const VisibilityMask::Data* visibilityMask, const ProjectedAreaVisibility* areas)
 {
     if (options.splittingBlockCount == 0 || options.splittingBlockSize == 0)
         return;
@@ -942,7 +942,8 @@ void computeSplittingMap(Float4Map& output,
                 const float lobeBsdf =
                     lobeValue.x * 0.299f + lobeValue.y * 0.587f + lobeValue.z * 0.114f;
 
-                const float3 approximationValue = surface.eval(wi, wo, halfVector, visibilityMask);
+                const float3 approximationValue = areas ? lobeValue * areas->eval(wi)
+                                                        : surface.eval(wi, wo, halfVector, visibilityMask);
                 const float approximate = dot(approximationValue, float3(0.299f, 0.587f, 0.114f));
 
                 output.values[size_t(y) * output.width + x] = float4(
@@ -1037,9 +1038,13 @@ float3 samplePolygonSurface(const Polygon& polygon, const float2& u)
 float3 evaluateBakedSurface(const VisibleMaterialFile::Data& visibleMaterial,
                            const VisibilityMask::Data* visibilityMask,
                            const float3& wi, const float3& wo,
-                           InternalVisibilityMode mode)
+                           InternalVisibilityMode mode, const ProjectedAreaVisibility* areas)
 {
     const SurfaceBRDF surface(visibleMaterial);
+    if (mode == InternalVisibilityMode::ProjectedArea) {
+        if (!areas) throw std::invalid_argument("Projected area visibility requires both area tables.");
+        return surface.eval(wi, wo, safeNormalize(wi + wo)) * areas->eval(wi);
+    }
     return surface.eval(wi, wo, safeNormalize(wi + wo),
                         mode == InternalVisibilityMode::Bitmask ? visibilityMask : nullptr);
 }
@@ -1454,10 +1459,16 @@ AnalysisResult analyzeNode(const NodeData& node,
 
     if (options.computeSplittingError)
     {
+        const bool ratio = options.internalVisibilityMode == InternalVisibilityMode::ProjectedArea;
+        ProjectedAreaVisibility areas{};
+        if (ratio) {
+            if (options.deferProjectionMaps) throw std::invalid_argument("Inspector requires completed projection maps.");
+            areas = {result.voxelData.polygonsProjAreaFunc, totalProjectedArea(node.polygons)};
+        }
         computeSplittingMap(
             result.splittingError, preparedPolygons, context, nodeScale, options, result.visibleMaterial,
             options.visibilityBitmask && options.internalVisibilityMode == InternalVisibilityMode::Bitmask
-                ? &result.visibilityMask : nullptr);
+                ? &result.visibilityMask : nullptr, ratio ? &areas : nullptr);
     }
 
     if (options.computeNdf)

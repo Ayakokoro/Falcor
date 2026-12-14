@@ -38,6 +38,19 @@ static const uint visibleResolution = 64;
 static const uint visiblePixels = visibleResolution * visibleResolution;
 static const float visiblePixelSize = 2.0f / float(visibleResolution);
 static const uint noOwner = 0xffffffffu;
+#ifndef LSV_MASK_RESOLUTION
+#define LSV_MASK_RESOLUTION 4
+#endif
+static const uint maskResolution = LSV_MASK_RESOLUTION;
+static const uint directionCount = maskResolution * maskResolution;
+#if defined(LSV_MASK_PAIRED)
+static const uint selectionOffset = directionCount;
+static const uint selectionCount = 16;
+#else
+static const uint selectionOffset = 0;
+static const uint selectionCount = directionCount;
+#endif
+static const uint projectionCount = selectionOffset + selectionCount;
 
 struct VisibleView
 {
@@ -63,7 +76,11 @@ VisibleView makeView(float3 direction, float3 basisNormal)
 // Full-sphere octahedral texel centers used by VisibilityMask::direction.
 VisibleView maskView(uint d)
 {
-    float2 xy = (float2(d % 4, d / 4) + 0.5f) * 0.5f - 1.0f;
+    uint res = maskResolution;
+#if defined(LSV_MASK_PAIRED)
+    if (d >= selectionOffset) { d -= selectionOffset; res = 4; }
+#endif
+    float2 xy = (float2(d % res, d / res) + 0.5f) * (2.0f / res) - 1.0f;
     float z = 1.0f - abs(xy.x) - abs(xy.y);
     if (z < 0.0f)
         xy = (1.0f - abs(xy.yx)) * float2(xy.x >= 0.0f ? 1.0f : -1.0f,
@@ -74,5 +91,5 @@ VisibleView maskView(uint d)
 
 uint depthMapOffset(uint node, uint direction)
 {
-    return (node * 16 + direction) * visiblePixels;
+    return (node * projectionCount + direction) * visiblePixels;
 }

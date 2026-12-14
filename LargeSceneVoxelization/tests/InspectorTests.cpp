@@ -81,13 +81,20 @@ void testSurfaceModes() {
 
     VisibilityMask::Data mask;
     mask.metadata = material.sourceLobes() | (3u << 8);
-    mask.masks[VisibilityMask::directionIndex(wo)] = 0xffffffffu;
-    mask.masks[VisibilityMask::directionIndex(wi)] = 0xffff00ffu;
+    for (uint32_t w = 0; w < VisibilityMask::WordCount; ++w) {
+        const uint32_t start = w * VisibilityMask::DirectionCount;
+        mask.masks[start+VisibilityMask::directionIndex(wo)] = 0xffffffffu;
+        mask.masks[start+VisibilityMask::directionIndex(wi)] = 0x55555555u | VisibilityMask::lobeBits(1,2,w);
+    }
     // Of the 7/28 outgoing weight on texel 10, 5/28 pairs with itself
     // and 1/28 pairs with texel 11. Texel 11 sees half of lobe 0 and all of lobe 1.
     near(evaluateBakedSurface(material, &mask, wi, wo, InternalVisibilityMode::Off), off, 1e-7f,
          "Disabling internal visibility changed the unmasked response.");
-    near(evaluateBakedSurface(material, &mask, wi, wo), (11.f / 14.f) * first + (6.f / 7.f) * second,
+    // On 8x8 the footprints are disjoint. The incident texel receives 11/28 of the weight.
+    const auto expected = VisibilityMask::Resolution == 4
+        ? (11.f / 14.f) * first + (6.f / 7.f) * second
+        : (11.f / 56.f) * first + (11.f / 28.f) * second;
+    near(evaluateBakedSurface(material, &mask, wi, wo), expected,
          2e-6f, "Visibility was not applied inside the compact lobe sum.");
     mask.metadata = 1u | (1u << 8); // Inconsistent count must ignore the payload.
     near(evaluateBakedSurface(material, &mask, wi, wo), off, 1e-7f,
@@ -149,7 +156,7 @@ struct Fixture {
 };
 
 void testReferenceDenominator() {
-    const float3 wi = VisibilityMask::direction(11), wo = VisibilityMask::direction(10);
+    const float3 wi = VisibilityMask::direction(11, 4), wo = VisibilityMask::direction(10, 4);
     const float3 litNormal = safeNormalize(wi + wo), unlitNormal = safeNormalize(wo - wi);
     require(dot(unlitNormal, wi) < 0 && dot(unlitNormal, wo) > 0, "Invalid test directions.");
     Fixture fixture;

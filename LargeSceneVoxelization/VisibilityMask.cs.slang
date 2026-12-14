@@ -9,15 +9,29 @@ RWStructuredBuffer<uint> maskWords;
 static const uint groupSize = 256;
 static const uint attemptsPerBlock = 32;
 static const uint attemptsPerSample = 256;
-static const uint directionCount = 16;
-static const uint maskRecordWords = 21;
+#if LSV_MASK_RESOLUTION == 8
+typedef uint2 DirectionSet;
+DirectionSet directionBit(uint d) { return (1u << (d & 31u)) * uint2(d < 32, d >= 32); }
+#else
+typedef uint DirectionSet;
+DirectionSet directionBit(uint d) { return 1u << d; }
+#endif
+#ifndef LSV_MASK_SAMPLES
+#define LSV_MASK_SAMPLES 32
+#endif
+static const uint sampleCount = LSV_MASK_SAMPLES;
+static const uint dataWords = directionCount * (sampleCount / 32);
+static const uint maskRecordWords = dataWords + 5;
 
 groupshared uint eligible[16384 / 32];
 groupshared uint sourceBits, unfinished;
 groupshared double totalArea[8];
-groupshared uint frontDirections[8], accepted[8], attempted[8];
-groupshared uint signatures[groupSize];
-groupshared uint lobeMasks[8][directionCount];
+groupshared DirectionSet frontDirections[8], signatures[groupSize];
+#if defined(LSV_MASK_PAIRED)
+groupshared uint keepSample[groupSize];
+#endif
+groupshared uint accepted[8], attempted[8];
+groupshared uint lobeMasks[8][dataWords];
 
 // The CPU always draws three random numbers per attempt, including rejects.
 // Indexing the Weyl sequence directly gives the same stream on every lane.
@@ -77,7 +91,7 @@ bool maskVisible(uint nodeIndex, uint dir, float3 relative, uint sourcePolygon)
     return true;
 }
 
-uint sampleSignature(uint nodeIndex, uint original, uint attempt)
+DirectionSet sampleSignature(uint nodeIndex, uint original, uint attempt, uint lane)
 {
     VisibleNode node = nodes[nodeIndex];
     uint start = 8 * node.offset + original * node.count;
@@ -112,9 +126,19 @@ uint sampleSignature(uint nodeIndex, uint original, uint attempt)
     precise float middle = mad(-root, v, root);
     precise float3 point = mad(root * v, c, mad(1.0f - root, a, middle * b));
     float3 relative = point - center;
-    uint signature = 0;
+#if defined(LSV_MASK_PAIRED)
+    // Keep exactly the 4x4 eligibility and front-facing rejection rule.
+    // A retained point can legitimately have an all-zero fine signature.
+    bool keep = false;
+    for (uint d = 0; d < selectionCount && !keep; ++d)
+        if (any((frontDirections[original] & directionBit(d)) != 0))
+            keep = maskVisible(nodeIndex, selectionOffset + d, relative, source);
+    keepSample[lane] = uint(keep);
+    if (!keep) return 0;
+#endif
+    DirectionSet signature = 0;
     for (uint d = 0; d < directionCount; ++d)
-        if (maskVisible(nodeIndex, d, relative, source)) signature |= 1u << d;
+        if (maskVisible(nodeIndex, d, relative, source)) signature |= directionBit(d);
     return signature;
 }
 
@@ -140,7 +164,7 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         unfinished = bits;
     }
     for (uint w = lane; w < (node.count + 31) / 32; w += groupSize) eligible[w] = 0;
-    if (row < directionCount) lobeMasks[original][row] = 0;
+    for (uint w = row; w < dataWords; w += attemptsPerBlock) lobeMasks[original][w] = 0;
     if (row == 0)
     {
         accepted[original] = 0;
@@ -149,14 +173,14 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     if (sourceBits == 0)
     {
-        if (lane < maskRecordWords) maskWords[outputBase + lane] = 0;
+        for (uint w = lane; w < maskRecordWords; w += groupSize) maskWords[outputBase + w] = 0;
         return;
     }
 
     uint previous = 0xffffffffu;
-    for (uint p = lane; p < directionCount * 4096; p += groupSize)
+    for (uint p = lane; p < selectionCount * visiblePixels; p += groupSize)
     {
-        uint owner = depthOwners[group.x * directionCount * visiblePixels + p].y;
+        uint owner = depthOwners[depthMapOffset(group.x, selectionOffset) + p].y;
         if (owner != previous && owner != 0xffffffffu)
             InterlockedOr(eligible[owner / 32], 1u << (owner % 32));
         previous = owner;
@@ -166,15 +190,15 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint lobeBit = 1u << original;
     uint lobeCount = countbits(sourceBits);
     uint compact = countbits(sourceBits & (lobeBit - 1));
-    uint begin = 32 * compact / lobeCount;
-    uint desired = 32 * (compact + 1) / lobeCount - begin;
+    uint begin = sampleCount * compact / lobeCount;
+    uint desired = sampleCount * (compact + 1) / lobeCount - begin;
     if (row == 0 && (sourceBits & lobeBit) != 0)
     {
         uint i = nodeIndex * 90 + 11 * original;
         float3 normal = asfloat(uint3(materialWords[i + 1], materialWords[i + 2], materialWords[i + 3]));
-        uint front = 0;
-        for (uint d = 0; d < directionCount; ++d)
-            if (dot(normal, maskView(d).direction) > 1e-5f) front |= 1u << d;
+        DirectionSet front = 0;
+        for (uint d = 0; d < selectionCount; ++d)
+            if (dot(normal, maskView(selectionOffset+d).direction) > 1e-5f) front |= directionBit(d);
         frontDirections[original] = front;
 
         double sum = 0.0L;
@@ -196,18 +220,18 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             maskCDF[start + j] = sum;
         }
         totalArea[original] = sum;
-        if (sum <= 0.0L || front == 0) InterlockedAnd(unfinished, ~lobeBit);
+        if (sum <= 0.0L || !any(front != 0)) InterlockedAnd(unfinished, ~lobeBit);
     }
     AllMemoryBarrierWithGroupSync();
 
-    for (uint block = 0; block < attemptsPerSample && unfinished != 0; ++block)
+    for (uint block = 0; block < attemptsPerSample * (sampleCount / attemptsPerBlock) && unfinished != 0; ++block)
     {
         uint attempt = block * attemptsPerBlock + row;
         uint limit = desired * attemptsPerSample;
         bool active = (unfinished & lobeBit) != 0;
-        uint sig = 0;
+        DirectionSet sig = 0;
         if (active && attempt < limit)
-            sig = sampleSignature(nodeIndex, original, attempt);
+            sig = sampleSignature(nodeIndex, original, attempt, lane);
         signatures[lane] = sig;
         GroupMemoryBarrierWithGroupSync();
         if (row == 0 && active)
@@ -216,11 +240,16 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             for (uint j = 0; j < attemptsPerBlock && attempt + j < limit && count < desired; ++j)
             {
                 ++attempted[original];
-                uint s = signatures[lane + j];
-                if ((s & frontDirections[original]) == 0) continue;
-                uint sampleBit = 1u << (begin + count++);
+                DirectionSet s = signatures[lane + j];
+#if defined(LSV_MASK_PAIRED)
+                if (!keepSample[lane+j]) continue;
+#else
+                if (!any((s & frontDirections[original]) != 0)) continue;
+#endif
+                uint sampleIndex = begin + count++;
+                uint sampleBit = 1u << (sampleIndex % 32);
                 for (uint d = 0; d < directionCount; ++d)
-                    if ((s & (1u << d)) != 0) lobeMasks[original][d] |= sampleBit;
+                    if (any((s & directionBit(d)) != 0)) lobeMasks[original][(sampleIndex / 32) * directionCount + d] |= sampleBit;
             }
             accepted[original] = count;
             if (count == desired || attempt + attemptsPerBlock >= limit)
@@ -228,30 +257,30 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (lane <= directionCount)
+    for (uint word = lane; word <= dataWords; word += groupSize)
     {
         uint bits = 0, valid = 0, attempts = 0, retained = 0;
         for (uint k = 0, c = 0; k < 8; ++k)
         {
             if ((sourceBits & (1u << k)) == 0) continue;
             attempts += attempted[k];
-            uint wanted = 32 * (c + 1) / lobeCount - 32 * c / lobeCount;
+            uint wanted = sampleCount * (c + 1) / lobeCount - sampleCount * c / lobeCount;
             if (accepted[k] == wanted)
             {
                 valid |= 1u << c;
                 retained += wanted;
-                if (lane < directionCount) bits |= lobeMasks[k][lane];
+                if (word < dataWords) bits |= lobeMasks[k][word];
             }
             ++c;
         }
-        if (lane < directionCount) maskWords[outputBase + lane] = bits;
+        if (word < dataWords) maskWords[outputBase + word] = bits;
         else
         {
-            maskWords[outputBase + 16] = sourceBits | (valid << 8);
-            maskWords[outputBase + 17] = attempts;
-            maskWords[outputBase + 18] = retained;
-            maskWords[outputBase + 19] = lobeCount;
-            maskWords[outputBase + 20] = lobeCount - countbits(valid);
+            maskWords[outputBase + dataWords] = sourceBits | (valid << 8);
+            maskWords[outputBase + dataWords + 1] = attempts;
+            maskWords[outputBase + dataWords + 2] = retained;
+            maskWords[outputBase + dataWords + 3] = lobeCount;
+            maskWords[outputBase + dataWords + 4] = lobeCount - countbits(valid);
         }
     }
 }

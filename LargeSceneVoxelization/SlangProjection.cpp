@@ -57,6 +57,13 @@ ComPtr<gfx::IPipelineState> loadPipeline(gfx::IDevice* device, const std::filesy
     std::ifstream file(shaderPath, std::ios::binary);
     if (!file) throw std::runtime_error("Cannot open Slang bake shader: " + shaderPath.string());
     std::ostringstream source;
+    // The raster and fit entry points share a module and a depth buffer stride.
+    if (std::strcmp(moduleName, "lsv_visible_material") == 0 || std::strcmp(entryName, "bakeMask") == 0) {
+        source << "#define LSV_MASK_RESOLUTION " << VisibilityMask::Resolution << "\n";
+        if constexpr (VisibilityMask::SelectionOffset != 0) source << "#define LSV_MASK_PAIRED 1\n";
+    }
+    if (std::strcmp(entryName, "bakeMask") == 0)
+        source << "#define LSV_MASK_SAMPLES " << VisibilityMask::SampleCount << "\n";
     source << file.rdbuf();
     ComPtr<slang::ISession> session;
     check(device->getSlangSession(session.writeRef()), "get compiler session");
@@ -218,7 +225,7 @@ struct MaskRecord {
     VisibilityMask::Data mask;
     SlangMaskStats stats;
 };
-static_assert(sizeof(MaskRecord) == 21 * sizeof(uint32_t));
+static_assert(sizeof(MaskRecord) == (VisibilityMask::WordsPerRecord + 4) * sizeof(uint32_t));
 } // namespace
 
 struct SlangProjection::Impl {
@@ -298,7 +305,7 @@ struct SlangProjection::Impl {
             visibleNodes = makeInput(device, batchCapacity, sizeof(SlangVisibleNode));
             visibleSurfaces = makeInput(device, polygonCapacity, sizeof(SlangVisibleSurface));
             // Each pixel stores a float depth and the node-local owner. Reuse these maps after fitting.
-            depthOwners = makeWorkingBuffer(device, visibleWindowCapacity * 16 * 64 * 64, 2 * sizeof(uint32_t));
+            depthOwners = makeWorkingBuffer(device, visibleWindowCapacity * VisibilityMask::ProjectionCount * 64 * 64, 2 * sizeof(uint32_t));
             materialWords = makeWorkingBuffer(device, batchCapacity * 90, sizeof(uint32_t));
             visibleReadback = makeBuffer(device, batchCapacity * (sizeof(VisibleMaterialFile::Data) + sizeof(MaskRecord)),
                                          0, gfx::MemoryType::ReadBack, ResourceState::CopyDestination, ResourceState::CopyDestination);
@@ -307,7 +314,7 @@ struct SlangProjection::Impl {
         }
         if (withMasks && !bakeMask) {
             maskCdf = makeWorkingBuffer(device, polygonCapacity * 8, sizeof(double));
-            maskWords = makeWorkingBuffer(device, batchCapacity * 21, sizeof(uint32_t));
+            maskWords = makeWorkingBuffer(device, batchCapacity * (VisibilityMask::WordsPerRecord + 4), sizeof(uint32_t));
             rasterMask = loadPipeline(device, materialPath, "lsv_visible_material", "rasterMask");
             bakeMask = loadPipeline(device, primitiveShaderPath.parent_path() / "VisibilityMask.cs.slang",
                                     "lsv_visibility_mask", "bakeMask");
@@ -340,7 +347,7 @@ struct SlangProjection::Impl {
             if (withMasks) {
                 // The mask directions replace the principal material views in the same scratch allocation.
                 uavBarrier(commands, {depthOwners.buffer, materialWords.buffer});
-                dispatchVisibleKernel(commands, rasterMask, base, 64, 16, window, rasterBindings);
+                dispatchVisibleKernel(commands, rasterMask, base, 64, VisibilityMask::ProjectionCount, window, rasterBindings);
                 uavBarrier(commands, {depthOwners.buffer});
                 dispatchVisibleKernel(commands, bakeMask, base, window, 1, 1,
                     {{"nodes", visibleNodes.view}, {"polygons", polygons.view}, {"surfaces", visibleSurfaces.view},

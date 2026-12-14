@@ -160,6 +160,26 @@ $python = 'C:\Users\user\miniconda3\envs\gaussian_splatting\python.exe'
 
 细化版从植被粗网格副本中移除叶格索引范围 `[480,608) × [448,576) × [496,624)`，使用同一批输入几何重烘此区。新网格体素间距约 9.496 个世界单位，保留四级数据，在当前 M1 视角锁定为最细一级。合并前会检查边界和同尺度占据格。使用 `hybrid\refined\open_coast.py` 打开，两个版本的图像和清单分别保存。
 
+## 第 90 帧局部细化（1280 × 540）
+
+在上面的 M1 海滩混合细化版和 `comparison/frame90-1024spp/camera.json` 已就绪时，从 Falcor 根目录运行以下命令。使用带 NumPy 的 Python 和支持同时指定 `--grid-layout`、`--grid-block` 的烘焙器。
+
+```powershell
+& $python -B -X utf8 scripts\moana_comparison\refine_frame90.py
+```
+
+脚本按原始 `isMountainB` 叶格坐标截取两个立方体，从原三角形重新烘焙，每块保留四级 LOD 和 1024 投影采样。右侧从 `(480,344,928)` 起取 64³，细化为 256³。中央从 `(512,408,560)` 起取 256³，细化为 512³。两个立方体都避开了 M1 已有的 A 至 E 区域。
+
+输出在 `MOANA_GRIDS/refined/frame90` 下。中断后重复命令可复用分块断点。`--region right` 或 `--region center` 只处理指定细块。`--assemble-only` 用两个已完成的细块和单独裁剪的粗网格生成清单，不重新烘焙。使用 Mogwai 打开该目录下的 `open_frame90.py` 查看 Lambert 结果，保留原来的三角形海面和沙滩。
+
+需要离线渲染时，在清单生成后用安装了 NumPy、OpenEXR 和 Pillow 的 Python 运行以下命令。
+
+```powershell
+& "$env:LOCALAPPDATA\Python\pythoncore-3.14-64\python.exe" -B -X utf8 scripts\moana_comparison\render_frame90.py
+```
+
+脚本先通过首命中编号检查两个新网格是否可见，然后重置累积器，按第 90 帧的水平视场角和镜头参数渲染 1280 × 540、1024 spp 的 Lambert 图像。在 `refined/frame90/render` 中，`frame.exr` 为未曝光的线性 RGB，`preview.png` 为同一帧加 1.5 EV 的 sRGB 预览，`capture.json` 记录相机、场景清单与首命中统计。脚本会保留已有的 `frame.exr`。
+
 ## 第 90 帧比较条件
 
 - 两侧读取 island.pbrt 中启用的 LookAt、FOV、screenwindow、光圈半径和对焦距离，输出 1920 × 804，每像素 1024 个样本。Falcor 在 1920 × 1080 内扩展垂直视野，再取第 138 到 941 行，不缩放。Falcor 每帧采样一次镜头圆盘并朝向焦点，近似 PBRT 的逐样本薄透镜。

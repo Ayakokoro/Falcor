@@ -108,7 +108,9 @@ private:
     std::string mVoxelProducer;
     bool mHasVoxelMetadata = false;
     bool mVisibilityMasksAvailable = false;
-    uint32_t mInternalVisibilityMode = 1; // Bitmask=1, Off=2.
+    uint32_t mInternalVisibilityMode = 1; // Bitmask=1, Off=2, Projected area ratio=3.
+    bool mProjectedAreasAvailable = false;
+    std::vector<ref<Buffer>> mProjectedAreaBuffers;
     uint32_t mMaxTransmission = 128;
     bool mTransmissionRoulette = false;
     uint32_t mTransmissionRouletteStart = 5;

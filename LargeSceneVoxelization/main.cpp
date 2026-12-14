@@ -107,6 +107,7 @@ int main(int argc, char* argv[]) {
     bool useInMemory = false;
     bool useSpecGlossMaterials = false; // default matches Falcor FBX import
     bool visibilityBitmask = true;
+    bool projectedAreaVisibility = false;
     bool mirrorNormalSpread = false;
     bool detailedTimings = false;
     bool useSlangProjection = false;
@@ -227,6 +228,8 @@ int main(int argc, char* argv[]) {
             mirrorNormalSpread = true;
         } else if (arg == "--visible-material") {
             continue; // Compatibility with scripts that explicitly requested visible materials.
+        } else if (arg == "--projected-area-visibility") {
+            projectedAreaVisibility = true;
         } else if (arg == "--visibility-bitmask") {
             visibilityBitmask = true;
         } else if (arg == "--no-visibility-bitmask") {
@@ -291,6 +294,7 @@ int main(int argc, char* argv[]) {
                   << "  --clean           Delete temp files after completion\n"
                   << "  --in-memory       Bake leaves in memory; multi-level bakes use disk-backed clipping\n"
                   << "  --spec-gloss      Explicitly use SpecGloss input conversion (default: MetalRough)\n";
+        std::cout << "  --projected-area-visibility  Also bake total projected areas for ratio visibility (.vpa)\n";
         std::cout << "  --no-visibility-bitmask  Write geometry and 8-lobe visible material without the default .vbm masks\n";
         return 0;
     }
@@ -314,6 +318,7 @@ int main(int argc, char* argv[]) {
     config.minResolution = minResolution;
     config.gridLayout = gridLayout;
     config.visibilityBitmask = visibilityBitmask;
+    config.projectedAreaVisibility = projectedAreaVisibility;
     config.mirrorNormalSpread = mirrorNormalSpread;
     config.sampleFrequency = sampleFrequency;
     config.useSpecGlossMaterials = useSpecGlossMaterials;

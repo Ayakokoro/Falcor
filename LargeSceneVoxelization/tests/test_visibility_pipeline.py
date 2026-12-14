@@ -71,9 +71,12 @@ def extension(path, expected_lods, with_masks=True):
     if with_masks:
         assert h[10:12] == fingerprint(masks), 'Material/mask pairing differs'
         mh = struct.unpack_from('<8I2Q', masks)
-        assert mh[:8] == (0x314d4256, 1, 48, 68, 4, 32, records, 0)
+        res,samples=mh[4:6]
+        assert res in (4,8) and samples in (32,128,512)
+        stride=res*res*samples//8+4
+        assert mh[:8] == (0x314d4256, 1, 48, stride, res, samples, records, 0)
         assert mh[8:] == fingerprint(source)
-        assert len(masks) == 48 + 68 * records
+        assert len(masks) == 48 + stride * records
     else:
         assert h[10:12] == (0, 0)
     decoded = []
@@ -95,7 +98,7 @@ def extension(path, expected_lods, with_masks=True):
                 next_lobe += 1
         decoded.append(Material(area, lobes))
         if with_masks:
-            metadata = struct.unpack_from('<I', masks, 48 + index * 68 + 64)[0]
+            metadata = struct.unpack_from('<I', masks, 48 + (index+1)*stride - 4)[0]
             assert metadata & 255 == source_lobes
     assert len(material) == pool + next_lobe * 44, 'Trailing bytes after packed lobe pool'
     return decoded, masks[48:] if with_masks else None
@@ -136,8 +139,10 @@ def check_inspector(inspector, model, path, cache, root, lods):
             assert all(math.isclose(a, b, rel_tol=2e-6, abs_tol=2e-7) for a, b in zip(fields, observed)), (lod, k, fields, observed)
         assert math.isclose(float(summary['visibleArea']), material.area, rel_tol=2e-6)
         assert int(summary['visibleBaked']) == 1
-        words = struct.unpack_from('<17I', masks, index * 68)
-        assert [int(summary[f'mask[{d}]']) for d in range(16)] + [int(summary['mask.metadata'])] == list(words)
+        count = int(summary["mask.resolution"])**2 * int(summary["mask.samples"]) // 32
+        assert len(masks) == len(materials) * 4 * (count+1)
+        words = struct.unpack_from(f'<{count+1}I', masks, index * (count+1) * 4)
+        assert [int(summary[f'mask[{d}]']) for d in range(count)] + [int(summary['mask.metadata'])] == list(words)
 
         def range_line(file):
             with file.open('rb') as stream:
@@ -157,6 +162,14 @@ def check_inspector(inspector, model, path, cache, root, lods):
         with (off_output / 'splitting_error.csv').open() as stream:
             off_rows = list(csv.DictReader(stream))
         assert len(rows) == len(off_rows)
+        ratio_output = root / f'inspect-projected-lod{lod}'
+        run = subprocess.run(base + ['--mode', 'splitting', '--internal-visibility', 'projected-area',
+                                    '--no-visibility-bitmask', '--out', str(ratio_output)], capture_output=True, text=True)
+        assert run.returncode == 0, run.stdout + run.stderr
+        with (ratio_output / 'splitting_error.csv').open() as stream:
+            ratio_rows = list(csv.DictReader(stream))
+        assert len(ratio_rows) == len(rows)
+        assert all(r['r'] == q['r'] and 0 <= float(r['g']) <= float(q['g']) + 2e-6 for r,q in zip(ratio_rows,off_rows))
         for masked, off in zip(rows, off_rows):
             assert masked['r'] == off['r'], 'Changing approximation mode changed the reference samples'
             assert float(masked['g']) <= float(off['g']) + 2e-6, 'Bitmask increased the surface response'
@@ -212,6 +225,16 @@ f 2//6 3//6 7//6 6//6
             assert geometry(no_mask)[0] == geometry(mask)[0]
             assert extension(no_mask, lods, False)[0] == extension(mask, lods)[0]
             assert not Path(str(no_mask) + '.vbm').exists()
+            assert not Path(str(mask) + '.vpa').exists()
+            ratio = run(name + '-both', *options, '--projected-area-visibility')
+            assert geometry(ratio)[0] == geometry(mask)[0] and extension(ratio, lods) == extension(mask, lods)
+            area = Path(str(ratio) + '.vpa').read_bytes()
+            count = geometry(ratio)[1]
+            assert len(area) == 32 + 64 * count
+            assert struct.unpack_from('<4I', area) == (0x31415056, 1, 64, count)
+            assert all(math.isfinite(x) and x >= 0 for (x,) in struct.iter_unpack('<f', area[32:]))
+            solo = run(name + '-ratio', *options, '--projected-area-visibility', '--no-visibility-bitmask', '--in-memory')
+            assert Path(str(solo) + '.vpa').read_bytes() == area and not Path(str(solo) + '.vbm').exists()
             if inspector and lods:
                 check_inspector(inspector, model, mask, root / (name + '-cache'), root, lods)
                 memory = run('memory-multilevel', *options, '--in-memory')

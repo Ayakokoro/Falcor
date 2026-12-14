@@ -2,6 +2,8 @@
 
 #include "VoxelizationCore.h"
 #include "BakedMaterialStore.h"
+#include "Estimate.h"
+#include "ProjectedAreaFile.h"
 
 #include <functional>
 #include <iostream>
@@ -44,8 +46,14 @@ using BakeProjectionFactory = std::function<std::unique_ptr<BakeProjectionBatch>
 
 inline void storeBakedNode(const VoxelizationCore::AnalysisResult& result, VoxelData& voxel,
                            const VoxelizationCore::NodeData& node, BakedMaterialStore::Destination material,
-                           VisibilityMask::Data* mask, BakeTiming::Worker* timings, BakeProjectionBatch* deferredBatch) {
+                           VisibilityMask::Data* mask, BakeTiming::Worker* timings, BakeProjectionBatch* deferredBatch,
+                           ProjectedAreaFile::Record* totalArea = nullptr) {
     voxel = result.voxelData;
+    if (totalArea) {
+        static_assert(OCTA_COUNT == ProjectedAreaFile::Record{}.size());
+        const auto area = totalProjectedArea(node.polygons);
+        std::copy_n(area.coefficients, OCTA_COUNT, totalArea->begin());
+    }
     if (result.deferredMaterialInputs.empty()) {
         material.set(result.visibleMaterial);
         if (mask) *mask = result.visibilityMask;

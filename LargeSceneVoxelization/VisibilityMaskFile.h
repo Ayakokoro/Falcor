@@ -63,11 +63,14 @@ inline void validate(const VisibilityMask::Data& record) {
     const uint32_t count = record.lobeCount();
     if ((record.metadata >> 16) || (record.validLobes() >> count))
         throw std::runtime_error("Invalid visibility-mask lobe metadata.");
-    uint32_t validBits = 0;
-    for (uint32_t k = 0; k < count; ++k)
-        if (record.validLobes() & (1u << k)) validBits |= VisibilityMask::lobeBits(k, count);
-    for (uint32_t mask : record.masks)
-        if (mask & ~validBits) throw std::runtime_error("Visibility-mask bits refer to an invalid lobe.");
+    for (uint32_t w = 0; w < VisibilityMask::WordCount; ++w) {
+        uint32_t validBits = 0;
+        for (uint32_t k = 0; k < count; ++k)
+            if (record.validLobes() & (1u << k)) validBits |= VisibilityMask::lobeBits(k, count, w);
+        for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
+            if (record.masks[w * VisibilityMask::DirectionCount + d] & ~validBits)
+                throw std::runtime_error("Visibility-mask bits refer to an invalid lobe.");
+    }
 }
 
 class Reader {

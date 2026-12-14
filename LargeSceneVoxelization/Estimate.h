@@ -106,6 +106,25 @@ inline const auto& octahedralProjectionDirections()
     return directions;
 }
 
+// Sum two-sided projected areas before occlusion. A fan about the first
+// vertex avoids cancellation for small fragments far from the grid origin.
+inline OctahedralFunc totalProjectedArea(const std::vector<Polygon>& polygons) {
+    const auto& directions = octahedralProjectionDirections();
+    std::array<double, OCTA_COUNT> sums{};
+    for (const auto& p : polygons) {
+        float3 twiceArea(0);
+        for (uint32_t j = 2; j < p.count; ++j)
+            twiceArea += cross(p.vertices[j-1] - p.vertices[0], p.vertices[j] - p.vertices[0]);
+        for (uint32_t i = 0; i < OCTA_COUNT; ++i)
+            for (uint32_t s = 0; s < OCTA_SAMPLES_PER_TEXEL; ++s)
+                sums[i] += std::abs(dot(twiceArea, directions[i * OCTA_SAMPLES_PER_TEXEL + s].direction));
+    }
+    OctahedralFunc out{};
+    for (uint32_t i = 0; i < OCTA_COUNT; ++i)
+        out.coefficients[i] = float(sums[i] * (0.5 / OCTA_SAMPLES_PER_TEXEL));
+    return out;
+}
+
 // Fill the ellipsoid and visible polygon projection maps. Each texel is
 // supersampled inside its octahedral cell and stores the average area; no
 // Lebedev weight or SH basis evaluation is involved.

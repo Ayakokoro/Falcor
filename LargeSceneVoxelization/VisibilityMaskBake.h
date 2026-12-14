@@ -9,8 +9,7 @@
 
 namespace VisibilityMaskBake {
 
-// Also used as the base of the legacy material/correlation scratch, so the
-// sixteen mask projections can overwrite material maps without another arena.
+// The mask projections can reuse the material maps without another arena.
 struct ProjectionMaps {
     static constexpr uint32_t PixelCount = PROJ_RES * PROJ_RES;
     std::vector<float> depths;
@@ -18,7 +17,7 @@ struct ProjectionMaps {
     std::vector<float3> directions;
     std::vector<Basis2> bases;
 
-    explicit ProjectionMaps(uint32_t count = VisibilityMask::DirectionCount)
+    explicit ProjectionMaps(uint32_t count = VisibilityMask::ProjectionCount)
         : depths(size_t(count) * PixelCount), ids(size_t(count) * PixelCount),
           directions(count), bases(count) {}
 
@@ -133,8 +132,8 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
                                  BakeTiming::Worker* timings = nullptr) {
     BakeTiming::Scope timer(timings, BakeTiming::Task::MaskSetup);
     if (range.localHead != 0 || range.count != polygons.size() || lobePairs.size() != polygons.size() ||
-        maps.directions.size() < VisibilityMask::DirectionCount)
-        throw std::invalid_argument("Visibility masks require one complete node polygon block and 16 projections.");
+        maps.directions.size() < VisibilityMask::ProjectionCount)
+        throw std::invalid_argument("Visibility masks require a complete node polygon block and all direction maps.");
     VisibilityMask::Data result;
     std::array<uint32_t, VISIBLE_LOBE_COUNT> sourceLobes{};
     uint32_t lobeCount = 0;
@@ -148,8 +147,12 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
 
     timer.next(timings, BakeTiming::Task::MaskRaster);
     std::vector<uint8_t> eligible(polygons.size(), 0);
-    for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d) {
-        maps.rasterize(d, range, polygons, VisibilityMask::direction(d));
+    constexpr uint32_t firstView = VisibilityMask::SelectionOffset;
+    for (uint32_t d = 0; d < VisibilityMask::ProjectionCount; ++d) {
+        const auto dir = d < VisibilityMask::DirectionCount ? VisibilityMask::direction(d)
+                                                          : VisibilityMask::direction(d - firstView, 4);
+        maps.rasterize(d, range, polygons, dir);
+        if (d < firstView) continue;
         const uint32_t* owners = maps.idData(d);
         for (uint32_t p = 0; p < ProjectionMaps::PixelCount; ++p)
             if (owners[p] != UINT32_MAX) eligible[owners[p]] = 1;
@@ -169,14 +172,20 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
     std::vector<AreaEntry> distribution;
     for (uint32_t k = 0; k < lobeCount; ++k) {
         const uint32_t original = sourceLobes[k];
-        const uint32_t bits = VisibilityMask::lobeBits(k, lobeCount);
         const uint32_t begin = VisibilityMask::SampleCount * k / lobeCount;
-        const uint32_t desired = countbits(bits);
-        uint32_t front = 0;
+        const uint32_t desired = VisibilityMask::SampleCount * (k + 1) / lobeCount - begin;
+        uint64_t front = 0;
         for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
             if (dot(absdf.lobes[original].normal, maps.directions[d]) > 1e-5f)
-                front |= 1u << d;
-        stats.frontDirections += countbits(front);
+                front |= uint64_t(1) << d;
+        stats.frontDirections += std::popcount(front);
+        uint64_t selectionFront = front;
+        if constexpr (firstView != 0) {
+            selectionFront = 0;
+            for (uint32_t d = 0; d < VisibilityMask::SelectionCount; ++d)
+                if (dot(absdf.lobes[original].normal, maps.directions[firstView+d]) > 1e-5f)
+                    selectionFront |= uint64_t(1) << d;
+        }
 
         distribution.clear();
         double totalArea = 0;
@@ -192,7 +201,7 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
 
         Random random(seed ^ (0x85ebca6bu * (original + 1)));
         uint32_t accepted = 0;
-        for (uint32_t attempt = 0; totalArea > 0 && front && accepted < desired &&
+        for (uint32_t attempt = 0; totalArea > 0 && selectionFront && accepted < desired &&
              attempt < desired * AttemptsPerSample; ++attempt) {
             ++stats.candidates;
             const double target = random.next() * totalArea;
@@ -211,23 +220,36 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
             const float v = float(random.next());
             const float3 point = (1.0f - root) * polygon.vertices[0] +
                 root * (1.0f - v) * polygon.vertices[fan] + root * v * polygon.vertices[fan + 1];
-            uint32_t signature = 0;
+            uint64_t signature = 0;
             for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
-                if (visible(maps, d, polygons, center, point, entry->polygon)) signature |= 1u << d;
-            if (!(signature & front)) continue;
-            const uint32_t sampleBit = 1u << (begin + accepted++);
+                if (visible(maps, d, polygons, center, point, entry->polygon)) signature |= uint64_t(1) << d;
+            if constexpr (firstView != 0) {
+                bool accept = false;
+                for (uint32_t d = 0; d < VisibilityMask::SelectionCount && !accept; ++d)
+                    accept = (selectionFront & (uint64_t(1) << d)) && visible(maps, firstView+d, polygons, center, point, entry->polygon);
+                if (!accept) continue;
+            } else if (!(signature & front)) continue;
+            const uint32_t index = begin + accepted++;
+            const uint32_t sampleBit = 1u << (index % 32);
             for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
-                if (signature & (1u << d)) result.masks[d] |= sampleBit;
+                if (signature & (uint64_t(1) << d)) result.masks[(index / 32) * VisibilityMask::DirectionCount + d] |= sampleBit;
         }
         if (accepted == desired) {
             result.metadata |= 1u << (8 + k);
             stats.acceptedSamples += accepted;
         } else {
             ++stats.invalidLobes;
-            for (auto& mask : result.masks) mask &= ~bits;
         }
-        for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
-            if ((front & (1u << d)) && !(result.masks[d] & bits)) ++stats.unsupportedFrontDirections;
+        for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d) {
+            bool supported = false;
+            for (uint32_t w = 0; w < VisibilityMask::WordCount; ++w) {
+                uint32_t& mask = result.masks[w * VisibilityMask::DirectionCount + d];
+                const uint32_t bits = VisibilityMask::lobeBits(k, lobeCount, w);
+                if (accepted != desired) mask &= ~bits;
+                supported |= (mask & bits) != 0;
+            }
+            if ((front & (uint64_t(1) << d)) && !supported) ++stats.unsupportedFrontDirections;
+        }
     }
     return result;
 }

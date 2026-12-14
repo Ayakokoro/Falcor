@@ -64,6 +64,15 @@ enum class InternalVisibilityMode : uint32_t
 {
     Bitmask = 1,
     Off = 2,
+    ProjectedArea = 3,
+};
+
+struct ProjectedAreaVisibility {
+    OctahedralFunc visible, total;
+    float eval(const float3& wi) const {
+        const float denominator = total.eval(wi);
+        return denominator > 0.f ? std::clamp(visible.eval(wi) / denominator, 0.f, 1.f) : 1.f;
+    }
 };
 
 struct AnalysisOptions
@@ -139,7 +148,8 @@ struct AnalysisResult
 float3 evaluateBakedSurface(const VisibleMaterialFile::Data& visibleMaterial,
                            const VisibilityMask::Data* visibilityMask,
                            const float3& wi, const float3& wo,
-                           InternalVisibilityMode mode = InternalVisibilityMode::Bitmask);
+                           InternalVisibilityMode mode = InternalVisibilityMode::Bitmask,
+                           const ProjectedAreaVisibility* areas = nullptr);
 
 // Uniform surface-area sampling of a convex clipped polygon (two uniform variates).
 float3 samplePolygonSurface(const Polygon& polygon, const float2& u);

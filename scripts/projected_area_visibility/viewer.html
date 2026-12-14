@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>体素内可见性 · 方向光对照</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:28px 3%;max-width:1580px;color:#1a3049;background:#f4f7fa;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header{font-weight:600;font-size:13px;letter-spacing:.1em;color:#077167}h1{margin:.1em 0;font-size:30px}h2{font-size:20px;margin:26px 0 8px}p{margin:6px 0 12px;color:#46607a}
+select{padding:8px 12px;border:1px solid #c4d3de;border-radius:6px;font:inherit;background:white;color:#152d47;max-width:100%}
+nav{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:20px 0 10px}a{color:#046a62;text-underline-offset:3px}
+#panes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}figure{margin:0;min-width:0}img{width:100%;aspect-ratio:1;image-rendering:pixelated;display:block}
+figcaption,article,aside{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 0}figcaption{font-size:17px;font-weight:bold}figcaption a,article,aside{font-size:14px;font-weight:400}
+aside{justify-content:flex-start;gap:20px}section{overflow:auto;border-radius:8px;border:1px solid #dee5ec}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;background:white}
+td,th{padding:7px 12px;border-bottom:1px solid #e5ebf2}th{background:#e8eff6;color:#415871;font-size:14px}td:first-child,th:first-child{text-align:left}
+tbody tr{cursor:pointer}tbody tr:hover,tr.selected{background:#dff2ec}.pos{color:#046f61}.neg{color:#a3461b}footer{font-size:14px;margin-top:19px}
+@media(max-width:1000px){#panes{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:24px}}
+</style>
+<header>FALCOR　 /　 纯漫反射　 /　 1024 SPP</header>
+<h1>方向光下的体素内可见性</h1>
+<p id="summary"></p>
+<nav><select id="case" aria-label="场景、网格与光向"></select>
+<select id="ev" aria-label="预览曝光"><option value="">预览 0 EV</option><option value="-ev2">预览 +2 EV</option><option value="-ev4">预览 +4 EV</option></select>
+<a id="panel">打开四图对照</a> <a id="record">查看参数</a></nav>
+<div id="panes"></div>
+<p>图下显示相对 Mesh PT 的线性 RGB 均方根误差和全图平均亮度偏差。点击图片查看原尺寸，曝光只影响预览。</p>
+<h2>全部对照</h2>
+<section><table><thead><tr><th>场景与光向</th><th>关闭 RMSE</th><th>掩码 RMSE</th><th>面积比 RMSE</th><th>掩码相对关闭</th><th>面积比相对关闭</th><th>最低误差</th></tr></thead><tbody id="rows"></tbody></table></section>
+<aside><a href="overview.png">固定方向光</a><a href="side.png">低角度侧光</a><a href="back.png">侧逆光</a><a href="summary.csv">误差 CSV</a><a href="bakes.csv">烘焙时间与存储</a></aside>
+<footer>
+<p>每组沿用同一相机、网格和材质。白色方向光的 RGB 强度均为 π，环境光和自发光关闭。GI 使用 3 次反弹。单体场景另测方位角与仰角分别为 (85°, 18°) 和 (155°, 24°) 的光源。Arcade 使用平整海报版本。</p>
+<p>三种体素结果只改变内部可见性，均保留椭球、覆盖率与跨体素阴影。面积比按入射方向分别插值可见投影面积和总投影面积，再相除并限制在 [0, 1]。掩码在各个 lobe 内计算共同可见样本与出射可见样本的比值。</p>
+<p>误差变化相对关闭时的 RMSE 计算，负值表示改善。各项指标使用线性 EXR，CSV 中另附 0 EV 的 PNG 误差。Mesh PT 引用上一轮同设置的参考图，三种体素结果均在本轮重新渲染。</p>
+</footer>
+<script>
+const data=__DATA__;
+const el=k=>document.getElementById(k), labels={ref:"Mesh PT",off:"关闭",mask:"双向掩码",ratio:"投影面积比"};
+const title=r=>r.scene+" · "+r.size+"³ · "+r.mode+" · "+r.light, pct=x=>(x>0?"+":"")+x.toFixed(2)+"%";
+function show(i){
+  let r=data[i], ev=el("ev").value, dir=r.id+"/";
+  el("case").value=String(i);
+  el("panel").href=dir+"comparison"+ev+".png";
+  el("record").href=dir+"metrics.json";
+  el("panes").innerHTML=Object.entries(labels).map(([k,label])=>{
+    let pic=dir+k+ev+".png", desc=k=="ref"?"平均亮度 "+r.ref_y.toFixed(6):"RMSE "+r[k+"_rmse"].toFixed(6)+"　亮度 "+pct(r[k+"_bias_pct"]);
+    return '<figure><figcaption>'+label+'<a href="'+dir+k+'.exr">EXR</a></figcaption><a href="'+pic+'"><img alt="'+label+'" src="'+pic+'"></a><article>'+desc+'</article></figure>';
+  }).join("");
+  Array.from(el("rows").rows).forEach((tr,j)=>tr.classList.toggle("selected",j===i));
+}
+el("summary").textContent=data.length+" 组中，"+["off","mask","ratio"].map(k=>labels[k]+"在 "+data.filter(r=>r.best==k).length+" 组误差最低").join("，")+"。";
+data.forEach((r,i)=>{
+  el("case").add(new Option(title(r),i));
+  let tr=el("rows").insertRow();
+  tr.insertCell().textContent=title(r);
+  for(let k of ["off","mask","ratio"])tr.insertCell().textContent=r[k+"_rmse"].toFixed(6);
+  for(let n of [r.mask_vs_off_pct,r.ratio_vs_off_pct]){
+    let cell=tr.insertCell();cell.textContent=pct(n);cell.className=n<0?"pos":"neg";
+  }
+  tr.insertCell().textContent=labels[r.best];
+  tr.onclick=()=>{show(i);window.scrollTo(0,0)};
+});
+el("case").onchange=el("ev").onchange=()=>show(Number(el("case").value));
+show(data.findIndex(r=>r.id=="greasewood-64/project"));
+</script>
+</html>

@@ -3,6 +3,7 @@
 #include "VoxelizationMetadata.h"
 #include "VisibleShading.slang"
 #include "../../../LargeSceneVoxelization/VisibleMaterialFile.h"
+#include "../../../LargeSceneVoxelization/ProjectedAreaFile.h"
 #include "RenderGraph/RenderPassStandardFlags.h"
 #include "Utils/Math/FalcorMath.h"
 #include <algorithm>
@@ -120,7 +121,8 @@ PackedVisibleLobe convertVisibleLobe(const VisibleMaterialFile::Lobe& source)
 static_assert(VISIBLE_LOBE_COUNT == VisibleMaterialFile::LobeCount);
 static_assert(sizeof(VisibleMaterialRecord) == 140 && sizeof(PackedVisibleLobe) == 76);
 static_assert(sizeof(VoxelSelection) == 48);
-static_assert(sizeof(VisibilityMask::Data) == 17 * sizeof(uint32_t));
+static_assert(sizeof(VisibilityMask::Data) == kVisibilityMaskWordsPerRecord * sizeof(uint32_t));
+static_assert(kVisibilityMaskResolution == VisibilityMask::Resolution && kVisibilityMaskSampleCount == VisibilityMask::SampleCount);
 } // namespace
 
 RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
@@ -190,8 +192,8 @@ RayMarchingPass::RayMarchingPass(ref<Device> pDevice, const Properties& props)
     mOutputResolution = outputSizeForPreset(mSelectedResolution);
     FALCOR_CHECK(mReflectionLodMode <= kMaterialRayCone, "reflectionLodMode must be 0 (inherit hit LOD) or 1 (material ray cone).");
     FALCOR_CHECK(std::isfinite(mMaterialSpreadScale) && mMaterialSpreadScale >= 0.f, "materialSpreadScale must be finite and nonnegative.");
-    FALCOR_CHECK(mInternalVisibilityMode == 1 || mInternalVisibilityMode == 2,
-        "internalVisibilityMode must be 1 (Bitmask) or 2 (Off).");
+    FALCOR_CHECK(mInternalVisibilityMode >= 1 && mInternalVisibilityMode <= 3,
+        "internalVisibilityMode must be 1 (Bitmask), 2 (Off) or 3 (Projected area ratio).");
     FALCOR_CHECK(mDrawMode != 5 && mDrawMode <= static_cast<uint32_t>(ABSDFDrawMode::LODLevel),
         "Unsupported drawMode. Total projected area (5) has been retired.");
     FALCOR_CHECK(mTransmissionRouletteStart >= 1 && mTransmissionRouletteStart <= 1024, "transmissionRouletteStart must be in [1, 1024].");
@@ -218,6 +220,7 @@ Properties RayMarchingPass::getProperties() const
     props["showEnvironmentBackground"] = mRenderBackGround;
     props["outputVoxelFootprint"] = mOutputVoxelFootprint;
     props["lambertDiffuse"] = mLambertDiffuse;
+    props["internalVisibilityMode"] = mInternalVisibilityMode;
     props["backgroundColor"] = mClearColor;
     return props;
 }
@@ -227,11 +230,17 @@ void RayMarchingPass::setProperties(const Properties& props)
     const bool showEnvironment = props.get("showEnvironmentBackground", mRenderBackGround);
     const bool footprint = props.get("outputVoxelFootprint", mOutputVoxelFootprint);
     const bool lambert = props.get("lambertDiffuse", mLambertDiffuse);
+    const uint32_t visibility = props.get("internalVisibilityMode", mInternalVisibilityMode);
+    FALCOR_CHECK(visibility >= 1 && visibility <= 3, "Expected internalVisibilityMode 1, 2 or 3.");
+    FALCOR_CHECK(visibility != 3 || mGBuffers.empty() || mProjectedAreasAvailable,
+        "Projected area ratio requires a .vpa for every grid. Bake with --projected-area-visibility.");
     const float3 color = props.get("backgroundColor", mClearColor);
     FALCOR_CHECK(all(isfinite(color)) && all(color >= float3(0.f)), "backgroundColor must contain three finite, nonnegative linear RGB values.");
     mOptionsChanged |= showEnvironment != mRenderBackGround || any(color != mClearColor);
     mOptionsChanged |= footprint != mOutputVoxelFootprint;
     mOptionsChanged |= lambert != mLambertDiffuse;
+    mOptionsChanged |= visibility != mInternalVisibilityMode;
+    mInternalVisibilityMode = visibility;
     mLambertDiffuse = lambert;
     mOutputVoxelFootprint = footprint;
     mRenderBackGround = showEnvironment;
@@ -325,6 +334,11 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
         maskReader = std::make_unique<VisibilityMaskFile::Reader>(maskPath, visibleRecords, fingerprint);
     }
 
+    static_assert(sizeof(ProjectionAreaFunc) == sizeof(ProjectedAreaFile::Record));
+    std::unique_ptr<ProjectedAreaFile::Reader> areaReader;
+    const auto areaPath = binaryPath.string() + ".vpa";
+    if (std::filesystem::is_regular_file(areaPath))
+        areaReader = std::make_unique<ProjectedAreaFile::Reader>(areaPath, visibleRecords, fingerprint);
     const auto payloadRuns = remapPayloads(octreeNodes, compact, fileRecords, firstStoredNode, firstActiveNode);
     uint32_t totalVoxels = 0;
     for (const auto& run : payloadRuns) totalVoxels += run.count;
@@ -395,6 +409,7 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
     std::vector<ref<Buffer>> lobeBuffers(splitCount);
     std::vector<ref<Buffer>> pBuffers(splitCount);
     std::vector<ref<Buffer>> maskBuffers(splitCount);
+    std::vector<ref<Buffer>> areaBuffers(splitCount);
 
     size_t runIndex = 0;
     uint32_t usedInRun = 0;
@@ -406,6 +421,7 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
         std::vector<PackedVisibleLobe> lobeChunk;
         std::vector<Ellipsoid> pChunk(allocated);
         std::vector<VisibilityMask::Data> maskChunk(maskReader ? allocated : 0);
+        std::vector<ProjectedAreaFile::Record> areaChunk(areaReader ? allocated : 1u);
         // Sidecars in a compact bake start at the first visible LOD, which
         // may be finer than the first geometry LOD for approximate bakes.
         const uint32_t visibleBase = compact ? firstActiveNode - firstStoredNode : 0;
@@ -419,6 +435,7 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
             size_t readOffset = payloadOffset + size_t(disk) * fileStride;
             readFileRange(f, readOffset, rawGeometry.size(), rawGeometry.data(), fileSize);
             const auto materials = materialReader.readPacked(disk - visibleBase, count);
+            if (areaReader) areaReader->read(disk - visibleBase, count, areaChunk.data() + dst);
             const auto firstLobe = static_cast<uint32_t>(lobeChunk.size());
             for (const auto& source : materials.lobes)
                 lobeChunk.push_back(convertVisibleLobe(source));
@@ -442,6 +459,8 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
             usedInRun += count;
             if (usedInRun == run.count) { ++runIndex; usedInRun = 0; }
         }
+        areaBuffers[b] = mpDevice->createStructuredBuffer(sizeof(ProjectedAreaFile::Record), uint32_t(areaChunk.size()),
+            ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, areaChunk.data());
         // Keep an explicit zero record bound when no mask was baked.
         maskBuffers[b] = mpDevice->createStructuredBuffer(sizeof(uint32_t),
             (maskReader ? allocated : 1u) * VisibilityMask::WordsPerRecord,
@@ -487,6 +506,8 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
     asset.producer = std::move(metadata.producer);
     asset.availableLODs = visibleLODs;
     asset.hasMasks = maskReader != nullptr;
+    asset.hasProjectedAreas = areaReader != nullptr;
+    asset.projectedAreas = std::move(areaBuffers);
     asset.materials = std::move(gBuffers);
     asset.lobes = std::move(lobeBuffers);
     asset.ellipsoids = std::move(pBuffers);
@@ -520,10 +541,11 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     if (!instanced) context->submit(true);
 
     // Upload and validate the entire selection before replacing any resident resources.
-    std::vector<ref<Buffer>> materials, lobes, ellipsoids, masks;
+    std::vector<ref<Buffer>> materials, lobes, ellipsoids, masks, projectedAreas;
     std::vector<uint32_t> splitEnds;
     uint32_t maxLod = 0;
     bool anyMasks = false;
+    bool allProjectedAreas = true;
     for (const auto& asset : assets)
     {
         const uint32_t base = splitEnds.empty() ? 0 : splitEnds.back();
@@ -533,9 +555,16 @@ void RayMarchingPass::loadSelection(RenderContext* context)
         lobes.insert(lobes.end(), asset.lobes.begin(), asset.lobes.end());
         ellipsoids.insert(ellipsoids.end(), asset.ellipsoids.begin(), asset.ellipsoids.end());
         masks.insert(masks.end(), asset.masks.begin(), asset.masks.end());
+        projectedAreas.insert(projectedAreas.end(), asset.projectedAreas.begin(), asset.projectedAreas.end());
+        allProjectedAreas &= asset.hasProjectedAreas;
         anyMasks |= asset.hasMasks;
         maxLod = std::max(maxLod, asset.availableLODs);
     }
+    FALCOR_CHECK(allProjectedAreas || mInternalVisibilityMode != 3 || !mGBuffers.empty(),
+        "Projected area ratio requires a .vpa for every grid. Bake with --projected-area-visibility.");
+    if (!allProjectedAreas && mInternalVisibilityMode == 3) mInternalVisibilityMode = anyMasks ? 1u : 2u;
+    mProjectedAreasAvailable = allProjectedAreas;
+    mProjectedAreaBuffers = std::move(projectedAreas);
     const auto& first = assets.front();
     gridData = first.grid;
     if (!instanced) VoxelizationBase::GlobalGridData = gridData;
@@ -562,7 +591,8 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     mCoastAlbedo = manifest.coastAlbedo;
     mOceanEnabled = true;
     mExtensionStatus = instanced ? fmt::format("Loaded {} voxel prototypes and {} instances.", assets.size(), manifest.instances.size())
-                                : (anyMasks ? "Visible material + paired masks" : "Visible material; no masks (Q=1)");
+                                : (anyMasks ? "Visible material + paired masks" : "Visible material");
+    if (allProjectedAreas) mExtensionStatus += " + projected areas";
     std::cout << mExtensionStatus << std::endl;
     if (mpOcean)
         std::cout << "Ocean mesh: " << mpOcean->triangleCount << " triangles, eta=" << mOceanIor << std::endl;
@@ -630,6 +660,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             resources.coverageBlend = mCoverageBlend;
             resources.transmittanceThreshold = mTransmittanceThreshold100 / 100.f;
             resources.masks = mVisibilityMaskBuffers[buffer];
+            resources.projectedAreas = mProjectedAreaBuffers[buffer];
             mpInspector->execute(pRenderContext, mpScene, pOutputColor, gridData.gridMin, gridData.voxelSize, resources);
         }
         return; // Locked selection: no picking or per-frame CPU readback is needed.
@@ -679,6 +710,8 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
 
         mpFullScreenPass->addDefine("CHECK_ELLIPSOID", mCheckEllipsoid ? "1" : "0");
         mpFullScreenPass->addDefine("CHECK_VISIBILITY", mCheckVisibility ? "1" : "0");
+        mpFullScreenPass->addDefine("LSV_MASK_SAMPLES", std::to_string(VisibilityMask::SampleCount));
+        mpFullScreenPass->addDefine("LSV_MASK_RESOLUTION", std::to_string(VisibilityMask::Resolution));
         mpFullScreenPass->addDefine("CHECK_COVERAGE", mCheckCoverage ? "1" : "0");
         mpFullScreenPass->addDefine("DEBUG", mDebug ? "1" : "0");
         mpFullScreenPass->addDefine("MAX_BOUNCE", std::to_string(mMaxBounce));
@@ -719,6 +752,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             var["lobeBuffer"][i] = mLobeBuffers[i];
             var["pBuffer"][i] = mPBuffers[i];
             var["visibilityMaskBuffer"][i] = mVisibilityMaskBuffers[i];
+            var["totalProjectedAreaBuffer"][i] = mProjectedAreaBuffers[i];
         }
         var["selectedVoxel"] = mSelectedVoxel;
         auto cb = var["CB"];
@@ -945,6 +979,7 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
     if (!mGBuffers.empty())
     {
         Gui::DropdownList modes = {{1, "Bitmask"}, {2, "Off"}};
+        if (mProjectedAreasAvailable) modes.push_back({3, "Projected area ratio"});
         if (widget.dropdown("Internal visibility", modes, mInternalVisibilityMode)) mOptionsChanged = true;
         std::string maxTransmissionText = std::to_string(mMaxTransmission);
         if (widget.textbox("Max null transmissions", maxTransmissionText))

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双向可见性 · 方向分辨率</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:28px 3%;max-width:1620px;color:#172d40;background:#f6f8fa;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header{font-size:13px;letter-spacing:.09em;color:#057567;font-weight:600}h1{margin:.12em 0;font-size:30px}h2{font-size:20px;margin:23px 0 6px}p{margin:6px 0 10px;color:#455d72}
+select{padding:8px;border:1px solid #c7d4df;border-radius:6px;font:inherit;background:white;color:inherit;max-width:100%}
+nav,aside{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin:16px 0 8px}a{color:#00695d;text-underline-offset:3px}
+#panes,#diff{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+figure{margin:0;min-width:0}img{width:100%;aspect-ratio:1;image-rendering:pixelated;display:block}
+figcaption,article{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;padding:5px 0}figcaption{font-size:17px;font-weight:600}figcaption a,article,aside,footer{font-size:14px;font-weight:400}
+section{overflow:auto;border-radius:8px;border:1px solid #dae5eb}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;background:white}
+td,th{padding:7px 11px;border-bottom:1px solid #e5ebf2}th{background:#e8eff6;color:#415871;font-size:14px}td:first-child,th:first-child{text-align:left}
+#rows tr{cursor:pointer}#rows tr:hover,tr.selected{background:#dbf3ec}.pos{color:#006f61}.neg{color:#b04222}footer{margin-top:19px}
+#finding{padding:10px 14px;border-left:3px solid #0a8275;background:#e5f2f1;color:#15534e}
+@media(max-width:1000px){#panes,#diff{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:24px}}
+</style>
+<header>FALCOR　 /　 方向光　 /　 纯漫反射　 /　 1024 SPP</header>
+<h1>把双向可见性掩码从 16 个方向增加到 64 个方向</h1>
+<p id="summary"></p>
+<nav>
+<select id="case" aria-label="场景和光向"></select>
+<select id="mode" aria-label="比较方式">
+<option value="main">主对照 · 每体素 32 样本</option>
+<option value="budget">等存储 · 每条记录 260 字节</option>
+<option value="select">消融 · 固定筛选规则</option>
+</select>
+<select id="ev" aria-label="预览曝光"><option value="">预览 0 EV</option><option value="-ev2">预览 +2 EV</option><option value="-ev4">预览 +4 EV</option></select>
+<a id="panel">六图对照</a><a id="record">参数</a><a href="summary.csv">误差 CSV</a><a href="bakes.csv">网格 CSV</a>
+</nav>
+<div id="panes"></div>
+<p id="finding"></p>
+<p>每张图下为线性 RGB 全图 RMSE。百分比相对 4×4 方向、32 个表面样本计算。曝光仅用于预览，EXR 为原始线性数据。</p>
+<h2>区分方向分辨率和表面选点的影响</h2>
+<p>原筛选用 4×4 的方向判断哪些面片和采样点能入选，再对入选点计算 8×8 掩码。常规 8×8 用 64 个方向同时做筛选和掩码计算。两者采用同一渲染插件。</p>
+<div id="diff"></div>
+<p id="note"></p>
+<h2>全部光照条件</h2>
+<p>点击一行切换预览。最后三列分别比较常规 8×8 与标准 4×4、等存储的 4×4 和关闭掩码。负值表示 8×8 更接近 Mesh PT。</p>
+<section><table><thead><tr><th>场景与光向</th><th>关闭掩码</th><th>4×4 · 32</th><th>8×8 · 32</th><th>8×8 原筛选</th><th>4×4 · 128</th><th>相对标准</th><th>相对等存储</th><th>相对关闭</th></tr></thead><tbody id="rows"></tbody></table></section>
+<h2>每体素 32 样本的烘焙成本</h2>
+<p>每格依次为 4×4 和常规 8×8。未填满指 lobe 在规定尝试次数内收集的有效样本不足，查询这类 lobe 会回退到可见性 1。</p>
+<section><table><thead><tr><th>网格</th><th>体素记录</th><th>未填满的 lobe</th><th>掩码 (MiB)</th><th>整套网格 (MiB)</th><th>烘焙 (s)</th></tr></thead><tbody id="cost"></tbody></table></section>
+<footer>
+<p>单层网格，图像边长与网格档位一致。相同相机及白色方向光，RGB 强度均为 π，黑色背景，关闭环境光、自发光和高光，保留椭球、覆盖率和跨体素阴影。Arcade 使用平整海报模型，GI 为 3 次反弹。点开任一组的参数可查看相机和光向。</p>
+<p>Mesh PT 和 4×4 的 128 样本图引用上一轮同设置结果。其他各档重新烘焙、渲染，均核验关闭掩码的图。固定一个随机种子。整套网格包括 .bin、.vmat 和 .vbm，时间为单次进程墙钟时间，含载入和写盘。</p>
+<a href="../Falcor-mask-sampling/index.html">查看固定 4×4 方向、改变表面样本数的实验</a>
+</footer>
+<script>
+const data=__DATA__, grids=__GRIDS__;
+const el=k=>document.getElementById(k), labels={ref:"Mesh PT",off:"关闭掩码",coarse:"4×4 · 32 样本",fine:"8×8 · 32 样本",paired:"8×8 · 原筛选",dense:"4×4 · 128 样本"};
+const title=r=>r.scene+" · "+r.size+"³ · "+r.mode+" · "+r.light, pct=x=>(x>0?"+":"")+x.toFixed(3)+"%";
+const median=key=>data.map(r=>r[key]).sort((a,b)=>a-b)[Math.floor(data.length/2)];
+const wins=k=>data.filter(r=>r[k]<0).length;
+const modes={main:["ref","off","coarse","fine"],budget:["ref","coarse","dense","fine"],select:["ref","coarse","paired","fine"]};
+function show(i){
+  let r=data[i], ev=el("ev").value, dir=r.id+"/", mode=el("mode").value||"main";
+  el("case").value=String(i);
+  el("panel").href=dir+"comparison"+ev+".png";
+  el("record").href=dir+"metrics.json";
+  const pic=(name,src)=>'<a href="'+src+'"><img alt="'+name+'" src="'+src+'"></a>';
+  el("panes").innerHTML=modes[mode].map(k=>{
+    let sub=k=="ref"?"平均亮度 "+r.ref_y.toFixed(7):"RMSE "+r[k+"_rmse"].toFixed(7);
+    let v=r[k+"_vs_coarse_pct"];
+    if(v)sub+='<span class="'+(v<0?'pos':'neg')+'">'+pct(v)+'</span>';
+    return '<figure><figcaption>'+labels[k]+'<a href="'+dir+k+'.exr">EXR</a></figcaption>'+pic(labels[k],dir+k+ev+".png")+'<article>'+sub+'</article></figure>';
+  }).join("");
+  el("finding").textContent=({
+    main:"常规 8×8 相对 4×4 的误差变化为 "+pct(r.fine_vs_coarse_pct)+"，相对关闭掩码为 "+pct(r.fine_vs_off_pct)+"。",
+    budget:"相同的 260 字节分配给 64 个方向和 32 个表面样本，较 16 个方向和 128 个表面样本的误差变化为 "+pct(r.fine_vs_dense_pct)+"。",
+    select:"保留原筛选时，增加方向使误差变化 "+pct(r.paired_vs_coarse_pct)+"。在此基础上改用 64 方向筛选，误差再变化 "+pct(r.fine_vs_paired_pct)+"。"
+  })[mode];
+  el("diff").innerHTML=[["total","4×4 → 8×8",r.delta_total_rmse],["angular","4×4 → 8×8 原筛选",r.delta_angular_rmse],["selection","原筛选 → 常规 8×8",r.delta_selection_rmse],["gain","4×4 → 8×8 相对 PT",0]].map(([k,label,value])=>
+    '<figure><figcaption>'+label+'</figcaption>'+pic(label,dir+k+".png")+'<article>'+(k!="gain"?"两图 RMSE "+value.toFixed(7):'<span class="pos">青绿更接近</span><span class="neg">橙红更偏离</span>')+'</article></figure>'
+  ).join("");
+  el("note").textContent="前三图为逐像素 RGB 均方根差，第四图为逐像素对 PT 的误差降低量。四图使用同一线性刻度，截断上限 "+r.map_limit.toPrecision(4)+" 为第一图在有光像素中的第 99 百分位。";
+  Array.from(el("rows").rows).forEach((tr,j)=>tr.classList.toggle("selected",j===i));
+}
+el("summary").textContent=data.length+" 组中，8×8 有 "+wins("fine_vs_coarse_pct")+" 组优于 4×4，RMSE 变化中位数为 "+pct(median("fine_vs_coarse_pct"))+"。相同存储预算下，8×8 有 "+wins("fine_vs_dense_pct")+" 组优于 4×4 的 128 样本方案。";
+data.forEach((r,i)=>{
+  el("case").add(new Option(title(r),i));
+  let tr=el("rows").insertRow();
+  tr.insertCell().textContent=title(r);
+  for(let k of ["off","coarse","fine","paired","dense"])tr.insertCell().textContent=r[k+"_rmse"].toFixed(7);
+  for(let n of [r.fine_vs_coarse_pct,r.fine_vs_dense_pct,r.fine_vs_off_pct]){
+    let cell=tr.insertCell();cell.textContent=pct(n);cell.className=n<0?"pos":"neg";
+  }
+  tr.onclick=()=>{show(i);window.scrollTo(0,0)};
+});
+for(let g of [...grids,Object.fromEntries(Object.keys(grids[0]).map(k=>[k,k=="grid"?"all":grids.reduce((a,g)=>a+g[k],0)]))]){
+  let tr=el("cost").insertRow(), r=data.find(r=>r.id==g.grid+"/project");
+  tr.insertCell().textContent=r?r.scene+" · "+r.size+"³":"合计";
+  tr.insertCell().textContent=g.records.toLocaleString();
+  for(let [k,d,f] of [["invalid",1,0],["mask_bytes",1048576,2],["total_bytes",1048576,2],["seconds",1,2]])
+    tr.insertCell().textContent=["coarse","fine"].map(n=>(g[n+"_"+k]/d).toFixed(f)).join(" / ");
+}
+el("case").onchange=el("ev").onchange=el("mode").onchange=()=>show(Number(el("case").value));
+show(data.findIndex(r=>r.id=="reef-256/project"));
+</script>
+</html>

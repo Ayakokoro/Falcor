@@ -1,4 +1,5 @@
 #include "VoxelInspector.h"
+#include "../../../LargeSceneVoxelization/VisibilityMaskFormat.h"
 #include <algorithm>
 #include <cmath>
 
@@ -122,6 +123,8 @@ void VoxelInspector::execute(RenderContext* context, const ref<Scene>& scene, co
         auto defines = scene->getSceneDefines();
         defines.add("CHECK_COVERAGE", "1");
         defines.add("CHECK_VISIBILITY", "1");
+        defines.add("LSV_MASK_SAMPLES", std::to_string(VisibilityMask::SampleCount));
+        defines.add("LSV_MASK_RESOLUTION", std::to_string(VisibilityMask::Resolution));
         mpRender = FullScreenPass::create(mpDevice, desc, defines);
     }
     if (!mpFbo) mpFbo = Fbo::create(mpDevice);
@@ -135,6 +138,7 @@ void VoxelInspector::execute(RenderContext* context, const ref<Scene>& scene, co
     var["inspectorLobes"] = resources.lobes;
     var["inspectorPrimitive"] = resources.primitive;
     var["inspectorMasks"] = resources.masks;
+    var["inspectorTotalAreas"] = resources.projectedAreas;
     var["clippedTriangles"] = mpTriangles;
     var["clipStats"] = mpStats;
     auto cb = var["CB"];

@@ -70,6 +70,27 @@ struct Random {
     }
 };
 
+void testTotalProjection() {
+    Polygon p{};
+    p.count = 4;
+    p.vertices[0] = float3(1024.f, 511.f, 16.f);
+    p.vertices[1] = p.vertices[0] + float3(0.25f, 0, 0);
+    p.vertices[2] = p.vertices[0] + float3(0.25f, 0.5f, 0);
+    p.vertices[3] = p.vertices[0] + float3(0, 0.5f, 0);
+    auto reversed = p;
+    std::swap(reversed.vertices[1], reversed.vertices[3]);
+    const auto empty = totalProjectedArea({});
+    const auto one = totalProjectedArea({p});
+    const auto two = totalProjectedArea({p, reversed});
+    for (uint32_t i = 0; i < OCTA_COUNT; ++i) {
+        float expected = 0;
+        for (uint32_t j = 0; j < OCTA_SAMPLES_PER_TEXEL; ++j)
+            expected += 0.125f * std::abs(octahedralProjectionDirections()[i * OCTA_SAMPLES_PER_TEXEL + j].direction.z) / OCTA_SAMPLES_PER_TEXEL;
+        require(empty.coefficients[i] == 0 && std::abs(one.coefficients[i] - expected) < 1e-6f, "Flat sheet projection");
+        require(std::abs(two.coefficients[i] - 2 * expected) < 1e-6f, "Total area must count hidden and reversed sheets");
+    }
+}
+
 void testSamples() {
     const auto& directions = octahedralProjectionDirections();
     for (uint32_t index = 0; index < OCTA_COUNT; ++index)
@@ -295,6 +316,7 @@ int main(int argc, char** argv) {
             compareProjections(readCases(argv[2]), 1024, true);
         } else {
             testIntersection();
+            testTotalProjection();
             testSamples();
             const auto cases = syntheticCases();
             for (uint32_t count : {1u, 31u, 1024u}) compareProjections(cases, count, false);

@@ -68,7 +68,7 @@ void printUsage()
         << "  --threads <N>             Map worker threads; 0 = auto\n"
         << "  --no-visibility-bitmask   Skip baking the per-lobe visibility masks\n"
         << "  --mirror-normal-spread    Fit mirror widths from visible point normals\n"
-        << "  --internal-visibility bitmask|off (default bitmask)\n"
+        << "  --internal-visibility bitmask|off|projected-area (default bitmask)\n"
         << "  --dump-polygons           Write every clipped polygon to polygons.txt\n"
         << "  --out <path>              Output directory (default ./voxel_debug)\n"
         << "  --help                    Show this help\n";
@@ -186,6 +186,8 @@ Arguments parseArguments(int argc, char* argv[])
             const std::string mode = nextValue(i, argc, argv, "--internal-visibility");
             if (mode == "bitmask")
                 args.analysis.internalVisibilityMode = VoxelizationCore::InternalVisibilityMode::Bitmask;
+            else if (mode == "projected-area")
+                args.analysis.internalVisibilityMode = VoxelizationCore::InternalVisibilityMode::ProjectedArea;
             else if (mode == "off")
                 args.analysis.internalVisibilityMode = VoxelizationCore::InternalVisibilityMode::Off;
             else
@@ -384,7 +386,8 @@ void writeSummary(const fs::path& outputDir,
     out << "samplesPerPolygon=" << options.samplesPerPolygon << '\n';
     out << "inputMaterialWorkflow=" << (useSpecGlossMaterials ? "SpecGloss" : "MetalRough") << '\n';
     out << "materialModel=visible8\n";
-    const char* visibilityMode = options.visibilityBitmask && options.internalVisibilityMode == VoxelizationCore::InternalVisibilityMode::Bitmask
+    const char* visibilityMode = options.internalVisibilityMode == VoxelizationCore::InternalVisibilityMode::ProjectedArea
+        ? "projected-area" : options.visibilityBitmask && options.internalVisibilityMode == VoxelizationCore::InternalVisibilityMode::Bitmask
         ? "bitmask" : "off";
     out << "internalVisibility=" << visibilityMode << '\n';
     out << "visibilityMaskBaked=" << options.visibilityBitmask << '\n';
@@ -408,7 +411,9 @@ void writeSummary(const fs::path& outputDir,
     }
     if (options.visibilityBitmask) {
         out << "mask.metadata=" << result.visibilityMask.metadata << '\n';
-        for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
+        out << "mask.samples=" << VisibilityMask::SampleCount << '\n';
+        out << "mask.resolution=" << VisibilityMask::Resolution << '\n';
+        for (uint32_t d = 0; d < result.visibilityMask.masks.size(); ++d)
             out << "mask[" << d << "]=" << result.visibilityMask.masks[d] << '\n';
     }
 }

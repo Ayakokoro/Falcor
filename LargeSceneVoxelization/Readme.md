@@ -84,7 +84,7 @@ Slang 裁剪在磁盘模式下使用相同的 64 KiB 缓冲器写出 GPU 回读�
 
 - 可见材质写入 `.bin.vmat`。GPU 对最多八个材质主方向做深度光栅化，按像素最近的多边形累加可见法线、颜色和粗糙度，再拟合方向权重。
 - `--mirror-normal-spread` 可在烘焙器和 Inspector 中单独启用理想镜面展宽。对可见样本的原始粗糙度均为零的方向瓣，CPU 在 64×64 深度投影的命中点插值源着色法线，有法线贴图时按命中点 UV 取样。对同一切平面内的斜率中心化，取平均半径乘以 2/π，得到各向同性 GGX 的有效 α。常量法线和小于渲染器原有宽度下限的结果沿用原粗糙度。CPU 与 Slang 后端共用这项可选统计。
-- 默认生成与材质配对的 `.bin.vbm`，`--no-visibility-bitmask` 可省去掩码。GPU 复用深度缓冲，按 16 个固定方向筛选可见面、采样表面并生成方向掩码。该内核使用双精度浮点进行面积分布采样。设备缺少双精度支持时，CPU 烘焙这两个配对文件，GPU 继续计算两张投影表。CPU 和 GPU 遵循相同的种子和样本顺序。边界像素或深度几乎相同的表面可能选中不同的多边形，影响个别材质方向或掩码位。
+- 默认生成与材质配对的 `.bin.vbm`，`--no-visibility-bitmask` 可省去掩码。GPU 复用深度缓冲，默认按 16 个固定方向筛选可见面、采样表面并生成方向掩码。该内核使用双精度浮点进行面积分布采样。设备缺少双精度支持时，CPU 烘焙这两个配对文件，GPU 继续计算两张投影表。CPU 和 GPU 遵循相同的种子和样本顺序。边界像素或深度几乎相同的表面可能选中不同的多边形，影响个别材质方向或掩码位。
 
 工作线程读入节点时就地打包。所有线程共用一套 GPU 缓冲区，每批最多容纳 1024 个节点和 16384 个裁剪后的多边形。可见材质和掩码每次只保留 16 个节点的深度和面编号，共用 8 MiB 临时缓冲，整批只读回最终记录及采样统计。单节点超过多边形批容量时，该节点请求的所有输出由 CPU 完整计算。`--max-polygons-per-node` 独立控制裁剪阶段的数量上限。每个请求的层都基于自身裁剪几何拟合材质与掩码。日志中的 `[Slang]` 显示实际处理的材质、掩码节点数，以及批数和 CPU 回退数。
 
@@ -158,7 +158,11 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\Release\LargeSceneVoxelization.exe "..\Scene\Metropolis\Metropolis.fbx" -o "..\resource\Metropolis_visible_lod2.bin" -r 1024 -s 1024 --lod-levels 2
 ```
 
-Renderer 中选择文件并按 **Read** 加载材质和配对掩码，选择 **Draw Mode → Default** 查看材质着色。**Internal visibility** 提供 `Bitmask` 和 `Off`。
+Renderer 中选择文件并按 **Read** 加载材质和配对掩码，选择 **Draw Mode → Default** 查看材质着色。**Internal visibility** 提供 `Bitmask`（1）、`Off`（2），以及烘焙了总投影面积时的 `Projected area ratio`（3）。脚本属性为 `internalVisibilityMode`。实例场景需要每个原型都有配套面积表才能切换到模式 3。
+
+加上 `--projected-area-visibility` 可写出 `.bin.vpa`。文件头占 32 字节，包含几何文件长度和指纹。每个已烘焙节点按紧凑载荷顺序存储一张 4×4 的 float32 总投影面积表，占 64 字节。总面积在 CPU 上由裁剪后的面片直接求和，与可见面积共用每个方向格内的 4 个采样方向。双面几何按 `area * abs(dot(n, wi))` 计算。GPU 先按局部入射方向分别插值两张面积表，再计算 `saturate(visible / total)`，分母为零时取 1。椭球覆盖率和跨体素阴影保持原计算方式。
+
+只需面积比时可同时指定 `--no-visibility-bitmask` 省去 `.bin.vbm`。需要在同一网格比较全部三种模式时保留默认掩码。没有指定 `--projected-area-visibility` 的烘焙不会写出面积表。
 选择 `Bitmask` 时，渲染器在 4×4 八面体方向图上为入射和出射方向各取四个相邻掩码，跨接缝连续插值。每个 lobe 的可见性等于加权的共同可见样本数除以加权的出射可见样本数。两个方向重合且有可见样本时，结果为 1。已有的 `.bin.vbm` 可直接使用。
 启用 `Off` 或未烘焙掩码时使用 `Q=1`。错配或损坏的文件会报告加载错误。`InternalVisibility` 绘制模式显示指定入射方向与 lobe 的 Q，洋红色表示该方向缺少有效样本。
 
@@ -196,7 +200,7 @@ createPass("RayMarchingPass", {
 可用 `transmissionRouletteStart` 调整触发次数（1 到 1024），用 `transmissionRouletteSurvival` 调整存活概率（0.01 到 1）。存活率为 1 时与关闭轮盘赌等效。零次反射模式也支持直穿轮盘赌。
 **Max null transmissions** 仍限制整条路径的直穿总数。触发次数超过该上限时，路径会先到达上限。
 
-Inspector 读取保留的裁剪多边形，调用与烘焙器相同的 `analyzeNode()` 生成 8-lobe 材质、两张面积表和掩码。使用过 `--spec-gloss` 的场景，在 Inspector 中也应指定相同参数。默认的 `--internal-visibility bitmask` 逐 lobe 应用与渲染器相同的连续双向可见性；`--internal-visibility off` 给出 `Q=1` 的材质消融结果。`--no-visibility-bitmask` 省去掩码烘焙，且同样使用 `Q=1`。`summary.txt` 记录当前设置、材质参数和已烘焙的掩码。
+Inspector 读取保留的裁剪多边形，调用与烘焙器相同的 `analyzeNode()` 生成 8-lobe 材质和投影表。使用过 `--spec-gloss` 的场景，在 Inspector 中也应指定相同参数。默认的 `--internal-visibility bitmask` 逐 lobe 应用连续双向可见性，缺少掩码时取 1。`--internal-visibility off` 给出 `Q=1` 的材质消融结果。`--internal-visibility projected-area` 从节点裁剪几何重算面积比，允许同时使用 `--no-visibility-bitmask`。`summary.txt` 记录当前设置、材质参数和已烘焙的掩码。
 对比不同版本时可分别指定 `--out`。Inspector 只覆盖本次所选模式的输出文件，同目录中其他实验的图会保留。
 
 `splitting_error.csv` 的 `r` 为逐点材质及局部遮挡的联合积分参考值，`g` 为所选烘焙材质和内部可见性的实际求值，
@@ -216,7 +220,7 @@ coverage blend 和 transmittance threshold，并共用材质求值函数。取�
 - 新烘焙默认写出 VMT2，无需额外参数。`.vmat` 的 80 字节头部后是每节点 12 字节的目录项，依次保存首个 lobe 的全局索引、原始 8 个方向槽位的占用位和面积。目录后按节点顺序写入有效 lobe，同一节点内按槽位从小到大排列。每个有效 lobe 占 44 字节，权重大于零且法线非零。零 lobe 的节点仍保留目录项和面积。
 - 含 `N` 个烘焙节点、`L` 个有效 lobe 的 `.vmat` 共占 `80 + 12N + 44L` 字节。每个节点有 2 个有效 lobe 时占 100 字节，8 个槽位全有效时占 364 字节。旧 VMT1 每节点固定占 360 字节。渲染器与 `scripts/debug_voxel.py` 均支持读取两种格式。
 - 含实际展宽数据的 VMT2 在 `reserved[0]` 设置第 0 位。原始粗糙度为零且产生展宽的 lobe 使用原有 `rough` 槽保存负的 √α，漫反射和锥角使用原始粗糙度，镜面使用有效宽度。磁盘记录大小保持 44 字节。带此标记的文件需要支持该特性的读取器。开启实验后，所有 lobe 均未展宽的文件仍与默认输出逐字节一致。
-- `.vbm` 使用 VBM1，48 字节头部，每个可见材质烘焙节点 68 字节。16 个完整球面方向共享 32 个表面样本。
+- `.vbm` 使用 VBM1，48 字节头部。默认每个可见材质烘焙节点 68 字节，16 个球面方向共享 32 个表面样本。编译宏 `LSV_MASK_RESOLUTION` 控制掩码方向分辨率，取 4 或 8。取 8 时使用 64 个方向，两张投影面积表仍为 16 个方向。`LSV_MASK_SAMPLES` 控制每体素表面样本总数。烘焙器、Inspector 和渲染插件须使用相同的布局，加载时检查方向分辨率、样本数和记录长度。详见[对照实验](../scripts/mask_sampling/README.md)。
 - 两个扩展按相同的广度优先顺序从 0 编号，层数取自 `.vmat` 头部的 `lodLevels`。v4 的主文件与材质覆盖相同的烘焙层。两者都校验主文件的长度和哈希，`.vmat` 额外校验配对的 `.vbm`。
 - mask 使用完整球面方向编码，和折叠正反方向的 Octahedral 面积表独立。
 - GPU 材质记录每节点 140 字节，含两张投影面积表、面积及 lobe 范围。每个有效 lobe 展开为 76 字节的着色参数。具有 `K` 个有效 lobe 的节点占用 `140 + 76K` 字节材质数据。完整拓扑、椭球和可选掩码另占显存。整个分片均无有效 lobe 时，GPU 为绑定空数组保留一个占位元素。旧 VMT1 在加载时也会跳过无效槽位。

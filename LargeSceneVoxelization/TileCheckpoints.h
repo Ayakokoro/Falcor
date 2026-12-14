@@ -35,6 +35,10 @@ inline std::filesystem::path directory(const std::filesystem::path& root,
     add(ctx.sampleFrequency);
     add(ctx.mirrorNormalSpread);
     add(ctx.visibilityMasks != nullptr);
+    if (ctx.visibilityMasks && VisibilityMask::SampleCount != 32) add(VisibilityMask::SampleCount);
+    if (ctx.visibilityMasks && VisibilityMask::Resolution != 4) add(VisibilityMask::Resolution);
+    if (ctx.visibilityMasks && VisibilityMask::SelectionOffset) add(VisibilityMask::SelectionOffset);
+    if (ctx.projectedAreas) add(ProjectedAreaFile::Header{}.magic);
     add(edge);
     add(firstLevel);
     add(cap);
@@ -102,6 +106,7 @@ inline void save(const std::filesystem::path& path, uint64_t key, const Stats& s
         write(view.area);
         for (int i = 0; i < std::popcount(view.sourceMask); ++i) write(view.lobes[i]);
         if (ctx.visibilityMasks) write(ctx.visibilityMasks->at(index));
+        if (ctx.projectedAreas) write(ctx.projectedAreas->at(index));
     });
     file.write(reinterpret_cast<const char*>(&hash.hash), sizeof(hash.hash));
     file.close();
@@ -133,6 +138,7 @@ inline bool restore(const std::filesystem::path& path, uint64_t key, Stats& stat
         for (uint32_t bits = mask; bits; bits &= bits - 1)
             if (!read(material.lobes[std::countr_zero(bits)])) valid = false;
         if (ctx.visibilityMasks && !read(ctx.visibilityMasks->at(index))) valid = false;
+        if (ctx.projectedAreas && !read(ctx.projectedAreas->at(index))) valid = false;
         if (!valid) return;
         material.baked = 1;
         writer.set(index, material);

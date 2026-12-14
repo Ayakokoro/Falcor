@@ -12,9 +12,9 @@ inline float2 octWrap(const float2& p) {
 }
 
 // Matches MathHelpers.slang::oct_to_ndir_unorm(), including the lower fold.
-inline float3 direction(uint32_t index) {
-    const float2 p = 2.0f * float2((float(index % Resolution) + 0.5f) / Resolution,
-                                  (float(index / Resolution) + 0.5f) / Resolution) - 1.0f;
+inline float3 direction(uint32_t index, uint32_t resolution = Resolution) {
+    const float2 p = 2.0f * float2((float(index % resolution) + 0.5f) / resolution,
+                                  (float(index / resolution) + 0.5f) / resolution) - 1.0f;
     float3 n(p, 1.0f - std::abs(p.x) - std::abs(p.y));
     if (n.z < 0.0f) {
         const float2 wrapped = octWrap(p);
@@ -52,14 +52,19 @@ struct Query {
 inline Query query(const Data& data, uint32_t compactLobe,
                    uint32_t incidentDirection, uint32_t outgoingDirection) {
     Query result;
-    const uint32_t bits = lobeBits(compactLobe, data.lobeCount());
-    if (!bits || incidentDirection >= DirectionCount || outgoingDirection >= DirectionCount ||
+    const uint32_t count = data.lobeCount();
+    if (compactLobe >= count || incidentDirection >= DirectionCount || outgoingDirection >= DirectionCount ||
         !(data.validLobes() & (1u << compactLobe)))
         return result;
-    const uint32_t visible = data.masks[outgoingDirection] & bits;
-    result.outgoingSamples = float(countbits(visible));
+    uint32_t joint = 0;
+    for (uint32_t w = 0; w < WordCount; ++w) {
+        const uint32_t offset = w * DirectionCount;
+        const uint32_t visible = data.masks[offset + outgoingDirection] & lobeBits(compactLobe, count, w);
+        result.outgoingSamples += float(countbits(visible));
+        joint += countbits(data.masks[offset + incidentDirection] & visible);
+    }
     if (result.outgoingSamples == 0) return result;
-    result.value = float(countbits(data.masks[incidentDirection] & visible)) / result.outgoingSamples;
+    result.value = float(joint) / result.outgoingSamples;
     result.supported = true;
     return result;
 }
@@ -94,20 +99,23 @@ inline DirectionTaps directionTaps(float2 uv) {
 }
 
 struct FilteredPair {
-    std::array<uint32_t, 4> incidentMasks{}, outgoingMasks{};
+    std::array<uint32_t, 4 * WordCount> incidentMasks{}, outgoingMasks{};
     std::array<float, 4> outgoingWeights{};
     std::array<std::array<float, 4>, 4> jointWeights{};
     uint32_t lobeCount = 0, validLobes = 0;
 
     Query query(uint32_t lobe) const {
-        const uint32_t bits = lobeBits(lobe, lobeCount);
-        if (!bits || !(validLobes & (1u << lobe))) return {};
+        if (lobe >= lobeCount || !(validLobes & (1u << lobe))) return {};
         float outgoing = 0, joint = 0;
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t visible = outgoingMasks[j] & bits;
-            outgoing += outgoingWeights[j] * float(countbits(visible));
-            for (int i = 0; i < 4; ++i)
-                joint += jointWeights[i][j] * float(countbits(incidentMasks[i] & visible));
+        for (uint32_t w = 0; w < WordCount; ++w) {
+            const uint32_t bits = lobeBits(lobe, lobeCount, w);
+            if (!bits) continue;
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t visible = outgoingMasks[4*w+j] & bits;
+                outgoing += outgoingWeights[j] * float(countbits(visible));
+                for (int i = 0; i < 4; ++i)
+                    joint += jointWeights[i][j] * float(countbits(incidentMasks[4*w+i] & visible));
+            }
         }
         if (outgoing <= 1e-12f) return {};
         return {std::clamp(joint / outgoing, 0.f, 1.f), outgoing, true};
@@ -125,8 +133,10 @@ inline FilteredPair filterPair(const Data& data, const float3& wi, const float3&
     auto residualI = incident.weights, residualO = outgoing.weights;
     // Couple shared texels first. Identical directions always use the same mask.
     for (int i = 0; i < 4; ++i) {
-        pair.incidentMasks[i] = data.masks[incident.indices[i]];
-        pair.outgoingMasks[i] = data.masks[outgoing.indices[i]];
+        for (uint32_t w = 0; w < WordCount; ++w) {
+            pair.incidentMasks[w*4+i] = data.masks[w*DirectionCount+incident.indices[i]];
+            pair.outgoingMasks[w*4+i] = data.masks[w*DirectionCount+outgoing.indices[i]];
+        }
         for (int j = 0; j < 4; ++j) {
             if (incident.indices[i] != outgoing.indices[j]) continue;
             const float shared = std::min(incident.weights[i], outgoing.weights[j]);

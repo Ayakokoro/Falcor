@@ -38,6 +38,7 @@ struct AnalyzeContext
     bool detailedTimings = false;
     BakeProjectionFactory makeProjectionBatch;
     bool mirrorNormalSpread = false;
+    std::vector<ProjectedAreaFile::Record>* projectedAreas = nullptr;
 };
 
 inline void analyzeNode(
@@ -80,7 +81,8 @@ inline void analyzeNode(
     const uint32_t index = octree.octreeNodes[bfsIndex].dataIndex;
     storeBakedNode(result, octree.gBuffer.at(index), node, {materialWriter, index},
                    ctx.visibilityMasks ? &ctx.visibilityMasks->at(index) : nullptr, timings,
-                   options.deferProjectionMaps ? batch : nullptr);
+                   options.deferProjectionMaps ? batch : nullptr,
+                   ctx.projectedAreas ? &ctx.projectedAreas->at(index) : nullptr);
 }
 
 // Analyze a generic node-index file. The leaf path and every exact LOD path

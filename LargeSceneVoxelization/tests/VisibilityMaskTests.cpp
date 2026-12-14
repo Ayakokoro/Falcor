@@ -7,6 +7,12 @@
 #include <cstring>
 
 namespace {
+constexpr uint32_t res = VisibilityMask::Resolution;
+constexpr uint32_t center00 = (res/2 - 1) * (res+1);
+// Positive-Z diagonal views, chosen to keep the wall's projected XY slope at +/-1.
+constexpr uint32_t leftView = res == 4 ? 5 : 18;
+constexpr uint32_t rightView = res == 4 ? 6 : 21;
+constexpr uint32_t openView = res == 4 ? 10 : 45;
 static_assert(sizeof(VoxelData) == 176 && sizeof(GridData) == 56);
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -50,13 +56,36 @@ VisibilityMask::Data bake(const std::vector<Polygon>& polygons, const VisibleABS
 
 void testQueries() {
     for (uint32_t count = 1; count <= 8; ++count) {
-        uint32_t all = 0;
-        for (uint32_t k = 0; k < count; ++k) {
-            const uint32_t bits = VisibilityMask::lobeBits(k, count);
-            require(bits != 0 && !(all & bits), "Lobe allocations overlap or are empty.");
-            all |= bits;
+        VisibilityMask::Data test;
+        test.metadata = ((1u << count) - 1) * 0x101u;
+        for (uint32_t w = 0; w < VisibilityMask::WordCount; ++w) {
+            uint32_t all = 0;
+            for (uint32_t k = 0; k < count; ++k) {
+                const uint32_t bits = VisibilityMask::lobeBits(k, count, w);
+                require(!(all & bits), "Lobe allocations overlap.");
+                all |= bits;
+            }
+            require(all == UINT32_MAX, "Lobe allocations leave unused bits.");
         }
-        require(all == UINT32_MAX, "Lobe allocations do not cover 32 samples.");
+        // Deliberately unequal visible counts across words. The conditional
+        // estimate has to divide the sums, even when a lobe straddles a word.
+        for (uint32_t s = 0; s < VisibilityMask::SampleCount; ++s) {
+            const uint32_t first = (s / 32) * VisibilityMask::DirectionCount;
+            if (s % 3 != 0) test.masks[first+5] |= 1u << (s%32);
+            if (s % 5 != 0) test.masks[first+6] |= 1u << (s%32);
+        }
+        const auto filtered = VisibilityMask::filterPair(test, VisibilityMask::direction(6), VisibilityMask::direction(5));
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t outgoing = 0, joint = 0;
+            for (uint32_t s = VisibilityMask::SampleCount * k / count; s < VisibilityMask::SampleCount * (k+1) / count; ++s) {
+                outgoing += s % 3 != 0;
+                joint += s % 3 != 0 && s % 5 != 0;
+            }
+            for (const auto q : {VisibilityMask::query(test,k,6,5), filtered.query(k)}) {
+                require(q.supported && std::abs(q.outgoingSamples - outgoing) < 1e-4f, "Wrong lobe outgoing count.");
+                require(std::abs(q.value - float(joint)/outgoing) < 1e-6f, "Wrong lobe joint ratio.");
+            }
+        }
     }
     VisibilityMask::Data data;
     data.metadata = (1u << 7) | (1u << 8); // Source lobe 7 -> compact lobe 0.
@@ -73,17 +102,17 @@ void testQueries() {
     for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
         require(VisibilityMask::directionIndex(VisibilityMask::direction(d)) == d, "Octahedral texel round trip failed.");
     require(VisibilityMask::directionIndex(float3(0)) == VisibilityMask::DirectionCount, "Zero direction accepted.");
-    require(VisibilityMask::directionIndex(float3(0, 0, -1)) == 15, "Lower octahedral fold mismatch.");
+    require(VisibilityMask::directionIndex(float3(0, 0, -1)) == VisibilityMask::DirectionCount-1, "Lower octahedral fold mismatch.");
 }
 
 void testFilteredQueries() {
     VisibilityMask::Data data;
     data.metadata = 1u | (1u << 8);
-    data.masks[5] = data.masks[11] = data.masks[15] = 0xfu;
-    const auto view = VisibilityMask::direction(5);
+    data.masks[center00] = 0xfu;
+    for (uint32_t row = res/2; row < res; ++row) data.masks[(row+1)*res-1] = 0xfu;
+    const auto view = VisibilityMask::direction(center00);
     for (const float y : {-1e-6f, 0.f, 1e-6f}) {
-        // Across the +X edge in octahedral space, one side sees texels 11 and 15,
-        // the other sees texels 3 and 7. Their weights meet at one half.
+        // Across the +X seam the visible and hidden halves meet at equal weight.
         const float3 seam(0.5f, y, -0.5f);
         const auto q = VisibilityMask::filterPair(data, seam, view).query(0);
         require(q.supported && std::abs(q.value - 0.5f) < 1e-5f, "Filtered visibility jumped at an octahedral seam.");
@@ -93,12 +122,12 @@ void testFilteredQueries() {
     }
     // A half-texel displacement from a center must reproduce a weighted
     // intersection; at both centers the original integer query is recovered.
-    data.masks[6] = 0x3u;
-    const float3 midway(0, -.25f, .75f);
+    data.masks[center00+1] = 0x3u;
+    const float3 midway(0, -1.f/res, 1.f-1.f/res);
     const auto half = VisibilityMask::filterPair(data, midway, view).query(0);
     require(half.supported && std::abs(half.value - .75f) < 1e-6f, "Weighted conditional visibility is incorrect.");
-    const auto center = VisibilityMask::direction(6);
-    const auto indexed = VisibilityMask::query(data, 0, 6, 5);
+    const auto center = VisibilityMask::direction(center00+1);
+    const auto indexed = VisibilityMask::query(data, 0, center00+1, center00);
     require(std::abs(VisibilityMask::filterPair(data, center, view).query(0).value - indexed.value) < 1e-6f,
             "A filtered texel-center pair differs from the indexed query.");
     const auto invalid = VisibilityMask::filterPair(data, float3(0), view).query(0);
@@ -106,7 +135,7 @@ void testFilteredQueries() {
     data.masks.fill(0);
     const auto zero = VisibilityMask::filterPair(data, center, view).query(0);
     require(!zero.supported && zero.value == 1.f, "Missing outgoing support did not fall back.");
-    data.masks[10] = 1u;
+    data.masks[center00+res+1] = 1u;
     const float3 pole(0, 0, 1);
     const auto partial = VisibilityMask::filterPair(data, pole, pole).query(0);
     require(partial.supported && partial.outgoingSamples == .25f && partial.value == 1.f,
@@ -118,14 +147,14 @@ void testFilteredQueries() {
 
 void testLayers() {
     // The small rear sheets remain fully hidden by the large front sheet in
-    // all four positive-Z bake directions. Extra area must not attenuate it.
+    // all positive-Z bake directions. Extra area must not attenuate it.
     for (uint32_t layers : {1u, 8u, 32u, 256u}) {
         std::vector<Polygon> polygons{quad(0.05f, 0.05f, 0.95f, 0.95f, 0.75f)};
         for (uint32_t i = 1; i < layers; ++i)
             polygons.push_back(quad(0.4f, 0.4f, 0.6f, 0.6f, 0.70f - float(i) * 0.0001f));
         VisibilityMaskBake::Stats stats;
         const auto data = bake(polygons, oneLobe(), stats);
-        require(data.validLobes() == 1 && stats.acceptedSamples == 32, "Layer bake did not fill its samples.");
+        require(data.validLobes() == 1 && stats.acceptedSamples == VisibilityMask::SampleCount, "Layer bake did not fill its samples.");
         for (uint32_t i = 0; i < VisibilityMask::DirectionCount; ++i) {
             if (VisibilityMask::direction(i).z <= 0) continue;
             for (uint32_t o = 0; o < VisibilityMask::DirectionCount; ++o) {
@@ -145,14 +174,14 @@ void testThinLayersAndEdges() {
         range.init(int3(0));
         range.count = 2;
         VisibilityMaskBake::ProjectionMaps maps;
-        for (uint32_t d : {5u, 6u, 9u, 10u}) {
+        for (uint32_t d : {center00, center00+1, center00+res, center00+res+1}) {
             maps.rasterize(d, range, polygons, VisibilityMask::direction(d));
             require(!VisibilityMaskBake::visible(maps, d, polygons, float3(0.5f), float3(0.5f, 0.5f, 0.4998f), 1),
                     "Depth reprojection merged two thin layers.");
         }
         polygons.resize(1);
         range.count = 1;
-        for (uint32_t d : {5u, 6u, 9u, 10u}) {
+        for (uint32_t d : {center00, center00+1, center00+res, center00+res+1}) {
             maps.rasterize(d, range, polygons, VisibilityMask::direction(d));
             for (uint32_t v = 0; v < polygons[0].count; ++v) {
                 require(VisibilityMaskBake::visible(maps, d, polygons, float3(0.5f), polygons[0].vertices[v], 0),
@@ -173,9 +202,9 @@ void testOppositeShadows() {
     polygons.push_back(wall);
     VisibilityMaskBake::Stats stats;
     const auto data = bake(polygons, oneLobe(), stats);
-    const auto q = VisibilityMask::query(data, 0, 5, 6);
+    const auto q = VisibilityMask::query(data, 0, leftView, rightView);
     require(q.supported && q.value < 0.15f, "Opposite wall shadows did not produce near-disjoint visible sets.");
-    require(VisibilityMask::query(data, 0, 5, 5).value == 1, "Occluded geometry broke diagonal visibility.");
+    require(VisibilityMask::query(data, 0, leftView, leftView).value == 1, "Occluded geometry broke diagonal visibility.");
     VisibilityMaskBake::Stats repeatedStats;
     const auto repeated = bake(polygons, oneLobe(), repeatedStats);
     require(data.masks == repeated.masks && data.metadata == repeated.metadata, "Repeated bake is not deterministic.");
@@ -191,7 +220,7 @@ void testUnsupportedLobe() {
 
 void testAreaMeasure() {
     // Two coplanar patches with areas 0.02 and 0.03. Both are visible from
-    // direction 10. A finite wall shadows only the smaller patch from 6.
+    // openView. A finite wall shadows only the smaller patch from rightView.
     // Area sampling predicts Q=0.6; uniform polygon sampling predicts 0.5.
     std::vector<Polygon> polygons{quad(0.1f, 0.45f, 0.3f, 0.55f, 0.1f),
                                   quad(0.6f, 0.45f, 0.9f, 0.55f, 0.1f)};
@@ -206,8 +235,8 @@ void testAreaMeasure() {
     for (uint32_t seed = 0; seed < 128; ++seed) {
         VisibilityMaskBake::Stats stats;
         const auto data = bake(polygons, oneLobe(), stats, seed);
-        const auto q = VisibilityMask::query(data, 0, 6, 10);
-        require(q.supported && q.outgoingSamples == 32, "Area-measure fixture lost an outgoing surface sample.");
+        const auto q = VisibilityMask::query(data, 0, rightView, openView);
+        require(q.supported && q.outgoingSamples == VisibilityMask::SampleCount, "Area-measure fixture lost an outgoing surface sample.");
         mean += q.value / 128.0;
     }
     require(std::abs(mean - 0.6) < 0.035, "Visibility samples do not follow surface-area measure.");

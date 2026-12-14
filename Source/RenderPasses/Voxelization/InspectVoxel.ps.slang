@@ -12,6 +12,7 @@ StructuredBuffer<VisibleMaterialRecord> inspectorMaterial;
 StructuredBuffer<PackedVisibleLobe> inspectorLobes;
 StructuredBuffer<Ellipsoid> inspectorPrimitive;
 StructuredBuffer<uint> inspectorMasks;
+StructuredBuffer<ProjectionAreaFunc> inspectorTotalAreas;
 StructuredBuffer<InspectorTriangle> clippedTriangles;
 StructuredBuffer<uint> clipStats;
 cbuffer CB
@@ -155,6 +156,8 @@ float3 shadeVoxel(float3 origin, float3 direction)
         pair = loadVisibilityMaskPair(inspectorMasks, localIndex * kVisibilityMaskWordsPerRecord, l, v);
     float3 result = evalRayMarchingSurface(surface, l, v, h, checkVisibility,
         internalVisibilityMode, masksAvailable, pair);
+    if (checkVisibility && internalVisibilityMode == 3)
+        result *= projectedAreaVisibility(material.polygonsProjAreaFunc, inspectorTotalAreas[localIndex], l);
     return coverage * lightIntensity * result;
 }
 
