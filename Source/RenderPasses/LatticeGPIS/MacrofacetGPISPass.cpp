@@ -25,6 +25,7 @@ void MacrofacetGPISPass::applyOptions(Options options, bool reload)
 {
     FALCOR_CHECK(hasExtension(options.sdfFile, "gpis"), "MacrofacetGPISPass requires a tabulated .gpis asset in sdfFile.");
     FALCOR_CHECK(options.phase == "conductor" || options.phase == "ggx", "Expected phase 'conductor' or 'ggx'.");
+    FALCOR_CHECK(options.tracking == "integral" || options.tracking == "delta", "Expected tracking 'integral' or 'delta'.");
     FALCOR_CHECK(std::isfinite(options.tabulatedOctreeSigma) && options.tabulatedOctreeSigma > 0.f,
                  "Octree band must be finite and positive.");
     FALCOR_CHECK(std::isfinite(length(options.sdfSunDirection)) && length(options.sdfSunDirection) > 1.e-6f,
@@ -47,7 +48,13 @@ void MacrofacetGPISPass::applyOptions(Options options, bool reload)
     }
     auto& field = replacement ? *replacement : *mpField;
     if (options.tabulatedOctree) field.prepareOctree(mpDevice, options.tabulatedOctreeSigma);
+    // The bounds depend only on the decoded grids, not the camera or octree band.
+    if (options.tracking == "delta" && (replacement || !mpMajorants))
+        mpMajorants = field.buildMacroMajorants(mpDevice);
+    else if (replacement)
+        mpMajorants.reset();
     if (replacement) mpField = std::move(replacement);
+    if (mOptions.shaderballReference != options.shaderballReference) mpTrace.reset();
     mOptions = std::move(options);
     mReset = true;
     mError.clear();
@@ -79,15 +86,19 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
         if (coverage) context->clearUAV(coverage->getUAV().get(), float4(0.f));
         return;
     }
-    const bool useEnv = mOptions.sdfUseSceneEnvMap && mpScene->getEnvMap();
-    if (!mpTrace || mUseEnvMap != useEnv || mWriteCoverage != bool(coverage))
+    const bool useEnv = !mOptions.shaderballReference && mOptions.sdfUseSceneEnvMap && mpScene->getEnvMap();
+    const bool delta = mOptions.tracking == "delta";
+    if (!mpTrace || mUseEnvMap != useEnv || mWriteCoverage != bool(coverage) || delta != mDelta)
     {
         DefineList defines;
         if (useEnv) defines.add("MACRO_ENV", "1");
         if (coverage) defines.add("MACRO_COVERAGE", "1");
+        if (delta) defines.add("MACRO_DELTA", "1");
+        if (mOptions.shaderballReference) defines.add("GPIS_SHADERBALL_REFERENCE", "1");
         mpTrace = ComputePass::create(mpDevice, "RenderPasses/LatticeGPIS/MacrofacetGPIS.cs.slang", "main", defines);
         mUseEnvMap = useEnv;
         mWriteCoverage = bool(coverage);
+        mDelta = delta;
         mReset = true;
     }
     if (mReset)
@@ -103,6 +114,7 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
     uint2 dims(output->getWidth(), output->getHeight());
     auto root = mpTrace->getRootVar();
     mpField->bind(root["gField"]);
+    if (delta) root["gMajorants"] = mpMajorants;
     if (useEnv) mpScene->getEnvMap()->bindShaderData(root["gSceneEnvMap"]);
     root["gOutput"] = output;
     if (coverage) root["gCoverage"] = coverage;
@@ -138,6 +150,11 @@ void MacrofacetGPISPass::renderUI(Gui::Widgets& w)
     uint32_t phase = uint32_t(o.phase == "ggx");
     bool changed = w.dropdown("Phase", phases, phase);
     o.phase = phase ? "ggx" : "conductor";
+    static const Gui::DropdownList trackers = {{0, "Optical depth integral"}, {1, "Delta / ratio tracking"}};
+    uint32_t tracking = uint32_t(o.tracking == "delta");
+    changed |= w.dropdown("Tracking", trackers, tracking);
+    o.tracking = tracking ? "delta" : "integral";
+    w.tooltip("Delta tracking for free flights and ratio tracking for sunlight. Uses cached 4x4x4 extinction bounds.");
     changed |= w.var("Max bounces", o.maxBounces, 0u, 128u);
     changed |= w.checkbox("Russian roulette", o.useRussianRoulette);
     if (o.useRussianRoulette) changed |= w.var("Start bounce", o.russianRouletteStartBounce, 1u, 128u);

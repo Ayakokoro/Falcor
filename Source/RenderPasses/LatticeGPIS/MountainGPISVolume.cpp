@@ -1,5 +1,6 @@
 #include "MountainGPISVolume.h"
 #include "DensityGridUtils.h"
+#include "MeshSDFBake.h"
 #include <slang-gfx.h>
 
 #ifdef _MSC_VER
@@ -15,7 +16,7 @@ using namespace Falcor;
 
 namespace
 {
-ref<Buffer> loadPrecision(ref<Device> device, openvdb::io::File& file, const openvdb::FloatGrid& mean)
+ref<Buffer> loadPrecision(ref<Device> device, openvdb::io::File& file, const openvdb::FloatGrid& mean, bool multiscale)
 {
     FALCOR_CHECK(mean.metaValue<int32_t>("gpis.spatialVersion") == 1, "Unsupported directional GPIS version.");
     const auto box = mean.evalActiveVoxelBoundingBox();
@@ -28,6 +29,19 @@ ref<Buffer> loadPrecision(ref<Device> device, openvdb::io::File& file, const ope
         return grid;
     };
     auto diagGrid = read("precision_diag_L1"), offGrid = read("precision_off_L1");
+    openvdb::FloatGrid::Ptr split;
+    float maxSplit = 0.f;
+    if (multiscale)
+    {
+        FALCOR_CHECK(mean.metaValue<int32_t>("gpis.acfVersion") == 1, "Unsupported multiscale ACF version.");
+        maxSplit = mean.metaValue<float>("gpis.acfMaxSplit");
+        const float limit = mean["gpis.acfSplitLimit"] ? mean.metaValue<float>("gpis.acfSplitLimit") : MeshSDF::kLegacyAcfSplit;
+        split = openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("acf_split_L1"));
+        FALCOR_CHECK(maxSplit >= 0.f && maxSplit <= limit && limit <= MeshSDF::kMaxAcfSplit &&
+                     split && split->transform() == mean.transform() &&
+                     split->evalActiveVoxelBoundingBox() == box && split->activeVoxelCount() == box.volume(),
+                     "Invalid multiscale ACF field.");
+    }
     auto diag = diagGrid->getConstAccessor(), off = offGrid->getConstAccessor();
     struct Precision { float4 diagonal, offDiagonal; };
     std::vector<Precision> data(box.volume());
@@ -42,7 +56,15 @@ ref<Buffer> loadPrecision(ref<Device> device, openvdb::io::File& file, const ope
         FALCOR_CHECK(d.x() > 0. && d.x() * d.y() > o.x() * o.x() && std::isfinite(det) && det > 0.,
                      "Directional GPIS precision must be positive definite.");
         const auto& p = *it;
-        data[p.x() + size.x() * (p.y() + size.y() * p.z())] = {vec(d), vec(o)};
+        auto& packed = data[p.x() + size.x() * (p.y() + size.y() * p.z())];
+        packed = {vec(d), vec(o)};
+        if (split)
+        {
+            // Use the spare lane in the existing GPU precision record.
+            const float beta = split->tree().getValue(p);
+            FALCOR_CHECK(beta >= 0.f && beta <= maxSplit, "Invalid ACF split coefficient.");
+            packed.diagonal.w = beta;
+        }
     }
     return device->createStructuredBuffer(sizeof(Precision), uint32_t(data.size()), ResourceBindFlags::ShaderResource,
                                           MemoryType::DeviceLocal, data.data());
@@ -139,8 +161,10 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
         // request must always find the fitted tensor field.
         if (directional && (!meshSdf || (*mean)["gpis.spatialVersion"]))
         {
-            mpSpatialPrecision = loadPrecision(device, file, *mean);
             mGradientMoments = meshSdf && bool((*mean)["gpis.momentFit"]);
+            mMultiscaleACF = meshSdf && bool((*mean)["gpis.acfVersion"]);
+            FALCOR_CHECK(!mMultiscaleACF || mGradientMoments, "Multiscale ACF requires gradient moments.");
+            mpSpatialPrecision = loadPrecision(device, file, *mean, mMultiscaleACF);
         }
     }
 }

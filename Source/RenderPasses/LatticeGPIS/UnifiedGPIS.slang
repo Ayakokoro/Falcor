@@ -1,5 +1,6 @@
 // One trilinear parameter field with an optional pair of stationary noise levels.
 // Decoded channels are mean, amplitude, correlation length (all world units), and cloud weight.
+// A multiscale mesh has no cloud and uses the fourth lane for the fitted split.
 struct UnifiedFieldSample
 {
     float4 value, dx, dy, dz;
@@ -95,7 +96,11 @@ UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
 #if GPIS_GRADIENT_MOMENTS
             // d^T Q d is linear in Q, so trilinear interpolation agrees with
             // the full precision tensor used by the conditioned hit gradient.
-            cell.nodes[j].z = spatialRayPrecision(node, grid.indexDir * grid.voxelWidth);
+            SpatialPrecision precision = loadSpatialPrecision(node);
+            cell.nodes[j].z = projectSpatialPrecision(precision, grid.indexDir * grid.voxelWidth);
+#if GPIS_MULTISCALE_ACF
+            cell.nodes[j].w = precision.diagonal.w;
+#endif
 #else
             cell.nodes[j].z = spatialRayLength(node, grid.indexDir * grid.voxelWidth);
 #endif
@@ -114,10 +119,21 @@ UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
 #ifndef GPIS_LATTICE_PAIR_CAPACITY
 #define GPIS_LATTICE_PAIR_CAPACITY 16
 #endif
-static const int kUnifiedPairCapacity = GPIS_LATTICE_PAIR_CAPACITY;
 static const uint kUnifiedGroupSize = kGPISGroupWidth * kGPISGroupWidth;
-groupshared float gUnifiedPairX[kUnifiedPairCapacity * kUnifiedGroupSize];
-groupshared float gUnifiedPairY[kUnifiedPairCapacity * kUnifiedGroupSize];
+#if GPIS_MULTISCALE_ACF
+// Two independent rings. Cap the combined allocation at 32 KiB per group.
+#if GPIS_LATTICE_PAIR_CAPACITY > 32
+static const int kUnifiedPairCapacity = 32;
+#else
+static const int kUnifiedPairCapacity = GPIS_LATTICE_PAIR_CAPACITY;
+#endif
+static const uint kUnifiedColumns = 2 * kUnifiedGroupSize;
+#else
+static const int kUnifiedPairCapacity = GPIS_LATTICE_PAIR_CAPACITY;
+static const uint kUnifiedColumns = kUnifiedGroupSize;
+#endif
+groupshared float gUnifiedPairX[kUnifiedPairCapacity * kUnifiedColumns];
+groupshared float gUnifiedPairY[kUnifiedPairCapacity * kUnifiedColumns];
 
 struct UnifiedFlight
 {
@@ -144,7 +160,7 @@ struct UnifiedFlight
 
     uint pairSlot(int pair)
     {
-        return (uint(pair) & uint(kUnifiedPairCapacity - 1)) * kUnifiedGroupSize + groupIndex;
+        return (uint(pair) & uint(kUnifiedPairCapacity - 1)) * kUnifiedColumns + groupIndex;
     }
 
     void cachePair(int pair)
@@ -212,9 +228,8 @@ struct UnifiedFlight
         return 0.f;
     }
 
-    [mutating] VaryingLatticeSample noiseAt(float t, UnifiedFieldSample p, float3 indexDir)
+    [mutating] VaryingLatticeSample sampleProfile(float t, LatticeProfile profile)
     {
-        LatticeProfile profile = p.rayProfile(indexDir);
         float grid = t / spacing - phase;
         int2 range = varyingPairRange(grid, radiusInEll * profile.ell / spacing);
         if (range.y - range.x >= kUnifiedPairCapacity)
@@ -240,13 +255,15 @@ struct UnifiedFlight
         return finishVaryingSample(sum, variance, 1.f, profile);
     }
 
-    [mutating] float2 jet(float t, UnifiedFieldSample p, float3 indexDir)
+    [mutating] VaryingLatticeSample noiseAt(float t, UnifiedFieldSample p, float3 indexDir)
     {
-        VaryingLatticeSample n = noiseAt(t, p, indexDir);
-        return float2(p.value.x + n.value, p.rayDerivative(indexDir).x + n.slope);
+        return sampleProfile(t, p.rayProfile(indexDir));
     }
 };
 
+#if GPIS_MULTISCALE_ACF
+#include "MultiscaleACF.slang"
+#endif
 #endif
 
 #endif // !GPIS_GRID_ONLY
@@ -353,16 +370,26 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     int3 axes = gField.ellMask[objectIndex].xyz;
     bool linearEll = axes.x + axes.y + axes.z >= -1;
 #else
-    UnifiedFlight flight = {};
-    flight.groupIndex = groupIndex;
-    flight.cachedPairs = int2(0, -1);
-    flight.seed = seed;
-    flight.spacing = spacing;
-    flight.radiusInEll = radiusInEll;
+    UnifiedFlight initial = {};
+    initial.groupIndex = groupIndex;
+    initial.cachedPairs = int2(0, -1);
+    initial.seed = seed;
+    initial.spacing = spacing;
+    initial.radiusInEll = radiusInEll;
 #ifdef GPIS_RANDOM_LATTICE_PHASE
     // Separate hash stream from the Gaussian pairs. Keep the phase across
     // octree jumps and level changes, including the partial piece at birth.
-    flight.phase = (float(latticeHash(seed ^ 0xb5297a4du) >> 9) + 0.5f) / 8388608.f;
+    initial.phase = (float(latticeHash(seed ^ 0xb5297a4du) >> 9) + 0.5f) / 8388608.f;
+#endif
+#if GPIS_MULTISCALE_ACF
+    MultiscaleFlight flight;
+    flight.fast = initial;
+    flight.slow = initial;
+    flight.slow.groupIndex += kUnifiedGroupSize;
+    // Separate coefficient keys even across octree jumps and cell boundaries.
+    flight.slow.seed ^= 0x50000000u;
+#else
+    UnifiedFlight flight = initial;
 #endif
 #endif
     ClipRayGrid grid = beginClipRayGrid(origin, direction, 0.f, limit, objectIndex);
@@ -376,6 +403,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     float cachedT = -1.f;
     float2 cachedParameters = 0.f;
     float4 cachedKernel = 0.f;
+#if GPIS_MULTISCALE_ACF
+    float2 cachedSplit = 0.f;
+#endif
 #endif
     [loop] while (t < limit)
     {
@@ -430,6 +460,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
             {
                 float outgoingSlope = dot(birthGradient, direction);
                 float2 target = float2(-p.value.x, outgoingSlope - p.rayDerivative(grid.indexDir).x);
+#if GPIS_MULTISCALE_ACF
+                birthEnd = flight.condition(p, grid.indexDir, target);
+#else
                 flight.birth = varyBirth(p.rayProfile(grid.indexDir), spacing, radiusInEll, 1.f, seed, target, flight.phase);
                 if (flight.birth.active)
                 {
@@ -440,18 +473,30 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
 #endif
                     birthEnd = radiusInEll * (flight.birth.profile.ell + maxEll) + spacing;
                 }
+#endif
                 left = float2(0.f, outgoingSlope);
                 orientation = outgoingSlope < 0.f ? -1.f : 1.f;
             }
             else
             {
-                if (t == cachedT && all(p.value.yz == cachedParameters))
+                bool reuse = t == cachedT && all(p.value.yz == cachedParameters);
+#if GPIS_MULTISCALE_ACF
+                reuse = reuse && p.value.w == cachedSplit.x;
+#endif
+                if (reuse)
                 {
                     // The kernel matches at this face, but trilinear derivatives are one-sided.
                     float4 d = p.rayDerivative(grid.indexDir);
                     left = float2(p.value.x + cachedKernel.x, d.x + (cachedKernel.y + dot(cachedKernel.zw, d.yz)));
+#if GPIS_MULTISCALE_ACF
+                    left.y += cachedSplit.y * d.w;
+#endif
                 }
-                else left = flight.jet(t, p, grid.indexDir);
+                else
+                {
+                    VaryingLatticeSample startNoise = flight.noiseAt(t, p, grid.indexDir);
+                    left = float2(p.value.x + startNoise.value, p.rayDerivative(grid.indexDir).x + startNoise.slope);
+                }
                 if (t == 0.f) orientation = left.x < 0.f ? -1.f : 1.f;
             }
             int nextKnot = flight.firstKnotAfter(t);
@@ -555,6 +600,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     // Chain rule for the mean and local kernel parameters in all three
                     // axes; the actual Hermite slope fixes the axial component exactly.
                     float4 response = float4(1.f, n.parameterResponse, 0.f);
+#if GPIS_MULTISCALE_ACF
+                    response.w = n.splitResponse;
+#endif
                     float3 grad = float3(dot(h.dx, response), dot(h.dy, response), dot(h.dz, response)) / grid.voxelWidth;
                     float axial = latticePolynomialJet(poly, u).y / width;
                     float3 raw;
@@ -586,7 +634,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
 #endif
 #endif
                     hitDistance = tNear + at;
+#if GPIS_MULTISCALE_ACF
+                    cloudWeight = 0.f;
+#else
                     cloudWeight = saturate(h.value.w);
+#endif
                     return true;
                 }
 #if GPIS_LATTICE_MODE
@@ -599,6 +651,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     cachedT = end;
                     cachedParameters = q.value.yz;
                     cachedKernel = float4(rightNoise.value, rightNoise.fixedSlope, rightNoise.parameterResponse);
+#if GPIS_MULTISCALE_ACF
+                    cachedSplit = float2(q.value.w, rightNoise.splitResponse);
+#endif
                 }
                 t = end;
                 f = g;

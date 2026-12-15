@@ -25,6 +25,9 @@
 #ifndef GPIS_GRADIENT_MOMENTS
 #define GPIS_GRADIENT_MOMENTS 0
 #endif
+#ifndef GPIS_MULTISCALE_ACF
+#define GPIS_MULTISCALE_ACF 0
+#endif
 #define GPIS_NATIVE_GRID ((GPIS_BAKED_MOUNTAIN != 0) || (GPIS_SDF_LOD != 0) || (GPIS_BAKED_CLOUD != 0))
 
 #if GPIS_UNIFIED_FIELD
@@ -169,11 +172,15 @@ float spatialLengthFromPrecision(float projected, out float derivative)
 }
 #endif
 
-float spatialRayPrecision(int3 node, float3 direction)
+float projectSpatialPrecision(SpatialPrecision q, float3 direction)
 {
-    SpatialPrecision q = loadSpatialPrecision(node);
     return dot(q.diagonal.xyz, direction * direction)
          + 2.f * dot(q.offDiagonal.xyz, direction.xxy * direction.yzz);
+}
+
+float spatialRayPrecision(int3 node, float3 direction)
+{
+    return projectSpatialPrecision(loadSpatialPrecision(node), direction);
 }
 
 float spatialRayLength(int3 node, float3 direction)

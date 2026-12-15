@@ -61,6 +61,7 @@
 !/Scene/DragonGPIS/background.obj
 !/Scene/Statue/
 !/Scene/TungstenGPIS/
+!/Scene/ShaderballGPIS/
 # Regenerate the large, local grid payloads with Scene/TungstenGPIS/Bake.py.
 /Scene/ChessSet/ChessSet.gpis
 /Scene/CoffeeMug/CoffeeMug.gpis

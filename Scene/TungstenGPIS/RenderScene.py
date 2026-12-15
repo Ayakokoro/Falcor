@@ -65,6 +65,8 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     parser = argparse.ArgumentParser(description=f"Render {name} with Lattice GPIS or an analytic macrofacet medium.")
     parser.add_argument("--renderer", choices=("lattice", "macrofacet"), default=default_renderer or "lattice")
     parser.add_argument("--phase", choices=("conductor", "ggx"), help="Macrofacet scattering. Defaults to ideal conductor.")
+    parser.add_argument("--tracking", choices=("integral", "delta"),
+                        help="Macrofacet free flights and shadows. Defaults to optical-depth integration.")
     parser.add_argument("--max-bounces", type=int, help="Macrofacet continuation limit. Defaults to 20.")
     parser.add_argument("--direct-only", action="store_true", help="Macrofacet direct sun diagnostic.")
     parser.add_argument("--width", type=int, help="Preview width. Defaults to 320 pixels on the longer side.")
@@ -103,10 +105,12 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         if args.denoise != "off" or args.lattice_mode or args.pair_capacity != pair_capacity:
             parser.error("The Macrofacet renderer does not use lattice options or GPIS first-hit denoising.")
         stem += "-macrofacet-" + (args.phase or "conductor")
+        if args.tracking == "delta":
+            stem += "-delta"
         if args.direct_only:
             stem += "-direct"
-    elif args.phase or args.max_bounces is not None or args.direct_only:
-        parser.error("--phase, --max-bounces and --direct-only require --renderer macrofacet.")
+    elif args.phase or args.tracking or args.max_bounces is not None or args.direct_only:
+        parser.error("--phase, --tracking, --max-bounces and --direct-only require --renderer macrofacet.")
     if args.lattice_mode:
         stem += f"-lattice{args.lattice_mode}"
     if args.denoise != "off":
@@ -124,7 +128,7 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     if args.renderer == "lattice":
         traversal.update(latticePairCapacity=args.pair_capacity, latticeMode=args.lattice_mode)
     else:
-        traversal.update(phase=args.phase or "conductor", sdfDirectOnly=args.direct_only)
+        traversal.update(phase=args.phase or "conductor", tracking=args.tracking or "integral", sdfDirectOnly=args.direct_only)
         if args.max_bounces is not None:
             if not 0 <= args.max_bounces <= 128:
                 parser.error("--max-bounces must be in [0, 128].")
@@ -153,6 +157,7 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     preview = graph.get_output("Filmic.dst").to_numpy().reshape(height, width, 4)
     write_png = run_path(str(ROOT / "Scene" / "MountainCloud" / "RenderSunrise.py"))["write_png"]
     write_png(output, preview)
-    label = f"lattice mode {args.lattice_mode}" if args.renderer == "lattice" else f"macrofacet {args.phase or 'conductor'}"
+    label = (f"lattice mode {args.lattice_mode}" if args.renderer == "lattice"
+             else f"macrofacet {traversal['phase']} {traversal['tracking']}")
     print(f"{output} ({width} x {height}, {args.samples} spp, {label})", flush=True)
 

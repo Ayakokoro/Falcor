@@ -247,6 +247,45 @@ void TabulatedGPIS::prepareOctree(ref<Device> device, float band)
     logInfo("Tabulated GPIS octree: {} objects, {} nodes, {} entries, {} sigma.", mHeader.objectCount, nodes.size(), entries.size(), band);
 }
 
+ref<Buffer> TabulatedGPIS::buildMacroMajorants(ref<Device> device) const
+{
+    // One world-space rate per 4^3 cells, aligned with the smallest tabulated
+    // octree leaves. Keep this data on the GPU, including for clipped edge tiles.
+    uint3 cells[2], bricks[2];
+    uint64_t count = 0;
+    for (uint32_t i = 0; i < mHeader.objectCount; ++i)
+    {
+        const auto* n = mObjects[i].header.size[0];
+        cells[i] = uint3(n[0], n[1], n[2]) - 1u;
+        bricks[i] = (cells[i] + 3u) / 4u;
+        count += uint64_t(bricks[i].x) * bricks[i].y * bricks[i].z;
+    }
+    FALCOR_CHECK(count <= UINT32_MAX, "Too many macrofacet majorant bricks.");
+    auto bounds = device->createStructuredBuffer(sizeof(float), uint32_t(count),
+                                                 ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource);
+    auto build = ComputePass::create(device, "RenderPasses/LatticeGPIS/MacrofacetMajorants.cs.slang");
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < mHeader.objectCount; ++i)
+    {
+        const auto& object = mObjects[i];
+        auto vars = build->getRootVar();
+        vars["gMean"] = object.mean;
+        vars["gSigma"] = object.sigma;
+        vars["gEll"] = object.ell;
+        vars["gSigmaMask"] = axisMask(object.header.size[1]);
+        vars["gEllMask"] = axisMask(object.header.size[2]);
+        vars["gVoxel"] = object.header.voxelWidth;
+        vars["gCells"] = cells[i];
+        vars["gBricks"] = bricks[i];
+        vars["gOffset"] = offset;
+        vars["gMajorants"] = bounds;
+        build->execute(device->getRenderContext(), bricks[i] * 5u);
+        offset += bricks[i].x * bricks[i].y * bricks[i].z;
+    }
+    logInfo("Macrofacet: {} majorant bricks ({:.2f} MiB).", count, double(count) / 262144.);
+    return bounds;
+}
+
 void TabulatedGPIS::bind(const ShaderVar& field) const
 {
     field["boundsMin"] = mBounds.minPoint;

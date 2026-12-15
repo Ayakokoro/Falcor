@@ -32,6 +32,8 @@ private:
     {
         std::filesystem::path sdfFile;
         std::string phase = "conductor";
+        std::string tracking = "integral";
+        bool shaderballReference = false;
         bool tabulatedOctree = true;
         float tabulatedOctreeSigma = 3.f;
         bool sdfSunEnabled = false;
@@ -55,6 +57,8 @@ private:
         {
             ar("sdfFile", sdfFile);
             ar("phase", phase);
+            ar("tracking", tracking);
+            ar("shaderballReference", shaderballReference);
             ar("tabulatedOctree", tabulatedOctree);
             ar("tabulatedOctreeSigma", tabulatedOctreeSigma);
             ar("sdfSunEnabled", sdfSunEnabled);
@@ -78,9 +82,10 @@ private:
     void applyOptions(Options options, bool reload);
     Options mOptions;
     std::unique_ptr<TabulatedGPIS> mpField;
+    ref<Buffer> mpMajorants;
     ref<ComputePass> mpTrace;
     ref<Scene> mpScene;
-    bool mUseEnvMap = false, mWriteCoverage = false, mReset = true;
+    bool mUseEnvMap = false, mWriteCoverage = false, mDelta = false, mReset = true;
     uint32_t mFrameIndex = 0;
     std::string mError;
 };

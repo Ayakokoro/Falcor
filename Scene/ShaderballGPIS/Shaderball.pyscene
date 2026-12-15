@@ -1,0 +1,8 @@
+camera = Camera()
+camera.position = float3(2, 3, 7)
+camera.target = float3(0, .6, 0)
+camera.up = float3(0, 1, 0)
+camera.frameWidth = 36.
+camera.frameHeight = 36.
+camera.focalLength = 102.08367275
+sceneBuilder.addCamera(camera)

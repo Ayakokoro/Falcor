@@ -20,6 +20,8 @@ add_library(GPISDensityStorage STATIC
     MeshGPISLOD.h
     MeshSpatialFit.h
     MeshSpatialFit.cpp
+    MeshACFPairs.h
+    MeshACFPairs.cpp
     MeshMaterialBake.h
     MeshMaterialBake.cpp
     VDBAssetWriter.h
@@ -37,6 +39,7 @@ add_library(GPISDensityStorage STATIC
     LatticeNoise.slang
     Intersection.slang
     UnifiedGPIS.slang
+    MultiscaleACF.slang
     TwoLevelBlend.slang
     TwoLevelLattice.slang
     DensityFirst.slang
@@ -55,6 +58,9 @@ target_sources(LatticeGPISPass PRIVATE
     LatticeGPIS.cs.slang
     StatisticalGuides.slang
     Macrofacet.slang
+    ShaderballLighting.slang
+    MacrofacetMajorants.cs.slang
+    MacrofacetDelta.slang
     MacrofacetGPIS.cs.slang
     MacrofacetGPISPass.h
     MacrofacetGPISPass.cpp

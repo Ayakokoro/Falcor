@@ -1,11 +1,17 @@
 #pragma once
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 
 namespace MeshSDF
 {
 inline constexpr double kDefaultPaddingFraction = 0.02;
+inline constexpr float kLegacyAcfSplit = .84f;
+inline constexpr float kMaxAcfSplit = .99f; // Longest allowed length multiplier is 1 / sqrt(1 - beta) = 10.
+
+/** Read local ACF fit and held-out lag statistics without loading the dense grids. */
+std::map<std::string, double> readAcfStats(const std::filesystem::path& path);
 
 struct MaterialOptions
 {
@@ -25,6 +31,9 @@ struct LODOptions
     std::optional<int> coarseMaterialResolution; // Optional independent material cell count.
     bool spatialFit = false; // Fit directional lengths at the same coarse nodes.
     std::string momentFit = "none"; // "gradient" keeps ACF amplitude, "surface" also fits surface value variance.
+    bool multiscaleACF = false; // Fit the finite-distance correlation with a gradient-matched pair of kernels.
+    int acfRangeCells = 0; // Zero keeps the local fit. Otherwise include pairs up to this many coarse cell widths.
+    float acfSplitLimit = kMaxAcfSplit; // Upper bound on the per-node split, shared by both fitting stages.
 };
 
 struct BakeOptions

@@ -178,6 +178,9 @@ struct VaryingLatticeSample
     float fixedSlope; // axial derivative holding local sigma and ell fixed
     float dY;      // gradient contribution from changing the parameters
     float2 parameterResponse; // partial derivatives with respect to local sigma and ell
+#if GPIS_MULTISCALE_ACF
+    float splitResponse; // partial derivative with respect to the ACF split
+#endif
     float variance;
 };
 
@@ -297,7 +300,7 @@ void accumulateVaryingPair(int pair, float2 z, float grid, float spacing, float 
 
 VaryingLatticeSample finishVaryingSample(float4 sum, float variance, float directionY, LatticeProfile profile)
 {
-    VaryingLatticeSample sample;
+    VaryingLatticeSample sample = {};
     sample.value = sum.x;
     sample.fixedSlope = sum.y;
     sample.dY = dot(sum.zw, profile.gradientY);

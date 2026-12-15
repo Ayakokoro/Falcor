@@ -18,6 +18,7 @@ ParameterBlock<EnvMap> gSceneEnvMap;
 #include "UnifiedGPIS.slang"
 #include "GPISBSDF.slang"
 #include "Macrofacet.slang"
+#include "ShaderballLighting.slang"
 
 struct Params
 {
@@ -93,6 +94,9 @@ struct Collision
     SdfMaterialHit material;
 };
 
+#ifdef MACRO_DELTA
+#include "MacrofacetDelta.slang"
+#else
 // Both ray types integrate exactly the same local hazard. For free flights
 // stop at a unit exponential threshold. For shadows accumulate optical depth
 // up to an opaque cutoff (residual transmittance below 2e-8).
@@ -162,6 +166,8 @@ bool traceMedium(float3 origin, float3 direction, float limit, float target, boo
     return false;
 }
 
+#endif
+
 float groundDistance(float3 origin, float3 direction)
 {
     if (CB.gGroundHalfExtent <= 0.f || origin.y <= gField.groundY || direction.y >= 0.f) return -1.f;
@@ -169,13 +175,19 @@ float groundDistance(float3 origin, float3 direction)
     return all(abs(origin.xz+t*direction.xz) <= CB.gGroundHalfExtent) ? t : -1.f;
 }
 
-float sunTransmission(float3 origin)
+float sunTransmission(float3 origin, uint state)
 {
     if (groundDistance(origin,CB.gSunDirection) > 0.f) return 0.f;
     float tau;
     Collision unused;
+#ifdef MACRO_DELTA
+    uint shadowSeed = latticeHash(state ^ 0xaba2f987u);
+    traceDelta(origin,CB.gSunDirection,1.e30f,true,shadowSeed,tau,unused);
+    return tau;
+#else
     if (traceMedium(origin,CB.gSunDirection,1.e30f,18.f,true,tau,unused)) return 0.f;
     return exp(-tau);
+#endif
 }
 
 float3 environment(float3 direction, bool fromGround)
@@ -207,9 +219,28 @@ void main(uint3 tid : SV_DispatchThreadID)
             beta /= survival;
         }
         float planeT = CB.gSdfPrimaryAlbedo != 0u ? -1.f : groundDistance(origin,direction);
+        float lightT = 1.e30f;
+#ifdef GPIS_SHADERBALL_REFERENCE
+        float3 incident = shaderballLight(origin,direction,lightT);
+        if (CB.gSdfPrimaryAlbedo != 0u) lightT = 1.e30f;
+        if (planeT >= lightT) planeT = -1.f;
+#endif
+        float limit = planeT > 0.f ? planeT : lightT;
         float tau;
         Collision hit;
-        bool volume = traceMedium(origin,direction,planeT > 0.f ? planeT : 1.e30f,-log(draw(state)),false,tau,hit);
+#ifdef MACRO_DELTA
+        bool volume = traceDelta(origin,direction,limit,false,state,tau,hit);
+        if (isnan(tau))
+        {
+            gOutput[pixel] = float4(tau);
+#ifdef MACRO_COVERAGE
+            gCoverage[pixel] = tau;
+#endif
+            return;
+        }
+#else
+        bool volume = traceMedium(origin,direction,limit,-log(draw(state)),false,tau,hit);
+#endif
 #ifdef MACRO_COVERAGE
         if (bounce == 0u) gCoverage[pixel] = volume ? 1.f : 0.f;
 #endif
@@ -220,7 +251,11 @@ void main(uint3 tid : SV_DispatchThreadID)
                 gOutput[pixel] = float4(0.f, 0.f, 0.f, CB.gSdfPrimaryDistance != 0u ? -1.f : 0.f);
                 return;
             }
+#ifdef GPIS_SHADERBALL_REFERENCE
+            radiance += beta*incident;
+#else
             radiance += beta*environment(direction,fromGround);
+#endif
             break;
         }
         origin += (volume ? hit.distance : planeT)*direction;
@@ -238,6 +273,15 @@ void main(uint3 tid : SV_DispatchThreadID)
                 gOutput[pixel] = float4(albedo, CB.gSdfPrimaryDistance != 0u ? hit.distance : 1.f);
                 return;
             }
+#ifdef GPIS_SHADERBALL_REFERENCE
+            // Sample the unconditioned local visible normal. Use the same
+            // ideal coloured mirror as the fixed-lattice reference material.
+            if (scatter)
+            {
+                nextDir = normalize(reflect(direction,visibleNormal(hit.m,v,state)));
+                weight = albedo;
+            }
+#else
             if (CB.gPhase == 0u)
             {
                 // Reflection Jacobian cancels v.n in the visible distribution.
@@ -270,6 +314,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                     scatter = sampleGPISBSDF(bsdf,n,v,latticeHash(state),nextDir,weight);
                 }
             }
+#endif
         }
         else
         {
@@ -281,8 +326,10 @@ void main(uint3 tid : SV_DispatchThreadID)
             float pdf;
             nextDir = sample_cosine_hemisphere_concentric(u,pdf).xzy;
         }
+#ifndef GPIS_SHADERBALL_REFERENCE
         if (any(response > 0.f) && any(CB.gSunIrradiance > 0.f))
-            radiance += beta * CB.gSunIrradiance * response * sunTransmission(origin);
+            radiance += beta * CB.gSunIrradiance * response * sunTransmission(origin,state);
+#endif
         if (!scatter) break;
         beta *= weight;
         direction = nextDir;

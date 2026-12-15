@@ -29,6 +29,7 @@ public:
     float kernelRadiusInEll() const { return mKernelRadiusInEll; }
     bool hasSpatialFit() const { return bool(mpSpatialPrecision); }
     bool hasGradientMoments() const { return mGradientMoments; }
+    bool hasMultiscaleACF() const { return mMultiscaleACF; }
 
 private:
     MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, Format format,
@@ -36,6 +37,7 @@ private:
     Falcor::ref<Falcor::Texture> mpMean, mpSigma, mpEll;
     Falcor::ref<Falcor::Buffer> mpSpatialPrecision;
     bool mGradientMoments = false;
+    bool mMultiscaleACF = false;
     Falcor::AABB mBounds;
     Falcor::int3 mCells;
     Falcor::float2 mFineParameters;

@@ -22,13 +22,16 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
     registry.registerClass<RenderPass, BakedGPISPass>();
     registry.registerClass<RenderPass, MacrofacetGPISPass>();
     ScriptBindings::registerBinding([](pybind11::module& m) {
+        m.def("read_mesh_acf_stats", &MeshSDF::readAcfStats, pybind11::arg("path"),
+              "Read the pair-weighted training and held-out lag errors of a multiscale SDF bake.");
         m.def("bake_mesh_sdf", [](const std::filesystem::path& mesh, const std::filesystem::path& output, int resolution,
                                   double padding, bool material, std::optional<int> materialResolution,
                                   std::optional<int> samples, std::optional<std::filesystem::path> albedo, const std::string& axis,
                                   bool fitLod, std::optional<float> fineAmplitude, std::optional<float> fineLength,
                                   std::optional<int> coarseResolution, std::optional<int> coarseMaterialResolution, bool spatialFit,
                                   const std::string& momentFit, bool materialNoise,
-                                  std::optional<std::filesystem::path> roughness, std::optional<std::filesystem::path> metallic) {
+                                  std::optional<std::filesystem::path> roughness, std::optional<std::filesystem::path> metallic,
+                                  bool multiscaleACF, int acfRangeCells, std::optional<float> acfSplitLimit) {
             MeshSDF::BakeOptions options;
             if (material)
             {
@@ -52,8 +55,16 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
                 lod.coarseMaterialResolution = coarseMaterialResolution;
                 lod.spatialFit = spatialFit;
                 lod.momentFit = momentFit;
+                lod.multiscaleACF = multiscaleACF;
+                lod.acfRangeCells = acfRangeCells;
+                if (acfSplitLimit)
+                {
+                    FALCOR_CHECK(multiscaleACF, "Enable multiscale_acf=True to specify acf_split_limit.");
+                    lod.acfSplitLimit = *acfSplitLimit;
+                }
             }
-            else FALCOR_CHECK(!fineAmplitude && !fineLength && !coarseResolution && !coarseMaterialResolution && !spatialFit && momentFit == "none",
+            else FALCOR_CHECK(!fineAmplitude && !fineLength && !coarseResolution && !coarseMaterialResolution && !spatialFit &&
+                              momentFit == "none" && !multiscaleACF && acfRangeCells == 0 && !acfSplitLimit,
                               "Enable fit_lod=True to set the coarse grid or the fine GP prior.");
             return MeshSDF::bake(mesh, output, resolution, padding, options);
         }, pybind11::arg("mesh"), pybind11::arg("output"), pybind11::arg("resolution"),
@@ -66,6 +77,9 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
            pybind11::arg("spatial_fit") = false, pybind11::arg("moment_fit") = "none",
            pybind11::arg("material_noise") = false,
            pybind11::arg("roughness_map") = pybind11::none(), pybind11::arg("metallic_map") = pybind11::none(),
+           pybind11::arg("multiscale_acf") = false,
+           pybind11::arg("acf_range_cells") = 0,
+           pybind11::arg("acf_split_limit") = pybind11::none(),
            "Bake an SDF with optional surface material and a fitted coarse GP level. Returns the fine voxel spacing.");
         m.def("bake_gpis_density", &DensityClipmap::bakeGPIS, pybind11::arg("source"), pybind11::arg("grid"),
               pybind11::arg("output"), pybind11::arg("ell"), pybind11::arg("sigma"),
@@ -97,8 +111,10 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("sdfFile", options.sdfFile);
     props.getTo("sdfLOD", options.sdfLOD);
     props.getTo("sdfDirectionalKernel", options.sdfDirectionalKernel);
+    props.getTo("multiscaleACF", options.multiscaleACF);
     props.getTo("sdfSkyLighting", options.sdfSkyLighting);
     props.getTo("sdfSunEnabled", options.sdfSunEnabled);
+    props.getTo("shaderballReference", options.shaderballReference);
     props.getTo("sunriseSky", options.sunriseSky);
     props.getTo("sdfSunDirection", options.sdfSunDirection);
     props.getTo("sdfSunIrradiance", options.sdfSunIrradiance);
@@ -312,11 +328,14 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     if (tabulated && options.tabulatedOctree) field->tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma);
     if ((!unified && !sdfLevel && !tabulated) || options.latticeMode) updateStationaryWeights(options);
     const bool spatialChanged = (sdfLevel && sdfLevel->hasSpatialFit()) != (mpSdfLevel && mpSdfLevel->hasSpatialFit()) ||
+                                (sdfLevel && sdfLevel->hasMultiscaleACF() && options.sdfDirectionalKernel && options.multiscaleACF) !=
+                                (mpSdfLevel && mpSdfLevel->hasMultiscaleACF() && mOptions.sdfDirectionalKernel && mOptions.multiscaleACF) ||
                                 (sdfLevel && sdfLevel->hasGradientMoments()) != (mpSdfLevel && mpSdfLevel->hasGradientMoments()) ||
                                 (newVolume && mpFixedVolume && newVolume->hasSpatialFit() != mpFixedVolume->hasSpatialFit());
     if (modeChanged || spatialChanged || tabulated != bool(mpField && mpField->tabulated()) ||
         options.latticeMode != mOptions.latticeMode || options.latticePairCapacity != mOptions.latticePairCapacity ||
         options.sdfSkyLighting != mOptions.sdfSkyLighting || options.sdfSunEnabled != mOptions.sdfSunEnabled ||
+        options.shaderballReference != mOptions.shaderballReference ||
         options.sdfGroundEnabled != mOptions.sdfGroundEnabled ||
         options.sunriseSky != mOptions.sunriseSky || options.randomLatticePhase != mOptions.randomLatticePhase ||
         options.decodesDensity() != mOptions.decodesDensity() || options.refineDensityRoots != mOptions.refineDensityRoots ||
@@ -526,8 +545,10 @@ Properties LatticeGPISPass::getProperties() const
     props["sdfFile"] = mOptions.sdfFile;
     props["sdfLOD"] = mOptions.sdfLOD;
     props["sdfDirectionalKernel"] = mOptions.sdfDirectionalKernel;
+    props["multiscaleACF"] = mOptions.multiscaleACF;
     props["sdfSkyLighting"] = mOptions.sdfSkyLighting;
     props["sdfSunEnabled"] = mOptions.sdfSunEnabled;
+    props["shaderballReference"] = mOptions.shaderballReference;
     props["sunriseSky"] = mOptions.sunriseSky;
     props["sdfSunDirection"] = mOptions.sdfSunDirection;
     props["sdfSunIrradiance"] = mOptions.sdfSunIrradiance;
@@ -725,9 +746,10 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     const bool bakedCloud = mOptions.usesBakedCloud();
     const bool unifiedTerrain = mpClipmap && mpBaseColor && mOptions.usesUnifiedField() && !mOptions.showsClipmapVoxels();
     const bool tabulated = mpField && mpField->tabulated();
-    const bool useSun = mOptions.sdfSunEnabled &&
+    const bool shaderball = tabulated && mOptions.shaderballReference;
+    const bool useSun = !shaderball && mOptions.sdfSunEnabled &&
                         (tabulated || unifiedTerrain || bakedCloud || (mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader()));
-    const bool useGround = useSun && (mpSdfLevel || tabulated) && mOptions.sdfGroundEnabled;
+    const bool useGround = (useSun || shaderball) && (mpSdfLevel || tabulated) && mOptions.sdfGroundEnabled;
     const bool useSceneEnvMap = useSun && (mpSdfLevel || tabulated) && mOptions.sdfUseSceneEnvMap && mpScene && mpScene->getEnvMap();
     if (useSceneEnvMap != mUsingSceneEnvMap)
     {
@@ -756,13 +778,16 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         if (mOptions.usesBakedMountain()) defines.add("GPIS_BAKED_MOUNTAIN", "1");
         if (bakedCloud) defines.add("GPIS_BAKED_CLOUD", "1");
         if (mpSdfLevel || tabulated) defines.add("GPIS_SDF_LOD", "1");
-        if (useSun) defines.add("GPIS_SDF_SUN", "1");
+        if (shaderball) defines.add("GPIS_SHADERBALL_REFERENCE", "1");
+        else if (useSun) defines.add("GPIS_SDF_SUN", "1");
         else if ((mpSdfLevel || tabulated) && mOptions.sdfSkyLighting) defines.add("GPIS_SDF_SKY", "1");
         if (useGround) defines.add("GPIS_SDF_GROUND", "1");
         if (useSceneEnvMap) defines.add("GPIS_SDF_SCENE_ENV", "1");
         if (useSun && unifiedTerrain && mOptions.sunriseSky) defines.add("GPIS_SUNRISE_SKY", "1");
         if (native && native->hasSpatialFit()) defines.add("GPIS_SPATIAL_FIT", "1");
         if (native && native->hasGradientMoments()) defines.add("GPIS_GRADIENT_MOMENTS", "1");
+        if (native && native->hasMultiscaleACF() && mOptions.sdfDirectionalKernel && mOptions.multiscaleACF)
+            defines.add("GPIS_MULTISCALE_ACF", "1");
         if (mpSdfMaterial || tabulated) defines.add("GPIS_BAKED_MATERIAL", "1");
         if (mOptions.usesUnifiedField() || mpSdfLevel || tabulated)
         {
@@ -930,7 +955,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     {
         static const Gui::DropdownList capacities = {{16, "16"}, {32, "32"}, {64, "64"}};
         bool changed = widget.dropdown("Lattice cache (pairs)", capacities, options.latticePairCapacity);
-        widget.tooltip("Gaussian pairs cached per ray. Wider supports fall back to full evaluation. Changing capacity selects a shader variant.");
+        widget.tooltip("Gaussian pairs cached per ray. Multiscale ACF caches up to 32 pairs per component. Wider supports use full evaluation.");
         return changed;
     };
     auto editSun = [&](Options& options)
@@ -1131,6 +1156,11 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         if (!supportsSun || !options.sdfSunEnabled) changed |= widget.checkbox("Sky and distant light", options.sdfSkyLighting);
         if (mpSdfLevel->hasSpatialFit() && options.sdfLOD != SdfLOD::MeanOnly)
             changed |= widget.checkbox("Directional kernel", options.sdfDirectionalKernel);
+        if (mpSdfLevel->hasMultiscaleACF() && options.sdfDirectionalKernel && options.sdfLOD != SdfLOD::MeanOnly)
+        {
+            changed |= widget.checkbox("Multiscale ACF", options.multiscaleACF);
+            widget.tooltip("Use the fitted two-scale kernel. Disable to compare at the same variance and gradient covariance.");
+        }
         const char* selected = !mCoarseSdf ? "fine" : (mOptions.sdfLOD == SdfLOD::MeanOnly ? "mean only" : "filtered");
         widget.text(fmt::format("Active LOD: {}, voxel width: {:.5g}", selected, mpSdfLevel->voxelSize()));
     }

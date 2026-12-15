@@ -38,6 +38,7 @@ python -B Scene/TungstenGPIS/Validate.py
 ./tools/.packman/cmake/bin/cmake.exe --build build/windows-vs2022 --config Release --target LatticeGPISPass
 python -B Scene/DragonGPIS/RenderGPIS.py --renderer macrofacet --width 512 --samples 16
 python -B Scene/DragonGPIS/RenderGPIS.py --renderer macrofacet --phase ggx --width 512 --samples 16
+python -B Scene/DragonGPIS/RenderGPIS.py --renderer macrofacet --phase ggx --tracking delta --width 512 --samples 16
 ```
 
 在 Mogwai 中直接打开 [Dragon 的 RenderMacrofacet.py](../DragonGPIS/RenderMacrofacet.py)。也可以在启动前设置 `$env:FALCOR_GPIS_RENDERER="macrofacet"`，再打开四个 Tungsten 入口之一的 `RenderGPIS.py`。可在面板切换相函数、反弹次数、方向光、地面和八叉树。恢复原入口时设置 `$env:FALCOR_GPIS_RENDERER="lattice"`。图内的 `GPIS.color` 是单样本线性 HDR，`GPIS.coverage` 是可选的单通道体积首碰指示量，地面和天空均为零。接入 AccumulatePass 后再做色调映射。
@@ -46,6 +47,8 @@ python -B Scene/DragonGPIS/RenderGPIS.py --renderer macrofacet --phase ggx --wid
 |---|---|
 | `--phase conductor` | 默认。将颜色用作理想导体的法向反射率，主光用解析相函数与 Schlick 菲涅耳。忽略额外的材质粗糙度和漫反射。 |
 | `--phase ggx` | 从解析可见法线分布抽一个法线，复用原有 GGX 金属度与粗糙度 BSDF 估计直接光和后续散射。适合对照原材质或渲染含漫反射的 Statue。 |
+| `--tracking integral` | 默认。逐体素累加光学厚度，阴影用确定性透射率。 |
+| `--tracking delta` | 自由程用 Delta Tracking，太阳阴影用 Ratio Tracking。在 Mogwai 的 Tracking 菜单中也可以切换。 |
 | `--max-bounces` | 默认最多 20 次路径延续。第 3 次起使用俄罗斯轮盘赌。设为 0 时只保留首段的直接光或未命中的背景。 |
 | `--direct-only`、`--primary` | 分别用于只看首碰直接光、只看首碰材质与覆盖率。 |
 | `--octree-sigma`、`--no-octree` | 默认用 3σ 八叉树跳过正侧远区。负侧内部仍可能衰减光线。关闭八叉树可检查该截断的影响。 |
@@ -60,6 +63,19 @@ python -B Scene/TungstenGPIS/ValidateMacrofacet.py
 ```
 
 第一个测试比较均匀薄层和正反梯度薄层的解析解。第二个实验在 Dragon 下分别渲染 1、4、16 spp 和独立的高采样参考图。它先检查原 Lattice 参数以及三个低采样检查点的逐像素一致性，再复用此前的 2048 spp 参考图。加 `--fresh` 可强制重算。各 pass 预热后单独测量 GPU 中位耗时，不含累积、加载或读回。两个报告在 `build/TungstenGPIS/macrofacet/DragonGPIS/report.html` 和其子目录 `ggx/report.html`。
+
+### 比较积分和 Delta Tracking
+
+两个模式共享同一组 GPIS 参数、八叉树裁剪、体素内线性化、材质和散射逻辑。首次启用 Delta 时，GPU 从解码后的三线性网格[构建上界](../../Source/RenderPasses/LatticeGPIS/MacrofacetMajorants.cs.slang)。每块覆盖 $4^3$ 个体素，存一个 32 位浮点数，与最小八叉树叶块对齐。每个体素用角点的 $\mu/\sigma$ 范围、边差分以及最小 $\sigma,\ell$ 约束方向消光率。上界缓存在显存中，换相机、随机种子或切回积分时可以复用，重新载入资产时失效。
+
+[Delta 路径](../../Source/RenderPasses/LatticeGPIS/MacrofacetDelta.slang) 沿块上界 $M$ 采样泊松候选点。设候选所在体素的整段长度为 $d$，原积分器算出的光学厚度为 $\tau$。接受概率为 $p=\tau/(Md)$，阴影射线将透射率乘以 $1-p$。接受后将候选点在段内的相对位置 $u$ 换成局部光学厚度 $u\tau$，用原有逆函数还原位置，保留段内变化的首碰分布。没有候选点的块可直接跳过。振幅接近零、数值极端或上界乘体素宽度超过 4 的块回退到逐格积分。两条路径都保留原有 3σ 截断和局部独立性近似。
+
+```powershell
+python -B Scene/TungstenGPIS/ValidateMacrofacetTracking.py --width 256 --spp 256 --batches 16 --frames 32
+python -B Scene/TungstenGPIS/ValidateMacrofacetTracking.py --width 256 --spp 256 --batches 16 --frames 32 --level 4
+```
+
+报告位于 `build/TungstenGPIS/macrofacet-tracking/DragonGPIS/<phase>-<LOD>/report.html`。默认用原始网格和 GGX，粗层需要已有的相应 LOD 资产。比较脚本在相同相机和成对种子下分别测量首碰覆盖率、条件命中距离、完整光照和每帧 GPU 耗时，计时不含上界预计算。有限采样下两张图的差值包含噪声，报告同时给出分批估计的标准误。
 
 ### Dragon 的 Macrofacet 跨 LOD 验证
 

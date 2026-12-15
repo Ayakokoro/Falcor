@@ -22,6 +22,39 @@
 
 namespace MeshSDF
 {
+std::map<std::string, double> readAcfStats(const std::filesystem::path& path)
+{
+    openvdb::initialize();
+    openvdb::io::File file(path.string());
+    file.open();
+    const auto mean = file.readGridMetadata("mean_L1");
+    FALCOR_CHECK(mean && (*mean)["gpis.acfVersion"] && mean->metaValue<int32_t>("gpis.acfVersion") == 1,
+                 "Expected a mesh with a fitted multiscale ACF in '{}'.", path);
+    std::map<std::string, double> result;
+    const auto fine = file.readGridMetadata("sdf");
+    result["Spacing"] = fine->metaValue<float>("gpis.latticeSpacing");
+    // Original v1 assets predate the selectable upper bound.
+    result["SplitLimit"] = (*mean)["gpis.acfSplitLimit"] ? mean->metaValue<float>("gpis.acfSplitLimit") : kLegacyAcfSplit;
+    result["ExtendedNodes"] = (*mean)["gpis.acfExtendedNodes"] ? double(mean->metaValue<int64_t>("gpis.acfExtendedNodes")) : 0.;
+    if ((*mean)["gpis.acfRangeCells"])
+    {
+        result["RangeCells"] = mean->metaValue<int32_t>("gpis.acfRangeCells");
+        result["ChangedNodes"] = double(mean->metaValue<int64_t>("gpis.acfChangedNodes"));
+        for (const std::string prefix : {"Voxel", "Surface"})
+        {
+            for (const std::string key : {"Pairs", "ValidationPairs"})
+                result[prefix + key] = double(mean->metaValue<int64_t>("gpis.acf" + prefix + key));
+            for (const std::string key : {"MaxDistance", "LocalRMSE", "LongRMSE", "ValidationLocalRMSE", "ValidationLongRMSE"})
+                result[prefix + key] = mean->metaValue<float>("gpis.acf" + prefix + key);
+        }
+    }
+    for (const std::string key : {"Nodes", "SplitNodes", "ValidationPairs"})
+        result[key] = double(mean->metaValue<int64_t>("gpis.acf" + key));
+    for (const std::string key : {"SingleRMSE", "MultiRMSE", "ValidationSingleRMSE", "ValidationMultiRMSE", "MeanSplit", "MaxSplit"})
+        result[key] = mean->metaValue<float>("gpis.acf" + key);
+    return result;
+}
+
 namespace
 {
 void appendMaterial(openvdb::GridPtrVec& grids, const MeshDistanceField& mesh, const openvdb::FloatGrid& mean,
@@ -55,6 +88,13 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
             FALCOR_CHECK(std::isfinite(*ell) && *ell > 0.f, "Fine GP correlation length must be positive and finite.");
         const auto& mode = options.lod->momentFit;
         FALCOR_CHECK(mode == "none" || mode == "gradient" || mode == "surface", "Expected moment_fit none, gradient or surface.");
+        FALCOR_CHECK(!options.lod->multiscaleACF || mode != "none", "Multiscale ACF requires moment_fit='gradient' or 'surface'.");
+        const int range = options.lod->acfRangeCells;
+        FALCOR_CHECK(range == 0 || (options.lod->multiscaleACF && range >= 2 && range <= 64),
+                     "acf_range_cells must be zero or 2..64 with multiscale_acf enabled.");
+        const float limit = options.lod->acfSplitLimit;
+        FALCOR_CHECK(limit >= 0.f && limit <= kMaxAcfSplit && (options.lod->multiscaleACF || limit == kMaxAcfSplit),
+                     "acf_split_limit must be in [0, 0.99] and requires multiscale_acf.");
     }
     const uint64_t plane = uint64_t(n) * n;
     FALCOR_CHECK(plane <= std::numeric_limits<size_t>::max() / sizeof(float) / n, "SDF sample count exceeds addressable memory.");
@@ -151,6 +191,17 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
             grids.insert(grids.end(), {spatial.precisionDiag, spatial.precisionOff});
             minEll = spatial.minEll;
             maxEll = spatial.maxEll;
+            if (options.lod->multiscaleACF)
+            {
+                grids.push_back(MeshSpatial::fitMultiscale(*grid, coarse, spatial, sigma, ell,
+                                                            options.lod->acfRangeCells, options.lod->acfSplitLimit));
+                coarse.mean->insertMeta("gpis.acfVersion", openvdb::Int32Metadata(1));
+                // Bound independently interpolated Q and beta throughout each cell, including
+                // between nodes. Both components share the shortest-length world lattice.
+                const float split = coarse.mean->metaValue<float>("gpis.acfMaxSplit");
+                minEll /= std::sqrt(1.f + 2.5f * split);
+                maxEll /= std::sqrt(1.f - split);
+            }
         }
         else
             for (auto it = coarse.ell->cbeginValueOn(); it; ++it)

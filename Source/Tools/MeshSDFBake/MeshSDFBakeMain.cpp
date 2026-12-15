@@ -23,6 +23,9 @@ int main(int argc, char** argv)
     args::ValueFlag<std::string> layerAxis(parser, "axis", "Local albedo position terms: none, x, y, z or xyz.", {"material-layer-axis"});
     args::Flag fitLod(parser, "", "Also fit a coarse GP mean, amplitude and length and refit its surface material.", {"fit-lod"});
     args::Flag spatialFit(parser, "", "Fit a directional ray kernel from the 3D coarse SDF residual.", {"spatial-fit"});
+    args::Flag multiscaleACF(parser, "", "Fit two gradient-matched scales to the residual ACF. Requires --moment-fit gradient or surface.", {"multiscale-acf"});
+    args::ValueFlag<int> acfRange(parser, "N", "Include distant voxel and surface pairs up to N coarse cells (2..64). Requires --multiscale-acf.", {"acf-range-cells"});
+    args::ValueFlag<float> acfSplitLimit(parser, "beta", "Maximum fitted split (0..0.99, default 0.99). Use 0.84 for the original range.", {"acf-split-limit"});
     args::ValueFlag<std::string> momentFit(parser, "mode", "Fit surface gradient covariance. Use gradient for ACF amplitude or surface for surface variance.", {"moment-fit"});
     args::ValueFlag<int> coarseResolution(parser, "K", "Project the fine SDF directly onto K nodes per axis (default floor(N/2)+1).", {"coarse-resolution"});
     args::ValueFlag<int> coarseMaterialResolution(parser, "M1", "Material cells per coarse axis (default scales with geometry).", {"coarse-material-resolution"});
@@ -51,13 +54,21 @@ int main(int argc, char** argv)
         {
             auto& lod = options.lod.emplace();
             lod.spatialFit = bool(spatialFit);
+            lod.multiscaleACF = bool(multiscaleACF);
+            if (acfRange) lod.acfRangeCells = args::get(acfRange);
+            if (acfSplitLimit)
+            {
+                if (!multiscaleACF) throw std::invalid_argument("Enable --multiscale-acf to set --acf-split-limit.");
+                lod.acfSplitLimit = args::get(acfSplitLimit);
+            }
             if (momentFit) lod.momentFit = args::get(momentFit);
             if (coarseResolution) lod.coarseResolution = args::get(coarseResolution);
             if (coarseMaterialResolution) lod.coarseMaterialResolution = args::get(coarseMaterialResolution);
             if (fineAmplitude) lod.fineAmplitude = args::get(fineAmplitude);
             if (fineLength) lod.fineCorrelationLength = args::get(fineLength);
         }
-        else if (fineAmplitude || fineLength || coarseResolution || coarseMaterialResolution || spatialFit || momentFit)
+        else if (fineAmplitude || fineLength || coarseResolution || coarseMaterialResolution || spatialFit || momentFit ||
+                 multiscaleACF || acfRange || acfSplitLimit)
             throw std::invalid_argument("Enable --fit-lod to set the coarse grid or the fine GP prior.");
         const float spacing = MeshSDF::bake(args::get(mesh), args::get(output), n, args::get(padding), options);
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;

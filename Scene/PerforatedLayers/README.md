@@ -2,6 +2,96 @@
 
 原始 `PerforatedLayers.obj` 的前板有四个矩形孔，后板实心。`RenderGPIS.py` 的默认细层振幅 σ 为 0.002，相关长度 ℓ 为 0.045。两板厚度均为 2/9，中心间距 d 为 0.7。原来的网格、材质和 VDB 烘焙流程保持不变。
 
+## 从三角形网格拟合双尺度 ACF
+
+`ValidateMultiscaleACF.py` 从原始 OBJ 直接烘焙一份含精细场和粗场的 VDB。原始后板为实心，额外的对齐孔版本把前板复制到后板位置，保留后板的纹理颜色。两层始终在同一个场里。精细场、粗均值和单尺度、双尺度两种过滤结果共用相机采样。单尺度与双尺度读取同一个粗场，只有渲染开关不同。该测试独立于后文预先构造的 `.gpis` 孔壁剖面实验。
+
+在仓库根目录执行以下命令。
+
+```powershell
+./tools/.packman/cmake/bin/cmake.exe --build build/windows-vs2022 --config Release --target LatticeGPISPass MeshSDFBake FalcorTest
+./build/windows-vs2022/bin/Release/FalcorTest.exe -s 'Mesh.*Tests.cpp'
+$release = (Resolve-Path build/windows-vs2022/bin/Release).Path
+$env:PATH = "$release;$env:PATH"
+$env:PYTHONPATH = "$release/python"
+python -B Scene/PerforatedLayers/ValidateMultiscaleACF.py --size 64 --samples 512 --fine 129 --coarse 17 --rear both
+python -B Scene/PerforatedLayers/ValidateMultiscaleACF.py --size 18 --samples 1024 --fine 129 --coarse 17 --rear aligned --output build/PerforatedLayers/multiscale-acf/matched
+```
+
+输出在 `build/PerforatedLayers/multiscale-acf/` 和其 `matched/` 子目录中。打开 `report.html` 查看首碰反照率、首碰后板概率和穿过两板的概率。参考图使用精细 SDF 和指定的 GP 先验。测量区域选取投影到 z = 0 时像素中心横纵坐标均在 ±0.85 内的像素，每个分辨率的边界像素覆盖不同。图像指标应在同一分辨率内比较。`metrics.json` 中另有减去采样噪声偏差的分批估计和标准误。
+
+### 烘焙与加载
+
+- Python 使用 `falcor.bake_mesh_sdf(mesh, output, 129, fit_lod=True, coarse_resolution=17, moment_fit="surface", multiscale_acf=True)`。命令行使用 `MeshSDFBake.exe mesh.obj output.vdb -r 129 --fit-lod --coarse-resolution 17 --moment-fit surface --multiscale-acf`。材质选项与原来一致。`gradient` 使用体内残差振幅，`surface` 使用表面样本振幅，二者都先拟合表面梯度协方差。
+- `falcor.read_mesh_acf_stats(output)` 读取 `mean_L1` 的拟合统计。每个粗节点新增 `acf_split_L1` 中一个 float。加载后复用 GPU 方向精度矩阵记录中的空闲分量。
+- 在 `LatticeGPISPass` 中选择 `sdfLOD="filtered"` 并开启 `sdfDirectionalKernel`。包含拟合数据时默认使用双尺度，取消勾选 **Multiscale ACF** 或设置 `multiscaleACF=False` 可切回单尺度。旧文件和未启用多尺度的烘焙维持原有逻辑。该开关与 `.gpis` 的 `latticeMode` 分开。
+
+### 模型和验证范围
+
+固定粗均值、振幅 σ 和方向精度矩阵 Q。对位移 h，令 \(t=\mathbf h^\top Q\mathbf h/2\)。在单个局部平稳窗口内拟合归一化相关函数
+
+\[
+\rho_\beta(\mathbf h) =
+\tfrac{2}{7}\exp[-(1+2.5\beta)t] +
+\tfrac{5}{7}\exp[-(1-\beta)t].
+\]
+
+两项方差占比固定。在 β 为零时与单尺度核同分布。两项精度的方差加权平均为 Q，连续核在固定局部参数下保持场值方差 σ² 和梯度协方差 σ²Q。空间插值引入的参数导数、有限格距和核截断会造成实际统计偏差。这族核只能使同一 Q 下的有限距离相关性上升或维持原值，无法拟合负相关。
+
+每个有效节点使用至多 9³ 个细网格点，在 3 个轴向和 6 个面对角方向测量细 SDF 与粗三线性均值的残差。以细网格步长为单位，采样间隔取粗细体素宽度比的四分之一并四舍五入，至少为 1。各位移的重叠点对分别中心化，两端方差和协方差都加上独立细 GP 先验。用 1、2、4 步的归一化相关性按点对数加权，在 [0, 0.84] 中以 0.02 为步长搜索 β，超过 0.84 后用 0.005，默认上限为 0.99。搜索只取上限以内的候选值，并始终包含上限本身。观测不足或 MSE 改善不超过 10⁻⁶ 时保留 β = 0。第 3 步只用于验证距离插值，数据仍来自同一个局部窗口。
+
+渲染时使用两组独立沿线系数，共用 Δ = 0.5 × 保守最短相关长度和 3 倍各自相关长度的支撑范围。两路端点场值和导数相加后每段只生成一个三次 Hermite 多项式。反射射线对两路之和施加一次联合条件约束。每路增量缓存最多 32 对高斯系数，更宽的支撑范围会回退到完整求和。
+
+在 129³ → 17³ 的设置下，轴向最大训练距离为 0.13，而板中心间距为 0.7。局部 ACF 误差下降不保证跨板联合可见性得到恢复，应将后者作为独立的渲染指标。
+
+### 加入跨体素和跨表面的长距离点对
+
+`acf_range_cells` 设置用粗体素宽度计量的最大点对距离。默认 0 复现上述局部拟合，开启时取 2 至 64 的整数，并同时启用 `multiscale_acf`。命令行烘焙器的同名选项为 `--acf-range-cells`。本实验取 8，覆盖 1.04 个世界单位。无需更改材质或渲染器选项。
+
+```python
+f.bake_mesh_sdf(mesh, output, 129, fit_lod=True, coarse_resolution=17,
+                moment_fit="surface", multiscale_acf=True, acf_range_cells=8)
+print(f.read_mesh_acf_stats(output))
+```
+
+在已设置上述 Python 环境的终端运行对照实验。分别打开 `build/PerforatedLayers/long-range-acf/report.html` 和 `matched/report.html`。报告同时列出局部 ACF、长距离 ACF、反照率与可见性误差，检查两份文件的格距是否一致。
+
+```powershell
+python -B Scene/PerforatedLayers/ValidateMultiscaleACF.py --size 64 --samples 512 --fine 129 --coarse 17 --rear both --acf-range-cells 8
+python -B Scene/PerforatedLayers/ValidateMultiscaleACF.py --size 18 --samples 1024 --fine 129 --coarse 17 --rear aligned --acf-range-cells 8 --output build/PerforatedLayers/long-range-acf/matched
+```
+
+沿三个坐标轴，在每个粗网格列的横截面取最多 7×7 条平行线，横向半宽为 0.9 个粗体素。用相同横向位置构造两类观测。
+
+- **跨体素**。沿轴向平移 2、4、8 等粗体素宽度，另补上用户指定的最大距离。两端与细表面的距离都不超过一个粗体素宽度，取细、粗三线性场之差。
+- **跨表面**。细三线性 SDF 在坐标线的每个细区间上是线性的。求符号变化的根，在各根处取残差 \(g=-\mu_F\)，以实际根间距配对，下限为 1.5 个粗体素。按进入、离开方向组合分组。每个起点最多保留 32 个目标。这里的跨表面指沿线不同的穿越事件，可以来自同一物体的不同面。
+
+两类点对均按轴和两端最近的粗节点分组，分别中心化两端残差并计入细 GP 先验。约四分之一的采样线留作组内验证，训练与验证各自跳过方差退化或样本不足的组。计数为有效观测次数，邻域可能重叠。每组用训练样本的平均实际间距 \(d\) 和两端节点的方向长度来估计沿线相关性。单个分量的预测为
+
+\[
+\rho(d;\ell_a,\ell_b)=
+\sqrt{\frac{2\ell_a\ell_b}{\ell_a^2+\ell_b^2}}
+\exp\left[-\frac{d^2}{\ell_a^2+\ell_b^2}\right].
+\]
+
+方向长度按两端各自的 Q 和 β 计算，沿用 2/7 和 5/7 的方差占比。该式近似连续的一维卷积，实际渲染还包含格点离散化、核截断和参数插值。只对两端均有有效局部拟合的点对优化。每个节点分别计算局部、跨体素和跨表面三类均方误差之和，每类内部按点对数加权。固定相邻节点，依次搜索本节点的 β。分别从局部解和最大尺度分离开始，最多各迭代 5 轮，保留包含原解在内总损失最小的一组。局部误差可能因此增加。所有点对与优化表都只在烘焙时使用，最终仍输出同一个 `acf_split_L1`。
+
+### 验证尺度分离上限
+
+在同一方向上，长尺度相关长度为 \(\ell_{\rm long}=\ell_{\rm eff}/\sqrt{1-\beta}\)，其中 \(\ell_{\rm eff}\) 为由 Q 确定的单尺度长度。把 β 上限从 0.84 放宽到 0.99，允许的最大长度从 2.5 倍增至 10 倍。各节点仍由数据确定 β。长尺度支撑范围扩大后，单次求和可能访问更多格点。
+
+启用 `multiscale_acf=True` 时，Python 用 `acf_split_limit` 指定上限，命令行用 `--acf-split-limit`。局部拟合与长距离优化共用这个上限，取值范围为 [0, 0.99]。复现原有实验时，在前面的 `ValidateMultiscaleACF.py` 命令后加 `--acf-split-limit 0.84`。原有 VDB 可直接加载，重新烘焙才会重新拟合 β。`falcor.read_mesh_acf_stats` 返回的 `SplitLimit` 和 `ExtendedNodes` 分别记录上限和 β 超过 0.84 的节点数，对应 `mean_L1` 中的 `gpis.acfSplitLimit` 和 `gpis.acfExtendedNodes`。
+
+以下测试固定 129³ → 17³ 和 8 个粗体素的点对范围，分别烘焙两个上限。前两项使用每份文件自己的 Δ = 0.5 × 最短相关长度下界。第三项用 MSVC 编译 `MatchACFSpacing.cpp`，在单独的 VDB 副本上统一保守的长度上下界和格距，保留全部网格值。两组都用较小的格距。
+
+```powershell
+python -B Scene/PerforatedLayers/ValidateACFSplit.py --size 64 --samples 256 --rear both --frames 20
+python -B Scene/PerforatedLayers/ValidateACFSplit.py --size 18 --samples 1024 --rear aligned --frames 20 --output build/PerforatedLayers/acf-split/matched
+python -B Scene/PerforatedLayers/ValidateACFSplit.py --size 64 --samples 256 --rear aligned --frames 20 --match-spacing --output build/PerforatedLayers/acf-split/common
+```
+
+打开 `build/PerforatedLayers/acf-split` 及其 `matched`、`common` 子目录中的 `report.html`。报告分别比较 ACF 验证误差、双板透射率、通过前板后命中后板的条件概率和首碰反照率。GPU 耗时取预热后 20 帧 1 spp 首碰渲染的中位数，排除读回。每帧计时和配对统计见同一目录下的 `metrics.json`。
+
 ## 复现实验
 
 从仓库根目录使用已构建 LatticeGPISPass 的 Windows Release 环境。两个渲染器都由该插件提供。CPU 参考及离线分析使用 NumPy。

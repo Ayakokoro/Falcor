@@ -170,6 +170,8 @@ void writeEmptyGuides(uint2 pixel)
 #include "SunriseLighting.slang"
 #endif
 
+#include "ShaderballLighting.slang"
+
 float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
 {
 #if GPIS_MESH_CLIPMAP && (!GPIS_SDF_LOD || GPIS_SDF_SKY || GPIS_SDF_SUN)
@@ -190,24 +192,7 @@ float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
     return environment + key * float3(3.f, 2.8f, 2.5f);
 #endif
 #else
-    // The reference shaderball uses a one-sided 5 x 5 quad rotated 160 degrees about X.
-    static const float invPi = 0.31830988618f;
-    static const float3 lightCenter = float3(0.f, 5.f, 2.01f);
-    static const float3 lightNormal = float3(0.f, -0.93969262f, 0.34202014f);
-    static const float3 lightZAxis = float3(0.f, -0.34202014f, -0.93969262f);
-    float facing = dot(direction, lightNormal);
-    if (facing != 0.f)
-    {
-        float t = dot(lightCenter - origin, lightNormal) / facing;
-        float3 offset = origin + t * direction - lightCenter;
-        if (t > 0.f && abs(offset.x) <= 2.5f && abs(dot(offset, lightZAxis)) <= 2.5f)
-        {
-            lightDistance = t;
-            return facing < 0.f ? float3(300.f, 300.f, 200.f) * (invPi / 25.f) : float3(0.f);
-        }
-    }
-    lightDistance = 1.e30f;
-    return float3(2.5f, 2.5f, 1.5f) * (0.25f * invPi);
+    return shaderballLight(origin, direction, lightDistance);
 #endif
 }
 
@@ -500,6 +485,11 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         if (bounce == 0) writePrimaryGuides(pixel, normal, distance, albedo, float2(1.f, 0.f), groundHit, cloudWeight);
 #endif
         if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(albedo, hitAlpha); return; }
+#ifdef GPIS_SHADERBALL_REFERENCE
+        throughput *= albedo;
+        if (groundHit) direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0x165667b1u));
+        else direction = normalize(reflect(direction, normal));
+#else
 #if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
         // Reuse one material draw for direct light and the continuation ray.
         bool useBSDF = CB.gSdfUseBSDF != 0u && !groundHit;
@@ -537,6 +527,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         }
 #endif
         direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0x165667b1u));
+#endif
 #else
         if (bounce == 0) writePrimaryGuides(pixel, normal, distance, float3(0.15f, 0.8f, 0.5f), float2(0.f, 1.f), groundHit, cloudWeight);
         if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(0.15f, 0.8f, 0.5f, hitAlpha); return; }

@@ -10,6 +10,7 @@ public:
     Falcor::AABB bounds() const { return mBounds; }
     void bind(const Falcor::ShaderVar& field) const;
     void prepareOctree(Falcor::ref<Falcor::Device> device, float band);
+    Falcor::ref<Falcor::Buffer> buildMacroMajorants(Falcor::ref<Falcor::Device> device) const;
     uint32_t octreeNodeCount() const { return mpNodes ? mpNodes->getElementCount() : 0; }
     void validateLattice(float spacingInEll, float radiusInEll, bool twoLevel, Falcor::float2 baseEll) const;
 
