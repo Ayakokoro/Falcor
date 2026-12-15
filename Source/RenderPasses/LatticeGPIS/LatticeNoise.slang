@@ -178,8 +178,8 @@ struct VaryingLatticeSample
     float fixedSlope; // axial derivative holding local sigma and ell fixed
     float dY;      // gradient contribution from changing the parameters
     float2 parameterResponse; // partial derivatives with respect to local sigma and ell
-#if GPIS_MULTISCALE_ACF
-    float splitResponse; // partial derivative with respect to the ACF split
+#if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
+    float splitResponse; // derivative w.r.t. lane w (ACF split, second length, or mixing angle)
 #endif
     float variance;
 };

@@ -1,0 +1,38 @@
+"""Procedural reconstruction of Checkerboards, Vicini et al. (2021), Fig. 11."""
+
+boards = PBRTDiffuseMaterial("Opaque checker tiles")
+boards.baseColor = float4(1)
+boards.loadTexture(MaterialTextureSlot.BaseColor, "Albedo.png")
+boards.doubleSided = True
+boards.thinSurface = True
+mesh = TriangleMesh.createFromFile("Checkerboards.obj", False)
+sceneBuilder.addMeshInstance(sceneBuilder.addNode("Checkerboards"), sceneBuilder.addTriangleMesh(mesh, boards))
+
+# Keep the solid receiver out of the geometry used for ray supervision.
+ground = PBRTDiffuseMaterial("Neutral receiver")
+ground.baseColor = float4(.265, .29, .268, 1)
+floor = TriangleMesh()
+for x, z in ((-1.533, .311), (.311, 1.533), (1.533, -.311), (-.311, -1.533)):
+    floor.addVertex(float3(x, 0, z), float3(0, 1, 0), float2(x, z))
+floor.addTriangle(0, 1, 2)
+floor.addTriangle(0, 2, 3)
+sceneBuilder.addMeshInstance(sceneBuilder.addNode("Receiver"), sceneBuilder.addTriangleMesh(floor, ground))
+
+sky = EnvMap("../EnvMap/White.exr")
+sky.intensity = 1.0
+sceneBuilder.envMap = sky
+sun = DirectionalLight("Warm key")
+sun.direction = float3(-1.068, -1, 0)
+sun.intensity = float3(17.1, 12.35, 8.2)
+sceneBuilder.addLight(sun)
+
+camera = Camera()
+camera.position = float3(-2.28966, 1.61213, 3.45445)
+camera.target = float3(0, .92085, 0)
+camera.up = float3(0, 1, 0)
+camera.aspectRatio = 1.0
+camera.frameHeight = 24.0
+camera.focalLength = 28.97056
+camera.nearPlane = .01
+camera.farPlane = 100.0
+sceneBuilder.addCamera(camera)

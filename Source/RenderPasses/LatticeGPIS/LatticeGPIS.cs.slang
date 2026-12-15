@@ -67,6 +67,9 @@ float3 sampleGPISDiffuse(float3 normal, uint key)
 #endif
 
 RWTexture2D<float4> gOutput;
+#ifdef GPIS_VISIBILITY_PAIR
+RWTexture2D<float4> gVisibilityPair, gCosinePair;
+#endif
 #ifdef GPIS_WRITE_NORMAL_DEPTH
 RWTexture2D<float4> gNormalDepth;
 #endif
@@ -102,6 +105,8 @@ struct PassParameters
     uint gSdfPrimaryDistance;
 #if GPIS_BAKED_MATERIAL
     uint gSdfCoupled;
+    float3 gSdfFixedAlbedo;
+    uint gSdfFrostbiteDiffuse;
     uint gSdfUseBSDF;
     float gSdfRoughness;
     float gSdfMetallic;
@@ -110,6 +115,9 @@ struct PassParameters
 #endif
 #if GPIS_SDF_SUN
     float3 gSunDirection;
+#ifdef GPIS_VISIBILITY_PAIR
+    float3 gProbeDirection;
+#endif
     float3 gSunIrradiance;
     float gSunSkyScale;
 #endif
@@ -215,13 +223,13 @@ float groundDistance(float3 origin, float3 direction)
 #endif
 
 #if GPIS_SDF_SUN
-bool sunVisible(float3 hit, float3 gradient, uint flightSeed, uint groupIndex, float spacing, bool conditioned)
+bool sunVisible(float3 hit, float3 gradient, uint flightSeed, UnifiedPath path, float spacing, bool conditioned, float3 toLight)
 {
 #ifdef GPIS_SDF_GROUND
-    if (groundDistance(hit, CB.gSunDirection) > 0.f) return false;
+    if (groundDistance(hit, toLight) > 0.f) return false;
 #endif
     float2 span = float2(0.f, 1.e30f);
-    if (!clipBox(hit, CB.gSunDirection, gField.boundsMin, gField.boundsMax, span)) return true;
+    if (!clipBox(hit, toLight, gField.boundsMin, gField.boundsMax, span)) return true;
     // Condition a new 1D flight at the exact root using its unnormalized
     // gradient. An origin offset would invalidate the birth constraint.
     float distance, cloudWeight;
@@ -229,8 +237,8 @@ bool sunVisible(float3 hit, float3 gradient, uint flightSeed, uint groupIndex, f
 #if GPIS_BAKED_MATERIAL
     SdfMaterialHit ignoredMaterial;
 #endif
-    return !unifiedGPISIntersect(hit, CB.gSunDirection, span.x, span.y, latticeHash(flightSeed ^ 0x94d049bbu),
-                                spacing, CB.gKernelRadiusInEll, CB.gFieldBandSigma, conditioned, gradient, groupIndex,
+    return !unifiedGPISIntersect(hit, toLight, span.x, span.y, latticeHash(flightSeed ^ 0x94d049bbu),
+                                spacing, CB.gKernelRadiusInEll, CB.gFieldBandSigma, conditioned, gradient, path,
                                 distance, ignoredGradient, cloudWeight
 #if GPIS_BAKED_MATERIAL
                                 , ignoredMaterial
@@ -247,6 +255,10 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
     uint2 pixel = threadID.xy;
     if (any(pixel >= CB.gFrameDim)) return;
+#ifdef GPIS_VISIBILITY_PAIR
+    gVisibilityPair[pixel] = 0.f;
+    gCosinePair[pixel] = 0.f;
+#endif
     uint seed;
     float3 cameraRay = gpisCameraRay(pixel, CB.gFrameDim, CB.gSeed, CB.gCameraU, CB.gCameraV, CB.gCameraW, seed);
     float3 origin = CB.gCameraPosition;
@@ -257,6 +269,14 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
 
 #if GPIS_UNIFIED_FIELD
+    UnifiedPath path = {};
+    path.groupIndex = groupIndex;
+#if GPIS_MIXTURE
+    // One independent Bernoulli draw per camera sample. Keep all existing
+    // random streams intact, including the deterministic weight 0 and 1 cases.
+    float uComponent = (float(latticeHash(seed ^ 0x47b61a2eu) >> 9) + 0.5f) / 8388608.f;
+    path.secondComponent = uComponent >= gField.mixtureWeight;
+#endif
 #if GPIS_TABULATED
     float spacing = CB.gLatticeSpacingInEll; // Scaled by each object's minimum ell or by each stationary level.
 #elif GPIS_NATIVE_GRID
@@ -338,7 +358,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         {
 #if GPIS_UNIFIED_FIELD
             hit = unifiedGPISIntersect(origin, direction, span.x, span.y, flightSeed, spacing, CB.gKernelRadiusInEll,
-                                       CB.gFieldBandSigma, conditionSurface, birthGradient, groupIndex, distance, gradient, cloudWeight
+                                       CB.gFieldBandSigma, conditionSurface, birthGradient, path, distance, gradient, cloudWeight
 #if GPIS_BAKED_MATERIAL
                                        , materialHit
 #endif
@@ -382,14 +402,20 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         previousWasCloud = cloudHit;
         cloudWeight = cloudHit ? 1.f : 0.f;
 #elif GPIS_NATIVE_GRID
-        // Fixed assets are standalone. Only spatial clipmaps carry a mixture weight.
+        // Fixed assets are standalone. Only spatial clipmaps carry a cloud weight.
         cloudWeight = GPIS_BAKED_CLOUD != 0 ? 1.f : 0.f;
+#endif
+        // Keep the GP derivative for conditioning subsequent flights, including
+        // sun rays. Only the BSDF and the reported shading guides see this normal.
+        float3 shadingGradient = gradient;
+#if GPIS_TRANSVERSE_MODE == 7
+        if (hit) shadingGradient = canopyShadingNormal(materialHit.indexPoint, direction, flightSeed, gradient);
 #endif
         if (CB.gPrimaryNormals != 0u)
         {
             writeEmptyGuides(pixel);
-            float n2 = dot(gradient, gradient);
-            float3 n = n2 > 0.f ? gradient * rsqrt(n2) : -direction;
+            float n2 = dot(shadingGradient, shadingGradient);
+            float3 n = n2 > 0.f ? shadingGradient * rsqrt(n2) : -direction;
             // Nonnegative world arclength denotes a hit; -1 keeps zero-distance hits distinct from misses.
             gOutput[pixel] = hit ? float4(dot(n, direction) > 0.f ? -n : n, distance) : float4(0.f, 0.f, 0.f, -1.f);
             return;
@@ -402,6 +428,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
             hit = true;
             distance = planeT;
             gradient = float3(0.f, 1.f, 0.f);
+            shadingGradient = gradient;
         }
 #endif
         if (!hit)
@@ -428,13 +455,13 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         if (groundHit) origin.y = 0.f;
 #endif
 #endif
-        float n2 = dot(gradient, gradient);
+        float n2 = dot(shadingGradient, shadingGradient);
         if (!(n2 > 0.f) && CB.gSdfPrimaryAlbedo == 0u)
         {
             if (bounce == 0) writePrimaryGuides(pixel, -direction, distance, float3(0.f), float2(1.f, 0.f), groundHit, cloudWeight);
             break;
         }
-        float3 normal = n2 > 0.f ? gradient * rsqrt(n2) : -direction;
+        float3 normal = n2 > 0.f ? shadingGradient * rsqrt(n2) : -direction;
         if (dot(normal, direction) > 0.f) normal = -normal;
 #if GPIS_TEXTURED_MESH
         pathLength += distance;
@@ -471,6 +498,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #else
         float3 albedo = sdfHitAlbedo(materialHit, CB.gSdfCoupled != 0u, flightSeed, rm);
 #endif
+        if (!groundHit && CB.gSdfFixedAlbedo.x >= 0.f) albedo = CB.gSdfFixedAlbedo;
 #elif GPIS_UNIFIED_FIELD && !GPIS_BAKED_MOUNTAIN
         float3 albedo = CB.gCloudColor;
         if (cloudWeight < 1.f)
@@ -494,7 +522,7 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         // Reuse one material draw for direct light and the continuation ray.
         bool useBSDF = CB.gSdfUseBSDF != 0u && !groundHit;
         GPISOpaqueBSDF bsdf = {};
-        if (useBSDF) bsdf = makeGPISBSDF(albedo, rm, dot(normal, -direction));
+        if (useBSDF) bsdf = makeGPISBSDF(albedo, rm, dot(normal, -direction), CB.gSdfFrostbiteDiffuse != 0u);
         else throughput *= albedo;
 #else
         // Cosine sampling cancels Lambert's cosine / pi term in the path weight.
@@ -502,10 +530,18 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
 #if GPIS_SDF_SUN
         float cosLight = saturate(dot(normal, CB.gSunDirection));
-        if (cosLight > 0.f && any(CB.gSunIrradiance > 0.f))
+        bool traceLight = any(CB.gSunIrradiance > 0.f);
+#ifdef GPIS_VISIBILITY_PAIR
+        traceLight = traceLight || bounce == 0;
+        float visibleA = 0.f;
+#endif
+        if (cosLight > 0.f && traceLight)
         {
-            if (sunVisible(origin, gradient, flightSeed, groupIndex, spacing, !groundHit))
+            if (sunVisible(origin, gradient, flightSeed, path, spacing, !groundHit, CB.gSunDirection))
             {
+#ifdef GPIS_VISIBILITY_PAIR
+                visibleA = 1.f;
+#endif
                 float3 response = float3(cosLight * 0.31830988618f);
 #if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
                 float ignoredPdf;
@@ -514,6 +550,19 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
                 radiance += throughput * CB.gSunIrradiance * response;
             }
         }
+#ifdef GPIS_VISIBILITY_PAIR
+        if (bounce == 0 && !groundHit)
+        {
+            // Independent 1D flights conditional on the same root and its full gradient.
+            // Probe B never changes the light transport or the continuation stream.
+            float cosB = saturate(dot(normal, CB.gProbeDirection));
+            float visibleB = 0.f;
+            if (cosB > 0.f && sunVisible(origin, gradient, flightSeed ^ 0x426e0aabu, path, spacing, true, CB.gProbeDirection))
+                visibleB = 1.f;
+            gVisibilityPair[pixel] = float4(1.f, visibleA, visibleB, visibleA * visibleB);
+            gCosinePair[pixel] = float4(visibleA * cosLight, visibleB * cosB, cosLight, cosB);
+        }
+#endif
 #endif
 #if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
         if (CB.gSdfDirectOnly != 0u) break;

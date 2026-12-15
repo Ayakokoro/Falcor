@@ -1,5 +1,6 @@
 #pragma once
 #include "Falcor.h"
+#include <optional>
 
 enum class MountainLOD : uint32_t { Fine, MeanOnly, Filtered };
 FALCOR_ENUM_INFO(MountainLOD, {{MountainLOD::Fine, "fine"}, {MountainLOD::MeanOnly, "meanOnly"}, {MountainLOD::Filtered, "filtered"}});
@@ -19,7 +20,8 @@ public:
     MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, MountainLOD lod,
                        Format format = Format::Mountain);
     MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, CloudLOD lod);
-    void bind(const Falcor::ShaderVar& field, bool suppressNoise = false, bool directionalKernel = true) const;
+    void bind(const Falcor::ShaderVar& field, bool suppressNoise = false, bool directionalKernel = true,
+              bool multiscale = true) const;
     const Falcor::AABB& bounds() const { return mBounds; }
     Falcor::int3 cells() const { return mCells; }
     float voxelSize() const { return mVoxelSize; }
@@ -28,14 +30,20 @@ public:
     float maxEll() const { return mMaxEll; }
     float kernelRadiusInEll() const { return mKernelRadiusInEll; }
     bool hasSpatialFit() const { return bool(mpSpatialPrecision); }
+    bool hasSignedPhase() const { return bool(mpPhase); }
     bool hasGradientMoments() const { return mGradientMoments; }
-    bool hasMultiscaleACF() const { return mMultiscaleACF; }
+    bool hasMixture() const { return mMixtureWeight.has_value(); }
+    float mixtureWeight() const { return mMixtureWeight.value_or(1.f); }
+    bool hasKernelPair() const { return bool(mpSecondPrecision) && !hasMixture(); }
+    bool hasMultiscaleACF() const { return mMultiscaleACF || hasKernelPair(); }
 
 private:
     MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, Format format,
                        const char* meanName, bool filtered, bool directional);
-    Falcor::ref<Falcor::Texture> mpMean, mpSigma, mpEll;
-    Falcor::ref<Falcor::Buffer> mpSpatialPrecision;
+    Falcor::ref<Falcor::Texture> mpMean, mpSigma, mpEll, mpPhase;
+    Falcor::ref<Falcor::Texture> mpSecondMean, mpSecondSigma;
+    Falcor::ref<Falcor::Buffer> mpSpatialPrecision, mpSecondPrecision;
+    std::optional<float> mMixtureWeight;
     bool mGradientMoments = false;
     bool mMultiscaleACF = false;
     Falcor::AABB mBounds;

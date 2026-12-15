@@ -332,7 +332,7 @@ struct ClipRayGrid
 ClipRayGrid beginClipRayGrid(float3 origin, float3 direction, float t, float limit, int objectIndex = 0)
 {
     ClipRayGrid grid;
-#if GPIS_TABULATED
+#if GPIS_TABULATED || (GPIS_NATIVE_GRID && defined(GPIS_GRID_ONLY))
     grid.level = objectIndex;
     grid.end = limit;
 #else

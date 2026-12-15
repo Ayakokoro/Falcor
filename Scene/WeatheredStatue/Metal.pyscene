@@ -1,0 +1,25 @@
+"""Statue by Artec 3D. https://www.artec3d.com/3d-models/statue
+The working copy is upright, scaled and closed at the base. See license.txt.
+"""
+stone = StandardMaterial("Metal")
+stone.baseColor = float4(0.7, 0.7, 0.7, 1.)
+stone.roughness = .20
+stone.metallic = 1.
+mesh = TriangleMesh.createFromFile("StatueClosed.obj", True)
+sceneBuilder.addMeshInstance(sceneBuilder.addNode("Statue"), sceneBuilder.addTriangleMesh(mesh, stone))
+
+sky = EnvMap("../Statue/studio_small_08_4k.hdr")
+sky.intensity = .35
+sceneBuilder.envMap = sky
+sun = DirectionalLight("Key")
+sun.direction = float3(.89, -.56, -.55)
+sun.intensity = float3(5., 4.75, 4.5)
+sceneBuilder.addLight(sun)
+camera = Camera()
+camera.position = float3(1.3, 1.27, 3.4)
+camera.target = float3(0., .94, 0.)
+camera.up = float3(0., 1., 0.)
+camera.frameHeight = 24.
+camera.focalLength = 36.
+camera.aspectRatio = 1.
+sceneBuilder.addCamera(camera)

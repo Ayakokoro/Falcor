@@ -1,6 +1,8 @@
 // One trilinear parameter field with an optional pair of stationary noise levels.
 // Decoded channels are mean, amplitude, correlation length (all world units), and cloud weight.
-// A multiscale mesh has no cloud and uses the fourth lane for the fitted split.
+// A multiscale mesh has no cloud and uses the fourth lane for the fitted
+// split or the second kernel's projected correlation length. A signed field
+// uses this lane for the mixing angle in radians, independent of lattice jitter.
 struct UnifiedFieldSample
 {
     float4 value, dx, dy, dz;
@@ -65,6 +67,12 @@ struct UnifiedFieldCell
             s.dx.z *= derivative;
             s.dy.z *= derivative;
             s.dz.z *= derivative;
+#if GPIS_KERNEL_PAIR
+            s.value.w = spatialLengthFromPrecision(s.value.w, derivative);
+            s.dx.w *= derivative;
+            s.dy.w *= derivative;
+            s.dz.w *= derivative;
+#endif
         }
 #endif
 #ifdef GPIS_DENSITY_FIRST
@@ -75,7 +83,7 @@ struct UnifiedFieldCell
     }
 };
 
-UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
+UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid, bool secondComponent = false)
 {
     bool transition = !GPIS_NATIVE_GRID && grid.level < gField.clipCount - 1 &&
                       (any(grid.cell == 0) || any(grid.cell == gField.clipResolution - 2));
@@ -89,16 +97,20 @@ UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid)
     [unroll] for (int j = 0; j < 8; ++j)
     {
         int3 node = grid.cell + int3(j & 1, (j >> 1) & 1, j >> 2);
-        cell.nodes[j] = transition ? clipTransitionNode(grid.level, node, parentOffset) : clipNode(grid.level, node);
+        cell.nodes[j] = transition ? clipTransitionNode(grid.level, node, parentOffset)
+                                   : clipNode(grid.level, node, secondComponent);
 #if GPIS_SPATIAL_FIT
         if (gField.spatialEnabled != 0u)
         {
 #if GPIS_GRADIENT_MOMENTS
             // d^T Q d is linear in Q, so trilinear interpolation agrees with
             // the full precision tensor used by the conditioned hit gradient.
-            SpatialPrecision precision = loadSpatialPrecision(node);
+            SpatialPrecision precision = loadSpatialPrecision(node, secondComponent);
             cell.nodes[j].z = projectSpatialPrecision(precision, grid.indexDir * grid.voxelWidth);
-#if GPIS_MULTISCALE_ACF
+#if GPIS_KERNEL_PAIR
+            SpatialPrecision second = gField.secondPrecision[spatialNodeIndex(node)];
+            cell.nodes[j].w = projectSpatialPrecision(second, grid.indexDir * grid.voxelWidth);
+#elif GPIS_MULTISCALE_ACF
             cell.nodes[j].w = precision.diagonal.w;
 #endif
 #else
@@ -140,6 +152,51 @@ struct UnifiedFlight
     uint seed;
     float spacing, radiusInEll, phase;
     VaryingBirth birth;
+#if GPIS_SIGNED_PHASE
+    float sharedZ; // One independent Gaussian for the entire flight, including skipped regions.
+
+    // Condition the local coefficients and the shared scalar together on
+    // the reflected ray's starting value and axial derivative. The two
+    // observations are rows of [sigma*cos(phi)*W, sigma*sin(phi)] and its
+    // derivative, where W denotes the local lattice weights.
+    [mutating] void conditionSigned(UnifiedFieldSample p, float3 indexDir, float2 target)
+    {
+        float sn, cs;
+        sincos(p.value.w, sn, cs);
+        float4 d = p.rayDerivative(indexDir);
+        // Remove sigma'/sigma times the first row from the second before
+        // computing the Gram matrix, preserving the angle's derivative.
+        float sigma = p.value.y;
+        if (sigma > 0.f)
+        {
+            target.y -= (d.y / sigma) * target.x;
+            d.y = 0.f;
+        }
+        LatticeProfile local;
+        local.sigma = sigma * cs;
+        local.ell = p.value.z;
+        local.gradientY = float2(d.y * cs - sigma * sn * d.w, d.z);
+        float2 sharedRow = float2(sigma * sn, d.y * sn + sigma * cs * d.w);
+        float2 prior;
+        float3 gram;
+        varyingBirthMoments(local, spacing, radiusInEll, local.gradientY, seed, phase, false, prior, gram);
+        gram += sharedRow.xxy * sharedRow.xyy;
+        float2 residual = target - (prior + sharedRow * sharedZ);
+        float2 gains = 0.f;
+        if (gram.x > 0.f)
+        {
+            float projection = gram.y / gram.x;
+            float conditional = gram.z - projection * gram.y;
+            if (conditional > 0.f) gains.y = (residual.y - projection * residual.x) / conditional;
+            gains.x = residual.x / gram.x - projection * gains.y;
+        }
+        else if (gram.z > 0.f) gains.y = residual.y / gram.z;
+        birth.profile = local;
+        birth.gains = gains;
+        birth.active = any(gains != 0.f);
+        sharedZ += dot(sharedRow, gains);
+    }
+#endif
     uint groupIndex;
     int2 cachedPairs; // Inclusive bounds for this flight's seed, phase and birth condition.
 
@@ -207,6 +264,9 @@ struct UnifiedFlight
             // Reject varying parameters before decoding the raw projected
             // precision. Only a constant kernel admits the bound below.
             if (any(lo.yz != hi.yz)) return 0.f;
+#if GPIS_SIGNED_PHASE
+            if (lo.w != hi.w) return 0.f;
+#endif
             float ell = hi.z;
 #if GPIS_GRADIENT_MOMENTS && GPIS_SPATIAL_FIT
             if (gField.spatialEnabled != 0u)
@@ -221,6 +281,10 @@ struct UnifiedFlight
             // Allow for rounding the phase addition and multiplication at both endpoints.
             float knotWidthBound = spacing + 2.4e-7f * cellEnd;
             bound = constantParameterNoiseBound(hi.y, ell, min(knotWidthBound, max(0.f, cellEnd - t)));
+#if GPIS_SIGNED_PHASE
+            // The shared coefficient can be conditioned even far from birth.
+            bound = abs(cos(hi.w)) * bound + abs(hi.y * sin(hi.w) * sharedZ);
+#endif
         }
         float margin = 1.e-5f * max(abs(lo.x), abs(hi.x));
         if (lo.x > bound + margin) return 1.f;
@@ -257,7 +321,26 @@ struct UnifiedFlight
 
     [mutating] VaryingLatticeSample noiseAt(float t, UnifiedFieldSample p, float3 indexDir)
     {
+#if GPIS_SIGNED_PHASE
+        // Mix before Hermite interpolation, so even a varying angle still
+        // gives one cubic per interval. Keep partials for the face cache
+        // and hit gradient, including the deterministic phase drift.
+        VaryingLatticeSample n = sampleProfile(t, p.rayProfile(indexDir));
+        float sn, cs;
+        sincos(p.value.w, sn, cs);
+        float4 d = p.rayDerivative(indexDir);
+        n.splitResponse = -sn * n.value + cs * p.value.y * sharedZ;
+        n.value = cs * n.value + sn * p.value.y * sharedZ;
+        n.fixedSlope *= cs;
+        n.parameterResponse = cs * n.parameterResponse + float2(sn * sharedZ, 0.f);
+        n.dY = dot(n.parameterResponse, d.yz) + n.splitResponse * d.w;
+        n.slope = n.fixedSlope + n.dY;
+        // Only the local Gaussian contributes random transverse slopes.
+        n.variance *= cs * cs;
+        return n;
+#else
         return sampleProfile(t, p.rayProfile(indexDir));
+#endif
     }
 };
 
@@ -344,9 +427,165 @@ int3 unifiedCellAfterJump(ClipRayGrid grid, float t)
 }
 
 #ifndef GPIS_GRID_ONLY
+#ifndef GPIS_TRANSVERSE_MODE
+#define GPIS_TRANSVERSE_MODE 0
+#endif
+
+#if GPIS_TRANSVERSE_MODE >= 2 && GPIS_TRANSVERSE_MODE != 5
+StructuredBuffer<uint> gTransverseLookup;
+StructuredBuffer<float4> gTransverseAxes;
+
+// Diagnostic conditional laws evaluated only after a root has been found.
+// Trilinear interpolation mixes probabilities, never the unsigned axes.
+float3 empiricalTransverseGradient(int3 cell, float3 f, float3 d, float axial, float2 z, uint seed, float3 fallback, float3 drift)
+{
+    if (abs(axial) < 1.e-6f) return fallback;
+    float support = 0.f;
+#if GPIS_TRANSVERSE_MODE == 2 || GPIS_TRANSVERSE_MODE == 6
+    float3 diagonal = 0.f, off = 0.f;
+#else
+    float total = 0.f;
+    float4 choices[16];
+#endif
+    [unroll] for (int j = 0; j < 8; ++j)
+    {
+        int3 offset = int3(j & 1, (j >> 1) & 1, j >> 2);
+        float3 w = lerp(1.f - f, f, float3(offset));
+        uint id = gTransverseLookup[spatialNodeIndex(cell + offset)];
+        [unroll] for (int k = 0; k < 2; ++k)
+        {
+            float4 component = gTransverseAxes[2u * id + uint(k)];
+            float3 a = component.xyz;
+            float weight = w.x * w.y * w.z * component.w;
+            support += weight;
+#if GPIS_TRANSVERSE_MODE == 2 || GPIS_TRANSVERSE_MODE == 6
+            diagonal += weight * a * a;
+            off += weight * a.xxy * a.yzz;
+#else
+#if GPIS_TRANSVERSE_MODE == 3 || GPIS_TRANSVERSE_MODE == 7
+            weight *= abs(dot(d, a));
+#endif
+            choices[2 * j + k] = float4(a, weight);
+            total += weight;
+#endif
+        }
+    }
+    if (support < 1.e-4f) return fallback;
+#if GPIS_TRANSVERSE_MODE == 2 || GPIS_TRANSVERSE_MODE == 6
+    // Unit-gradient second moment in world units, with an isotropic floor.
+    float scale = .95f / support;
+    float3 center = GPIS_TRANSVERSE_MODE == 6 ? drift : float3(0.f);
+    return latticeConditionedGradient(d, center, axial, 1.f, diagonal * scale + .05f / 3.f, off * scale, z);
+#else
+    if (total < 1.e-6f) return fallback;
+    float u = (float(latticeHash(seed ^ 0xe51b2f6du) >> 9) + .5f) / 8388608.f;
+    float threshold = u * total;
+    float cumulative = 0.f;
+    float3 axis = 0.f;
+    [unroll] for (int i = 0; i < 16; ++i)
+    {
+        if (choices[i].w > 0.f && cumulative <= threshold) axis = choices[i].xyz;
+        cumulative += choices[i].w;
+    }
+#if GPIS_TRANSVERSE_MODE == 7
+    // A common shading law for local extinction and GP hits. No axial derivative.
+    return dot(d, axis) > 0.f ? -axis : axis;
+#else
+    // Keep the cubic derivative exactly, capping only the transverse ratio.
+    float dotAxis = dot(d, axis);
+    float ratio = axial * sign(dotAxis) / max(abs(dotAxis), .05f);
+    float3 gradient = axial * d + ratio * (axis - dotAxis * d);
+    return gradient + (axial - dot(gradient, d)) * d;
+#endif
+#endif
+}
+#endif
+
+#if GPIS_TRANSVERSE_MODE == 7
+float3 canopyShadingNormal(float3 pos, float3 d, uint seed, float3 raw)
+{
+    int3 cell = clamp(int3(floor(pos)), int3(0), gField.mountainCells - 1);
+    // Resolved wood and its boundary retain the original geometry and normals.
+    // Wood sigma is .035 h; the trained canopy's lower bound exceeds .06 h.
+    [unroll] for (int j = 0; j < 8; ++j)
+    {
+        float sigma = clipNode(0, cell + int3(j & 1, (j >> 1) & 1, j >> 2)).y;
+        if (sigma > 0.f && sigma < .05f * gField.clipLevels[0].w) return raw;
+    }
+    return empiricalTransverseGradient(cell, saturate(pos - float3(cell)), d, -1.f, 0.f, seed, -d, 0.f);
+}
+#endif
+
+#ifdef GPIS_LOCAL_CHANNELS
+#include "Macrofacet.slang"
+StructuredBuffer<uint> gLocalLookup;
+StructuredBuffer<float> gLocalRates;
+
+// Invert one exponential optical-depth draw along the entire DDA flight.
+// Return false only when the original wood GP must handle this cell.
+bool localCanopyCell(ClipRayGrid grid, float3 d, float start, float stop, inout float remaining, out float eventT)
+{
+    eventT = -1.f;
+    uint ids[8];
+    uint largest = 0u;
+    [unroll] for (int i = 0; i < 8; ++i)
+    {
+        int3 node = grid.cell + int3(i & 1, (i >> 1) & 1, i >> 2);
+        ids[i] = gLocalLookup[spatialNodeIndex(node)];
+        largest = max(largest, ids[i]);
+    }
+    if (largest == 0xffffffffu) return false;
+    if (largest == 0u || !(stop > start)) return true;
+    UnifiedFieldCell localField;
+    [unroll] for (int i = 0; i < 8; ++i)
+    {
+        uint idx = ids[i] * GPIS_LOCAL_CHANNELS;
+        float projected = 0.f;
+#if GPIS_LOCAL_CHANNELS == 7
+        float3 diag = float3(gLocalRates[idx+1], gLocalRates[idx+2], gLocalRates[idx+3]);
+        float3 off = float3(gLocalRates[idx+4], gLocalRates[idx+5], gLocalRates[idx+6]);
+        projected = dot(diag, d*d) + 2.f * dot(off, d.xxy*d.yzz);
+#endif
+        localField.nodes[i] = float4(gLocalRates[idx], projected, 1.f, 0.f);
+    }
+    float lengthH = (stop - start) / grid.voxelWidth;
+    int steps = max(1, int(ceil(4.f * lengthH)));
+    float width = lengthH / float(steps);
+    float3 base = grid.p - float3(grid.cell) + (start - grid.begin) * grid.indexDir;
+    [loop] for (int j = 0; j < steps; ++j)
+    {
+        UnifiedFieldSample p = localField.evaluate(saturate(base + ((float(j) + .5f) * width) * d));
+        float rate = p.value.x;
+#if GPIS_LOCAL_CHANNELS == 7
+        float u = p.value.x;
+        float g = -p.rayDerivative(d).x;
+        float s = sqrt(max(p.value.y, 1.e-8f));
+        float v = g / s;
+        float projectedArea = v < -2.5f ? statTailMoments(v).x : v * statCdf(v) + statPdf(v);
+        rate = u < 5.99f ? statPdf(u) / max(statCdf(u), 1.e-20f) * s * max(0.f, projectedArea) : 0.f;
+#endif
+        if (rate > 0.f && remaining <= width * rate)
+        {
+            eventT = min(stop, start + (float(j) * width + remaining / rate) * grid.voxelWidth);
+            break;
+        }
+        remaining -= width * rate;
+    }
+    return true;
+}
+#endif
+
+// Values shared by every flight of one path, including shadow rays. A fresh
+// flight seed changes the 1D realization but does not pick a new mixture GP.
+struct UnifiedPath
+{
+    uint groupIndex;
+    bool secondComponent;
+};
+
 bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tFar, uint seed,
                           float spacing, float radiusInEll, float fieldBandSigma, bool conditioned, float3 birthGradient,
-                          uint groupIndex, out float hitDistance, out float3 hitGradient, out float cloudWeight
+                          UnifiedPath path, out float hitDistance, out float3 hitGradient, out float cloudWeight
 #if GPIS_BAKED_MATERIAL
                           , out SdfMaterialHit materialHit
 #endif
@@ -371,11 +610,14 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     bool linearEll = axes.x + axes.y + axes.z >= -1;
 #else
     UnifiedFlight initial = {};
-    initial.groupIndex = groupIndex;
+    initial.groupIndex = path.groupIndex;
     initial.cachedPairs = int2(0, -1);
     initial.seed = seed;
     initial.spacing = spacing;
     initial.radiusInEll = radiusInEll;
+#if GPIS_SIGNED_PHASE
+    initial.sharedZ = latticeGaussianPair(0, latticeHash(seed ^ 0x139bfc81u)).x;
+#endif
 #ifdef GPIS_RANDOM_LATTICE_PHASE
     // Separate hash stream from the Gaussian pairs. Keep the phase across
     // octree jumps and level changes, including the partial piece at birth.
@@ -399,11 +641,15 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     bool useOctree = (GPIS_TABULATED != 0 || !GPIS_NATIVE_GRID) && fieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
     float unknownEnd = 0.f;
     float birthEnd = conditioned ? 0.f : -1.f;
+#ifdef GPIS_LOCAL_CHANNELS
+    float remaining = -log((float(latticeHash(seed ^ 0x862fb5d9u) >> 9) + .5f) / 8388608.f);
+    useOctree = false; // A GP sign bound does not bound the local extinction.
+#endif
 #if !GPIS_LATTICE_MODE
     float cachedT = -1.f;
     float2 cachedParameters = 0.f;
     float4 cachedKernel = 0.f;
-#if GPIS_MULTISCALE_ACF
+#if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
     float2 cachedSplit = 0.f;
 #endif
 #endif
@@ -431,9 +677,34 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
             }
         }
         float3 edges = grid.nextFaces();
-        UnifiedFieldCell cell = loadUnifiedCell(grid);
         float nearest = min(edges.x, min(edges.y, edges.z));
         float cellEnd = min(nearest, grid.end);
+#ifdef GPIS_LOCAL_CHANNELS
+        float eventT;
+        if (localCanopyCell(grid, direction, t, cellEnd, remaining, eventT))
+        {
+            if (eventT >= 0.f)
+            {
+                hitDistance = tNear + eventT;
+                hitGradient = -direction;
+                materialHit.indexPoint = grid.p + (eventT - grid.begin) * grid.indexDir;
+                // Use the same mean-surface projection for sparse material holes.
+                UnifiedFieldCell original = loadUnifiedCell(grid, path.secondComponent);
+                UnifiedFieldSample p = original.evaluate(saturate(materialHit.indexPoint - float3(grid.cell)));
+                materialHit.mean = p.value.x;
+                materialHit.meanGradient = float3(p.dx.x, p.dy.x, p.dz.x) / grid.voxelWidth;
+                return true;
+            }
+            t = max(t, cellEnd);
+            if (t >= limit) break;
+            [unroll] for (int k = 0; k < 3; ++k)
+                if (edges[k] <= t) grid.cell[k] += grid.step[k];
+            positiveOnLeft = true;
+            orientation = 1.f;
+            continue;
+        }
+#endif
+        UnifiedFieldCell cell = loadUnifiedCell(grid, path.secondComponent);
 #if GPIS_LATTICE_MODE
         // The varying-kernel bound does not apply to a mixture. Outside the
         // octree only skip provably deterministic, same-sign cells.
@@ -462,6 +733,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                 float2 target = float2(-p.value.x, outgoingSlope - p.rayDerivative(grid.indexDir).x);
 #if GPIS_MULTISCALE_ACF
                 birthEnd = flight.condition(p, grid.indexDir, target);
+#elif GPIS_SIGNED_PHASE
+                flight.conditionSigned(p, grid.indexDir, target);
+                // The shared correction has no finite support. Keep the
+                // exact same-sign cell test, bypass statistical octree cuts.
+                birthEnd = limit;
 #else
                 flight.birth = varyBirth(p.rayProfile(grid.indexDir), spacing, radiusInEll, 1.f, seed, target, flight.phase);
                 if (flight.birth.active)
@@ -480,7 +756,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
             else
             {
                 bool reuse = t == cachedT && all(p.value.yz == cachedParameters);
-#if GPIS_MULTISCALE_ACF
+#if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
                 reuse = reuse && p.value.w == cachedSplit.x;
 #endif
                 if (reuse)
@@ -488,7 +764,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     // The kernel matches at this face, but trilinear derivatives are one-sided.
                     float4 d = p.rayDerivative(grid.indexDir);
                     left = float2(p.value.x + cachedKernel.x, d.x + (cachedKernel.y + dot(cachedKernel.zw, d.yz)));
-#if GPIS_MULTISCALE_ACF
+#if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
                     left.y += cachedSplit.y * d.w;
 #endif
                 }
@@ -600,7 +876,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     // Chain rule for the mean and local kernel parameters in all three
                     // axes; the actual Hermite slope fixes the axial component exactly.
                     float4 response = float4(1.f, n.parameterResponse, 0.f);
-#if GPIS_MULTISCALE_ACF
+#if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
                     response.w = n.splitResponse;
 #endif
                     float3 grad = float3(dot(h.dx, response), dot(h.dy, response), dot(h.dz, response)) / grid.voxelWidth;
@@ -609,10 +885,18 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
 #if GPIS_GRADIENT_MOMENTS && GPIS_SPATIAL_FIT
                     if (gField.spatialEnabled != 0u)
                     {
-                        SpatialPrecision hitQ = spatialHitPrecision(grid.cell, hitLocal);
+                        SpatialPrecision hitQ = spatialHitPrecision(grid.cell, hitLocal, path.secondComponent);
+#if GPIS_TRANSVERSE_MODE == 1
+                        float2 z = 0.f;
+#else
                         float2 z = latticeGaussianPair(0, latticeHash(seed ^ 0x7c8a3579u));
-                        raw = latticeConditionedGradient(direction, grad, axial, n.variance,
+#endif
+                        float3 drift = GPIS_TRANSVERSE_MODE == 5 ? float3(0.f) : grad;
+                        raw = latticeConditionedGradient(direction, drift, axial, n.variance,
                                                          hitQ.diagonal.xyz, hitQ.offDiagonal.xyz, z);
+#if GPIS_TRANSVERSE_MODE >= 2 && GPIS_TRANSVERSE_MODE != 5 && GPIS_TRANSVERSE_MODE != 7
+                        raw = empiricalTransverseGradient(grid.cell, hitLocal, direction, axial, z, seed, raw, grad);
+#endif
                     }
                     else
 #endif
@@ -634,7 +918,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
 #endif
 #endif
                     hitDistance = tNear + at;
-#if GPIS_MULTISCALE_ACF
+#if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
                     cloudWeight = 0.f;
 #else
                     cloudWeight = saturate(h.value.w);
@@ -651,7 +935,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     cachedT = end;
                     cachedParameters = q.value.yz;
                     cachedKernel = float4(rightNoise.value, rightNoise.fixedSlope, rightNoise.parameterResponse);
-#if GPIS_MULTISCALE_ACF
+#if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
                     cachedSplit = float2(q.value.w, rightNoise.splitResponse);
 #endif
                 }
@@ -675,7 +959,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
 
 bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tFar, uint seed,
                           float spacing, float radiusInEll, float fieldBandSigma, bool conditioned, float3 birthGradient,
-                          uint groupIndex, out float hitDistance, out float3 hitGradient, out float cloudWeight
+                          UnifiedPath path, out float hitDistance, out float3 hitGradient, out float cloudWeight
 #if GPIS_BAKED_MATERIAL
                           , out SdfMaterialHit materialHit
 #endif
@@ -700,7 +984,7 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
         SdfMaterialHit candidate;
         float localSpacing = spacing * gField.objectParams[id].x;
         if (intersectUnifiedGrid(origin, direction, span.x, span.y, seed ^ (uint(id) * 0x915f77f5u),
-                                 localSpacing, radiusInEll, fieldBandSigma, conditioned, birthGradient, groupIndex,
+                                 localSpacing, radiusInEll, fieldBandSigma, conditioned, birthGradient, path,
                                  distance, gradient, unused, candidate, id))
         {
             found = true;
@@ -712,7 +996,7 @@ bool unifiedGPISIntersect(float3 origin, float3 direction, float tNear, float tF
     return found;
 #else
     return intersectUnifiedGrid(origin, direction, tNear, tFar, seed, spacing, radiusInEll, fieldBandSigma,
-                                conditioned, birthGradient, groupIndex, hitDistance, hitGradient, cloudWeight
+                                conditioned, birthGradient, path, hitDistance, hitGradient, cloudWeight
 #if GPIS_BAKED_MATERIAL
                                 , materialHit
 #endif

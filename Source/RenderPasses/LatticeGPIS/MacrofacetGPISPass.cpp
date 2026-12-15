@@ -3,6 +3,19 @@
 #include "RenderGraph/RenderPassStandardFlags.h"
 #include "Scene/Lights/EnvMap.h"
 
+namespace
+{
+// Keep the indices in sync with gPhase in MacrofacetGPIS.cs.slang.
+constexpr const char* kPhases[] = {"conductor", "ggx", "lambert", "ggxFixed"};
+
+uint32_t phaseIndex(const std::string& phase)
+{
+    for (uint32_t i = 0; i < std::size(kPhases); ++i)
+        if (phase == kPhases[i]) return i;
+    FALCOR_THROW("Expected phase 'conductor', 'ggx', 'lambert' or 'ggxFixed'.");
+}
+}
+
 Properties MacrofacetGPISPass::getProperties() const
 {
     return serializeToProperties(mOptions);
@@ -23,9 +36,18 @@ void MacrofacetGPISPass::setProperties(const Properties& props)
 
 void MacrofacetGPISPass::applyOptions(Options options, bool reload)
 {
-    FALCOR_CHECK(hasExtension(options.sdfFile, "gpis"), "MacrofacetGPISPass requires a tabulated .gpis asset in sdfFile.");
-    FALCOR_CHECK(options.phase == "conductor" || options.phase == "ggx", "Expected phase 'conductor' or 'ggx'.");
+    const bool vdb = hasExtension(options.sdfFile, "vdb");
+    FALCOR_CHECK(vdb || hasExtension(options.sdfFile, "gpis"), "Expected a tabulated .gpis or a filtered mesh .vdb.");
+    phaseIndex(options.phase);
+    FALCOR_CHECK(all(options.sdfFixedAlbedo == float3(-1.f)) ||
+                 (all(options.sdfFixedAlbedo >= 0.f) && all(options.sdfFixedAlbedo <= 1.f)),
+                 "Expected sdfFixedAlbedo in [0, 1] or (-1, -1, -1) for the asset material.");
+    FALCOR_CHECK(options.sdfRoughness >= 0.f && options.sdfRoughness <= 1.f &&
+                 options.sdfMetallic >= 0.f && options.sdfMetallic <= 1.f,
+                 "Expected sdfRoughness and sdfMetallic in [0, 1].");
     FALCOR_CHECK(options.tracking == "integral" || options.tracking == "delta", "Expected tracking 'integral' or 'delta'.");
+    FALCOR_CHECK(!vdb || options.tracking == "integral", "Delta tracking requires tabulated majorants. Use integral for VDB.");
+    FALCOR_CHECK(options.vdbStepsPerCell >= 1 && options.vdbStepsPerCell <= 128, "Expected vdbStepsPerCell in [1, 128].");
     FALCOR_CHECK(std::isfinite(options.tabulatedOctreeSigma) && options.tabulatedOctreeSigma > 0.f,
                  "Octree band must be finite and positive.");
     FALCOR_CHECK(std::isfinite(length(options.sdfSunDirection)) && length(options.sdfSunDirection) > 1.e-6f,
@@ -39,22 +61,34 @@ void MacrofacetGPISPass::applyOptions(Options options, bool reload)
     FALCOR_CHECK(options.maxBounces <= 128 && options.russianRouletteStartBounce >= 1 && options.russianRouletteStartBounce <= 128,
                  "Expected maxBounces in [0, 128] and russianRouletteStartBounce in [1, 128].");
 
-    std::unique_ptr<TabulatedGPIS> replacement;
+    std::unique_ptr<SdfField> replacement;
     if (!mpField || reload)
     {
         auto path = AssetResolver::getDefaultResolver().resolvePath(options.sdfFile);
         FALCOR_CHECK(!path.empty(), "Cannot find asset '{}'.", options.sdfFile);
-        replacement = std::make_unique<TabulatedGPIS>(mpDevice, path);
+        replacement = std::make_unique<SdfField>(mpDevice, path, "sdf", true);
+        if (vdb)
+        {
+            auto level = replacement->level(mpDevice, true);
+            FALCOR_CHECK(level && !level->hasSpatialFit() && replacement->material(mpDevice, true),
+                         "Macrofacet VDB requires a scalar filtered mesh GPIS with cell albedo.");
+        }
     }
     auto& field = replacement ? *replacement : *mpField;
-    if (options.tabulatedOctree) field.prepareOctree(mpDevice, options.tabulatedOctreeSigma);
+    if (options.tabulatedOctree && field.tabulated()) field.tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma);
     // The bounds depend only on the decoded grids, not the camera or octree band.
     if (options.tracking == "delta" && (replacement || !mpMajorants))
-        mpMajorants = field.buildMacroMajorants(mpDevice);
+        mpMajorants = field.tabulated()->buildMacroMajorants(mpDevice);
     else if (replacement)
         mpMajorants.reset();
-    if (replacement) mpField = std::move(replacement);
-    if (mOptions.shaderballReference != options.shaderballReference) mpTrace.reset();
+    if (replacement)
+    {
+        // VDB files can switch between scalar and signed local statistics.
+        mpTrace.reset();
+        mpField = std::move(replacement);
+    }
+    if (mOptions.shaderballReference != options.shaderballReference || vdb != hasExtension(mOptions.sdfFile, "vdb"))
+        mpTrace.reset();
     mOptions = std::move(options);
     mReset = true;
     mError.clear();
@@ -67,6 +101,12 @@ RenderPassReflection MacrofacetGPISPass::reflect(const CompileData&)
     r.addOutput("color", "Linear HDR radiance").texture2D().format(ResourceFormat::RGBA32Float).bindFlags(flags);
     r.addOutput("coverage", "Primary GPIS collision, excluding the ground")
         .flags(RenderPassReflection::Field::Flags::Optional).texture2D().format(ResourceFormat::R32Float).bindFlags(flags);
+    r.addOutput("firstHit", "First GPIS collision albedo and coverage, excluding the ground")
+        .flags(RenderPassReflection::Field::Flags::Optional).texture2D().format(ResourceFormat::RGBA32Float).bindFlags(flags);
+    r.addOutput("visibilityPair", "Primary hit, front-facing sun transmission A, probe transmission B, A * B")
+        .flags(RenderPassReflection::Field::Flags::Optional).texture2D().format(ResourceFormat::RGBA32Float).bindFlags(flags);
+    r.addOutput("cosinePair", "Visible cosines A and B, unoccluded cosines A and B")
+        .flags(RenderPassReflection::Field::Flags::Optional).texture2D().format(ResourceFormat::RGBA32Float).bindFlags(flags);
     return r;
 }
 
@@ -80,24 +120,47 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
 {
     auto output = data.getTexture("color");
     auto coverage = data.getTexture("coverage");
+    auto firstHit = data.getTexture("firstHit");
+    auto visibilityPair = data.getTexture("visibilityPair");
+    auto cosinePair = data.getTexture("cosinePair");
+    FALCOR_CHECK(bool(visibilityPair) == bool(cosinePair), "Connect visibilityPair and cosinePair together.");
+    if (visibilityPair)
+    {
+        FALCOR_CHECK(mOptions.sdfSunEnabled && !mOptions.shaderballReference && !mOptions.sdfPrimaryAlbedo &&
+                     !mpField->tabulated() && mOptions.phase != "conductor",
+                     "Visibility probes require a sunlit mesh SDF and a sampled normal (Lambert or GGX).");
+        FALCOR_CHECK(std::isfinite(length(mOptions.sdfProbeDirection)) && length(mOptions.sdfProbeDirection) > 1.e-6f,
+                     "sdfProbeDirection must be a finite, nonzero direction.");
+    }
     if (!mpScene || !mpScene->getCamera())
     {
         context->clearUAV(output->getUAV().get(), float4(0.f));
         if (coverage) context->clearUAV(coverage->getUAV().get(), float4(0.f));
+        if (firstHit) context->clearUAV(firstHit->getUAV().get(), float4(0.f));
+        if (visibilityPair) context->clearUAV(visibilityPair->getUAV().get(), float4(0.f));
+        if (cosinePair) context->clearUAV(cosinePair->getUAV().get(), float4(0.f));
         return;
     }
     const bool useEnv = !mOptions.shaderballReference && mOptions.sdfUseSceneEnvMap && mpScene->getEnvMap();
     const bool delta = mOptions.tracking == "delta";
-    if (!mpTrace || mUseEnvMap != useEnv || mWriteCoverage != bool(coverage) || delta != mDelta)
+    if (!mpTrace || mUseEnvMap != useEnv || mWriteCoverage != bool(coverage) || mWriteFirstHit != bool(firstHit) ||
+        mWriteVisibilityPair != bool(visibilityPair) || delta != mDelta)
     {
         DefineList defines;
         if (useEnv) defines.add("MACRO_ENV", "1");
         if (coverage) defines.add("MACRO_COVERAGE", "1");
+        if (firstHit) defines.add("MACRO_FIRST_HIT", "1");
+        if (visibilityPair) defines.add("GPIS_VISIBILITY_PAIR", "1");
+        if (!mpField->tabulated()) defines.add("MACRO_VDB", "1");
+        if (!mpField->tabulated() && mpField->level(mpDevice, true)->hasSignedPhase())
+            defines.add("GPIS_SIGNED_PHASE", "1");
         if (delta) defines.add("MACRO_DELTA", "1");
         if (mOptions.shaderballReference) defines.add("GPIS_SHADERBALL_REFERENCE", "1");
         mpTrace = ComputePass::create(mpDevice, "RenderPasses/LatticeGPIS/MacrofacetGPIS.cs.slang", "main", defines);
         mUseEnvMap = useEnv;
         mWriteCoverage = bool(coverage);
+        mWriteFirstHit = bool(firstHit);
+        mWriteVisibilityPair = bool(visibilityPair);
         mDelta = delta;
         mReset = true;
     }
@@ -113,12 +176,24 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
     const auto& camera = mpScene->getCamera()->getData();
     uint2 dims(output->getWidth(), output->getHeight());
     auto root = mpTrace->getRootVar();
-    mpField->bind(root["gField"]);
+    if (mpField->tabulated()) mpField->bind(root["gField"]);
+    else
+    {
+        mpField->level(mpDevice, true)->bind(root["gField"]);
+        mpField->material(mpDevice, true)->bind(root["gSdfMaterial"], false, true);
+    }
     if (delta) root["gMajorants"] = mpMajorants;
     if (useEnv) mpScene->getEnvMap()->bindShaderData(root["gSceneEnvMap"]);
     root["gOutput"] = output;
     if (coverage) root["gCoverage"] = coverage;
+    if (firstHit) root["gFirstHit"] = firstHit;
     auto cb = root["CB"];
+    if (visibilityPair)
+    {
+        root["gVisibilityPair"] = visibilityPair;
+        root["gCosinePair"] = cosinePair;
+        cb["gProbeDirection"] = normalize(mOptions.sdfProbeDirection);
+    }
     cb["gFrameDim"] = dims;
     cb["gCameraPosition"] = camera.posW;
     cb["gCameraU"] = camera.cameraU;
@@ -137,7 +212,11 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
     cb["gRussianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
     cb["gMaxBounces"] = mOptions.maxBounces;
     cb["gSdfDirectOnly"] = uint32_t(mOptions.sdfDirectOnly);
-    cb["gPhase"] = uint32_t(mOptions.phase == "ggx");
+    cb["gPhase"] = phaseIndex(mOptions.phase);
+    cb["gSdfFixedAlbedo"] = mOptions.sdfFixedAlbedo;
+    cb["gSdfFrostbiteDiffuse"] = uint32_t(mOptions.sdfFrostbiteDiffuse);
+    cb["gSdfFixedRM"] = float2(mOptions.sdfRoughness, mOptions.sdfMetallic);
+    cb["gVdbStepsPerCell"] = mOptions.vdbStepsPerCell;
     mpTrace->execute(context, uint3(dims, 1));
     ++mFrameIndex;
 }
@@ -146,20 +225,38 @@ void MacrofacetGPISPass::renderUI(Gui::Widgets& w)
 {
     Options o = mOptions;
     w.text(o.sdfFile.filename().string());
-    static const Gui::DropdownList phases = {{0, "Conductor"}, {1, "GGX"}};
-    uint32_t phase = uint32_t(o.phase == "ggx");
+    static const Gui::DropdownList phases = {{0, "Conductor"}, {1, "GGX"}, {2, "Lambert"}, {3, "GGX (fixed)"}};
+    uint32_t phase = phaseIndex(o.phase);
     bool changed = w.dropdown("Phase", phases, phase);
-    o.phase = phase ? "ggx" : "conductor";
-    static const Gui::DropdownList trackers = {{0, "Optical depth integral"}, {1, "Delta / ratio tracking"}};
-    uint32_t tracking = uint32_t(o.tracking == "delta");
-    changed |= w.dropdown("Tracking", trackers, tracking);
-    o.tracking = tracking ? "delta" : "integral";
-    w.tooltip("Delta tracking for free flights and ratio tracking for sunlight. Uses cached 4x4x4 extinction bounds.");
+    o.phase = kPhases[phase];
+    if (o.phase == "ggx" || o.phase == "ggxFixed")
+        changed |= w.checkbox("Frostbite diffuse", o.sdfFrostbiteDiffuse);
+    if (o.phase == "ggxFixed")
+    {
+        changed |= w.var("Roughness", o.sdfRoughness, 0.f, 1.f, .01f);
+        changed |= w.var("Metallic", o.sdfMetallic, 0.f, 1.f, .01f);
+    }
+    bool fixedAlbedo = o.sdfFixedAlbedo.x >= 0.f;
+    if (w.checkbox("Override albedo", fixedAlbedo))
+    {
+        o.sdfFixedAlbedo = float3(fixedAlbedo ? .5f : -1.f);
+        changed = true;
+    }
+    if (fixedAlbedo) changed |= w.rgbColor("Fixed albedo", o.sdfFixedAlbedo);
+    if (mpField->tabulated())
+    {
+        static const Gui::DropdownList trackers = {{0, "Optical depth integral"}, {1, "Delta / ratio tracking"}};
+        uint32_t tracking = uint32_t(o.tracking == "delta");
+        changed |= w.dropdown("Tracking", trackers, tracking);
+        o.tracking = tracking ? "delta" : "integral";
+        w.tooltip("Delta tracking for free flights and ratio tracking for sunlight. Uses cached 4x4x4 extinction bounds.");
+    }
+    else changed |= w.var("VDB integration steps per cell", o.vdbStepsPerCell, 1u, 128u);
     changed |= w.var("Max bounces", o.maxBounces, 0u, 128u);
     changed |= w.checkbox("Russian roulette", o.useRussianRoulette);
     if (o.useRussianRoulette) changed |= w.var("Start bounce", o.russianRouletteStartBounce, 1u, 128u);
-    changed |= w.checkbox("Sparse octree", o.tabulatedOctree);
-    if (o.tabulatedOctree)
+    if (mpField->tabulated()) changed |= w.checkbox("Sparse octree", o.tabulatedOctree);
+    if (mpField->tabulated() && o.tabulatedOctree)
     {
         changed |= w.var("Octree band (sigma)", o.tabulatedOctreeSigma, 1.f, 32.f, .5f);
         w.tooltip("Changing the cutoff rebuilds the octree. Smaller values can discard more optical depth.");

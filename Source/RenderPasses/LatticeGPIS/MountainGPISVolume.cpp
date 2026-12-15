@@ -16,7 +16,8 @@ using namespace Falcor;
 
 namespace
 {
-ref<Buffer> loadPrecision(ref<Device> device, openvdb::io::File& file, const openvdb::FloatGrid& mean, bool multiscale)
+ref<Buffer> loadPrecision(ref<Device> device, openvdb::io::File& file, const openvdb::FloatGrid& mean,
+                          bool multiscale, bool second = false)
 {
     FALCOR_CHECK(mean.metaValue<int32_t>("gpis.spatialVersion") == 1, "Unsupported directional GPIS version.");
     const auto box = mean.evalActiveVoxelBoundingBox();
@@ -28,7 +29,8 @@ ref<Buffer> loadPrecision(ref<Device> device, openvdb::io::File& file, const ope
                      grid->activeVoxelCount() == box.volume(), "Invalid directional GPIS grid '{}'.", name);
         return grid;
     };
-    auto diagGrid = read("precision_diag_L1"), offGrid = read("precision_off_L1");
+    auto diagGrid = read(second ? "precision_diag2_L1" : "precision_diag_L1");
+    auto offGrid = read(second ? "precision_off2_L1" : "precision_off_L1");
     openvdb::FloatGrid::Ptr split;
     float maxSplit = 0.f;
     if (multiscale)
@@ -157,19 +159,46 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
     {
         mpSigma = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("sigma_L1")), 0.f, maxFloat);
         mpEll = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("ell_L1")), mMinEll, mMaxEll);
+        if (meshSdf && (*mean)["gpis.signedPhaseVersion"])
+        {
+            FALCOR_CHECK(mean->metaValue<int32_t>("gpis.signedPhaseVersion") == 1 &&
+                         !(*mean)["gpis.spatialVersion"] && !(*mean)["gpis.kernelPairVersion"] &&
+                         !(*mean)["gpis.mixtureVersion"] && !(*mean)["gpis.acfVersion"] && mMinEll == mMaxEll,
+                         "Signed phase v1 requires a single, constant-length, isotropic lattice.");
+            mpPhase = upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("phase_L1")), -1.5707964f, 1.5707964f);
+        }
         // Older mesh bakes can be isotropic only. An explicit directional cloud
         // request must always find the fitted tensor field.
+        const bool pair = meshSdf && bool((*mean)["gpis.kernelPairVersion"]);
+        if (pair)
+            FALCOR_CHECK(mean->metaValue<int32_t>("gpis.kernelPairVersion") == 1 && (*mean)["gpis.spatialVersion"] &&
+                         (*mean)["gpis.momentFit"] && !(*mean)["gpis.acfVersion"],
+                         "A directional kernel pair requires gradient moments, version 1 and no ACF split.");
+        if (meshSdf && (*mean)["gpis.mixtureVersion"])
+        {
+            FALCOR_CHECK(mean->metaValue<int32_t>("gpis.mixtureVersion") == 1 && (*mean)["gpis.spatialVersion"] &&
+                         (*mean)["gpis.momentFit"] && (*mean)["gpis.mixtureWeight"] && !pair && !(*mean)["gpis.acfVersion"],
+                         "A GP mixture requires version 1, a weight, gradient moments and two single kernels.");
+            mMixtureWeight = mean->metaValue<float>("gpis.mixtureWeight");
+            FALCOR_CHECK(*mMixtureWeight >= 0.f && *mMixtureWeight <= 1.f, "Invalid GP mixture weight.");
+            // An omitted scalar grid aliases the first component, independently for each parameter.
+            mpSecondMean = file.hasGrid("mean2_L1")
+                ? upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("mean2_L1")), -maxFloat, maxFloat) : mpMean;
+            mpSecondSigma = file.hasGrid("sigma2_L1")
+                ? upload(openvdb::gridPtrCast<openvdb::FloatGrid>(file.readGrid("sigma2_L1")), 0.f, maxFloat) : mpSigma;
+        }
         if (directional && (!meshSdf || (*mean)["gpis.spatialVersion"]))
         {
             mGradientMoments = meshSdf && bool((*mean)["gpis.momentFit"]);
             mMultiscaleACF = meshSdf && bool((*mean)["gpis.acfVersion"]);
             FALCOR_CHECK(!mMultiscaleACF || mGradientMoments, "Multiscale ACF requires gradient moments.");
             mpSpatialPrecision = loadPrecision(device, file, *mean, mMultiscaleACF);
+            if (pair || hasMixture()) mpSecondPrecision = loadPrecision(device, file, *mean, false, true);
         }
     }
 }
 
-void MountainGPISVolume::bind(const ShaderVar& field, bool suppressNoise, bool directionalKernel) const
+void MountainGPISVolume::bind(const ShaderVar& field, bool suppressNoise, bool directionalKernel, bool multiscale) const
 {
     field["boundsMin"] = mBounds.minPoint;
     field["boundsMax"] = mBounds.maxPoint;
@@ -180,9 +209,18 @@ void MountainGPISVolume::bind(const ShaderVar& field, bool suppressNoise, bool d
     field["mountainFitted"] = uint32_t(mpSigma && !suppressNoise);
     field["mountainSigma"] = mpSigma ? mpSigma : mpMean;
     field["mountainEll"] = mpEll ? mpEll : mpMean;
+    if (mpPhase) field["signedPhase"] = mpPhase;
     if (hasSpatialFit())
     {
         field["spatialPrecision"] = mpSpatialPrecision;
+        if (hasMixture() || (hasKernelPair() && directionalKernel && multiscale))
+            field["secondPrecision"] = mpSecondPrecision;
+        if (hasMixture())
+        {
+            field["mixtureWeight"] = mixtureWeight();
+            field["secondMean"] = mpSecondMean;
+            field["secondSigma"] = mpSecondSigma;
+        }
         field["spatialEnabled"] = uint32_t(directionalKernel && !suppressNoise);
         field["spatialEllBounds"] = float2(mMinEll, mMaxEll);
     }

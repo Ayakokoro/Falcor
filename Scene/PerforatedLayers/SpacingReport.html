@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>双层穿孔板 · 跨格距泛化实验</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f5f8;color:#162d42;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1200px;margin:auto;padding:24px}
+h1{font-size:clamp(25px,4vw,35px);margin:4px 0;letter-spacing:-.04em}
+h2{font-size:20px;margin:0 0 8px}
+p{margin:6px 0;color:#41586d}
+small,caption{color:#51677c}
+section{padding:20px;margin:16px 0;background:white;border:1px solid #d9e1ea;border-radius:12px}
+.controls{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin:8px 0 14px}
+select,button{font:inherit;color:inherit;background:white;padding:4px 10px;border:1px solid #cbd6e2;border-radius:5px;cursor:pointer}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:16px 0}
+figure{margin:0}figcaption{font-weight:600}canvas{width:100%;image-rendering:pixelated;display:block;border-radius:4px;margin:8px 0}
+.scroll{overflow:auto}table{width:100%;font-variant-numeric:tabular-nums;white-space:nowrap;border-collapse:collapse;font-size:14px}
+td,th{text-align:right;border-bottom:1px solid #e6ebf0;padding:7px 10px}
+th{color:#41586d;background:#f6f9fb;font-weight:550}td:first-child,th:first-child{text-align:left}
+tr.active td{background:#dbf4ec;color:#095c51}td button{border:0;padding:0;background:transparent;text-decoration:underline}
+b{color:#084d72}.teal{color:#007263}.accent{color:#ae430f}
+meter{width:70px;height:10px;margin-right:6px;accent-color:#27877c}
+@media(max-width:740px){main{padding:10px}section{padding:12px}.grid{grid-template-columns:1fr 1fr;gap:10px}}
+</style>
+<main>
+<small>FALCOR &nbsp; / &nbsp; LATTICE GPIS &nbsp; / &nbsp; 01 &nbsp; 双层对齐孔</small>
+<h1>固定几何场，改变沿射线的格距</h1>
+<p id="intro"></p>
+<section>
+<h2>首碰与透射</h2>
+<div class="controls">
+<label>视角 <select id="view"></select></label>
+<label>测试格距 <select id="step"></select></label>
+<label>对照格距 <select id="ref"></select></label>
+<label>显示 <select id="mode"><option value="first">首碰分布</option><option value="T">透射率</option><option value="delta">相对精细场的透射率差</option></select></label>
+</div>
+<div class="grid" id="images"></div>
+<p id="legend"></p>
+<div class="scroll"><table>
+<thead><tr><th>当前视角</th><th>首碰前板</th><th>首碰后板</th><th>透射率 T</th><th>穿过前板后命中后板</th><th>法线倾角</th><th>T RMSE</th><th>GPU ms</th></tr></thead>
+<tbody id="stats"></tbody></table></div>
+<p id="drift"></p>
+<small>图像展示完整画面。统计限于中央 46 × 46 像素。法线倾角为所有命中点的平均 arccos |n<sub>z</sub>|。误差棒取 8 批配对差的 jackknife 标准误。</small>
+</section>
+<section>
+<h2>三个视角等权汇总</h2>
+<p>选择任意一行的格距查看上方图像。前两列误差均以固定精细场为参考，降幅相对同格距 FFT 基线。最后两列只比较联合拟合场更换格距后的变化。</p>
+<div class="scroll"><table>
+<thead><tr><th>格距选项</th><th>世界 Δ</th><th>Δ / ℓ<sub>min</sub></th><th>联合 RMSE</th><th>FFT RMSE</th><th>降幅</th><th>首碰 TV</th><th>GPU ms</th><th>最大 |ΔT|<br>百分点</th><th>最大 |Δ倾角|</th></tr></thead>
+<tbody id="aggregate"></tbody></table></div>
+<p id="footnote"></p>
+</section>
+<section id="check" hidden>
+<h2>更换种子后的复测</h2>
+<p id="checkConfig"></p>
+<div class="scroll"><table>
+<thead><tr><th>测试格距</th><th>ΔT · 0°</th><th>ΔT · 15°</th><th>ΔT · 30°</th><th>Δ倾角 · 0°</th><th>Δ倾角 · 15°</th><th>Δ倾角 · 30°</th></tr></thead>
+<tbody id="checkRows"></tbody></table></div>
+<small>透射率差以百分点计，法线倾角差以度计。每项给出配对差和一个标准误。此表始终使用拟合代理格距作为对照。</small>
+</section>
+<section>
+<h2>测量口径</h2>
+<p id="config"></p>
+<p>固定联合优化后的粗网格均值 μ、振幅 σ 和精度矩阵 Q，并以同一格距渲染未优化的 FFT 粗场。拟合代理沿弦离散取最小值，渲染用分段三次求交。两者使用相同格距时，求交也并不完全相同。</p>
+<p>透射率 T 是穿过两板的概率。RMSE 先对每个视角内的逐像素 T 计算，再对三个视角取平均。首碰 TV 为前板、后板、穿过三类概率差绝对值之和的一半，先逐像素计算再平均。图表中的原始误差包含有限采样噪声。</p>
+<p>配对采用相同像素抖动、帧序号和种子。格距改变时无法保证同一次几何实现。metrics.json 另存不同批次的误差乘积均值 t_cross_mse，扣除独立批次的采样方差。负估计表示信号可能低于噪声，不能解释成负距离。</p>
+<p>GPU 仅计 1 spp 的 GPIS 首碰和法线输出，排除读回、预热、编译与加载。每视角以正反两轮计时的合并中位数为准，再对视角取平均。单场景实验只检验格距迁移，不证明对任意资产、材质或多次反弹均成立。</p>
+</section>
+</main>
+<script>
+const [m,maps]=/*DATA*/null;
+const el=id=>document.getElementById(id), cfg=m.config, meta=cfg.fields.Joint, size=cfg.size;
+const num=(x,k=4)=>x.toFixed(k), pct=(x,k=3)=>num(100*x,k)+'%', fmt=(x,k=3)=>num(x,k)+'°';
+const label=k=>k==='proxy'?'拟合代理':(k.startsWith('stored')?'文件 × ':'实测 × ')+num(parseInt(k.replace(/\D/g,''))/100,2);
+const option=(id,k,title)=>el(id).add(new Option(title,k));
+for(const a of Object.keys(cfg.spp))option('view',a,a+'°');
+for(const k of m.steps) option('step',k,label(k));
+for(const k of ['proxy','actual50','stored50','stored25'])option('ref',k,label(k));
+el('step').value='actual100';
+el('intro').innerHTML='文件下界为 <b>'+num(meta.stored_min,7)+'</b>，由粗场 Q 求得的实际最短相关长度为 <b>'+num(meta.actual_min,7)+'</b>。默认文件格距只相当于实际最短相关长度的 <b>'+num(meta.original_render_spacing/meta.actual_min,3)+'</b> 倍。';
+el('config').textContent='精细场 129³ 节点，固定世界 Δ = '+num(meta.original_render_spacing,7)+'。粗场 17³ 节点。图像 '+size+' × '+size+'，'+Object.entries(cfg.spp).map(([a,n])=>a+'° 为 '+n+' spp').join('，')+'。每轮计时 '+cfg.timing_frames_per_sweep+' 帧。';
+const row=(values,cls='')=>'<tr class="'+cls+'">'+values.map(x=>'<td>'+x+'</td>').join('')+'</tr>';
+if(m.check){
+    el('check').hidden=false;
+    el('checkConfig').textContent='固定联合拟合场，从种子 '+m.check.seed+' 开始，每个视角 '+m.check.spp+' spp。每列取测试格距减去拟合代理格距下的统计量。';
+    const checkViews=Object.values(m.check.views);
+    el('checkRows').innerHTML=Object.keys(checkViews[0]).map(k=>row([label(k),...['through','tilt'].flatMap(metric=>checkViews.map(v=>{
+        const d=v[k].delta[metric], scale=metric==='through'?100:1;
+        return num(d.value*scale,4)+' ± '+num(d.se*scale,4);
+    }))])).join('');
+}
+function draw(canvas,src,gt,mode){
+    const ctx=canvas.getContext('2d'), img=ctx.createImageData(size,size);
+    const view=s=>new DataView(Uint8Array.from(atob(s),x=>x.charCodeAt(0)).buffer);
+    const data=view(src), fine=view(gt);
+    for(let i=0;i<size*size;i++){
+        const r=data.getUint16(4*i,true)/65535,t=data.getUint16(4*i+2,true)/65535;
+        const diff=t-fine.getUint16(4*i+2,true)/65535;
+        let rgb;
+        if(mode==='first') rgb=[0,1,2].map(j=>(1-r-t)*[24,67,103][j]+r*[255,143,51][j]+t*[245,245,236][j]);
+        else if(mode==='T') rgb=[255*t,255*t,255*t];
+        else rgb=[0,1,2].map(j=>15+Math.min(1,Math.abs(diff)/.25)*(diff>0?[37,174,224]:[237,93,21])[j]);
+        img.data.set([...rgb,255],4*i);
+    }
+    ctx.putImageData(img,0,0);
+}
+function render(){
+    const a=el('view').value, k=el('step').value, ref=el('ref').value, mode=el('mode').value;
+    const group=m.views[a], images=maps[a], test=group['Joint-'+k];
+    el('images').innerHTML='';el('stats').innerHTML='';
+    for(const [id,title] of [['Fine','精细参考'],['FFT-'+k,'原 FFT 拟合'],['Joint-'+ref,'联合 · 对照'],['Joint-'+k,'联合 · 测试']]){
+        const data=group[id], s=data.summary;
+        const fig=document.createElement('figure');
+        fig.innerHTML='<figcaption>'+title+'</figcaption><canvas width="'+size+'" height="'+size+'"></canvas><small>T = '+pct(s.through.value)+' &nbsp;·&nbsp; '+num(data.ms,3)+' ms</small>';
+        el('images').append(fig);
+        draw(fig.querySelector('canvas'),images[id],images.Fine,mode);
+        el('stats').innerHTML+=row([title,pct(s.front.value),pct(s.rear.value),pct(s.through.value),pct(s.rear_given_front_pass.value),fmt(s.tilt.value),num(data.fine.t_rmse,5),num(data.ms,3)]);
+    }
+    el('legend').textContent={first:'深蓝为前板，橙色为后板，白色为穿过。按各类概率混色。',T:'白色为完全穿过，黑色为完全遮挡。',delta:'蓝色表示透射过多，橙色表示透射不足。颜色在 ±25 个百分点处饱和。'}[mode];
+    const d=test[ref].delta;
+    el('drift').innerHTML='测试减对照，平均透射率差 <b>'+num(d.through.value*100,3)+' ± '+num(d.through.se*100,3)+' 个百分点</b>，法线倾角差 <b>'+num(d.tilt.value,3)+' ± '+num(d.tilt.se,3)+'°</b>。';
+    el('aggregate').innerHTML=m.steps.map(key=>{
+        const s=m.average['Joint-'+key], f=m.average['FFT-'+key], step=meta.steps[key];
+        return row(['<button type="button" data-key="'+key+'">'+label(key)+'</button>',num(step,7),num(step/meta.actual_min,4),num(s.fine.t_rmse,5),num(f.fine.t_rmse,5),pct(s.rmse_reduction,2),num(s.fine.first_tv,5),num(s.ms,3),num(100*s[ref].max_abs_through,4),fmt(s[ref].max_abs_tilt,4)],key===k?'active':'');
+    }).join('');
+    el('footnote').textContent='当前对照为「'+label(ref)+'」。最后两列取三个视角中平均透射率和平均法线倾角变化的最大绝对值，非逐像素最大值。';
+}
+el('aggregate').onclick=e=>{if(e.target.dataset.key){el('step').value=e.target.dataset.key;render()}};
+for(const id of ['step','view','ref','mode']) el(id).onchange=render;
+render();
+</script>
+</html>

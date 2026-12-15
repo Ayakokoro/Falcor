@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>isBayCedar · 一体素对应一像素</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f5ef;color:#173530;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1480px;padding:24px;margin:auto}
+h1{font-size:clamp(23px,3vw,36px);letter-spacing:-.03em;margin:.2em 0}
+h2{font-size:20px;margin:0 0 8px}
+section{padding:18px;border:1px solid #d4e2dd;background:white;border-radius:12px;margin-top:18px}
+p,small{margin:6px 0;color:#4a625e}
+.controls{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:0 0 10px}
+select,button{font:inherit;color:inherit;border:1px solid #acbfb9;background:white;border-radius:6px;cursor:pointer;padding:3px 8px}
+button{border:none;text-decoration:underline;background:transparent;padding:0}
+.tiles{display:grid;gap:12px;grid-template-columns:repeat(3,minmax(0,1fr));margin:12px 0}
+figure{margin:0;min-width:0}
+figcaption{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:5px;font-size:16px;font-weight:600}
+figcaption small{font-weight:400}
+.frame{background:#edf2ef;display:flex;align-items:center;justify-content:center;aspect-ratio:1.6;overflow:auto}
+img{display:block;max-width:100%;image-rendering:pixelated}
+.stretch img{width:100%}
+small{font-variant-numeric:tabular-nums}
+.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px;font-variant-numeric:tabular-nums}
+td,th{text-align:right;padding:7px 9px;border-bottom:1px solid #deebe5}
+th{background:#f2f7f4}td:first-child,th:first-child{text-align:left}
+.selected td{background:#dcf0ea}
+.good{color:#006c59;font-weight:600}.bad{color:#ac4a14;font-weight:600}
+@media(max-width:820px){main{padding:12px}section{padding:12px}.tiles{grid-template-columns:1fr}}
+</style>
+<main>
+<small>FALCOR &nbsp; / &nbsp; LATTICE GPIS &nbsp; / &nbsp; isBayCedar</small>
+<h1>一体素约对应一像素时，树冠外观保留了多少？</h1>
+<p>用同一棵树的网格分别烘焙 385³ 和 196³ 两档 GPIS。第二档的体素边长翻倍。各档分别拟合树冠均值与振幅，核相关长度为 0.32 倍体素边长，噪声格距为最短相关长度的一半。</p>
+<section>
+<div class="controls">
+<label>场景 <select id="key"></select></label>
+<label>显示 <select id="mode"><option value="lit">光照</option><option value="mask">首碰覆盖率</option><option value="lit_error">RGB 绝对误差</option><option value="coverage_error">覆盖率偏差</option></select></label>
+<label>网格参考滤波 <select id="filter"><option value="tent">帐篷 · 与 GPIS 一致</option><option value="box">方框 · 像素内平均</option></select></label>
+<label><input type="checkbox" id="stretch" checked>最近邻放大</label>
+</div>
+<p id="caption"></p>
+<div id="tiles" class="tiles"></div>
+<p id="legend"></p>
+<div class="scroll"><table>
+<thead><tr><th>当前画面</th><th>平均覆盖率</th><th>覆盖率 MAE</th><th>覆盖率 RMSE</th><th>覆盖率相邻差分强度</th><th>RGB MAE</th><th>RGB RMSE</th></tr></thead>
+<tbody id="stats"></tbody></table></div>
+<small>相邻差分强度是水平和垂直相邻像素覆盖率差的均方根，相对当前网格参考归一化。低于 100% 表示边缘和空隙的整体对比偏弱，等于 100% 也不能保证位置正确。</small>
+</section>
+<section>
+<h2>各档拟合前后对比</h2>
+<div class="scroll"><table>
+<thead><tr><th>体素网格 · 视角</th><th>画面</th><th>体素投影 / px</th><th>拟合前 RGB</th><th>拟合后 RGB</th><th>误差降幅</th><th>拟合前覆盖率</th><th>拟合后覆盖率</th><th>误差降幅</th></tr></thead>
+<tbody id="levels"></tbody></table></div>
+<small>误差列均为逐像素 MAE。降幅相对于同档原始 GPIS，负值表示误差增大。点击任意一行的名称查看画面。</small>
+</section>
+<section>
+<h2>固定小图尺寸，只更换体素网格</h2>
+<div class="scroll"><table>
+<thead><tr><th>视角</th><th>画面</th><th>385³ RGB MAE</th><th>196³ RGB MAE</th><th>385³ 覆盖率 MAE</th><th>196³ 覆盖率 MAE</th><th>两档之间 RGB MAE</th></tr></thead>
+<tbody id="same"></tbody></table></div>
+<p>两档拟合场都在 196³ 对应的画幅直接渲染。前四项误差均以同画幅的三角网格为参考，最后一项比较两档拟合场自身。两档独立拟合，相关长度和采样格距随体素同步变化。</p>
+</section>
+<section>
+<h2>读图说明</h2>
+<p id="samples"></p>
+<p>全景和近景分别固定相机与焦距，根据目标距离确定像素尺寸。透视投影下，实际投影大小随深度变化。网格使用 GBufferRT 记录首碰并由 PathTracer 计算光照。保留一像素边界，在同一批样本上分别计算像素内平均和跨像素的帐篷加权。GPIS 始终使用原渲染器的帐篷滤波。</p>
+<p>覆盖率是树木首碰概率，网格参考排除地面，GPIS 关闭解析地面，树根附近可能有极小差异。光照比较包含地面、阴影和两种材质模型之间的差异。表格按线性数值计算，不做曝光或颜色拟合。光照图统一用 (x / (1 + x))^(1 / 2.2) 显示。</p>
+<p>MAE 和 RMSE 保留了有限采样噪声。相邻差分强度对 GPIS 的 8 批样本做方差校正，网格参考保持固定。场景中的小叶片主要以亚像素统计量出现，这组实验没有检验单片叶子的逐一重建。</p>
+</section>
+</main>
+<script>
+const [cases,images]=/*DATA*/null;
+const el=id=>document.getElementById(id), keys=Object.keys(cases);
+const f=(x,n=5)=>x.toFixed(n), pct=(x,n=2)=>f(x*100,n)+'%';
+const label=k=>k.split('-')[0]+'³ · '+(k.includes('detail')?'近景':'全景')+(k.endsWith('check')?' · '+cases[k].config.samples+' spp 复测':'');
+const size=c=>c.width+' × '+c.height;
+const link=k=>'<button data-view="'+k+'">'+label(k)+'</button>';
+const diff=x=>'<span class="'+(x>=0?'good':'bad')+'">'+pct(x,1)+'</span>';
+const row=(v,active=false)=>'<tr class="'+(active?'selected':'')+'">'+v.map(a=>'<td>'+a+'</td>').join('')+'</tr>';
+for(const k of keys)el('key').add(new Option(label(k),k));
+el('key').value='385-detail';
+function draw(){
+ const key=el('key').value, filt=el('filter').value, mode=el('mode').value;
+ const c=cases[key].config, g=cases[key][filt], pics=images[key][filt];
+ el('caption').textContent=size(c)+' px，体素边长 '+f(c.voxel_size)+'，目标平面像素边长 '+f(c.pixel_size)+'，每个体素投影 '+f(c.voxel_in_pixels,3)+' px。';
+ const names={pt:'网格参考',prior:'拟合前',fitted:'拟合后',fine:'385³ 拟合场 · 同画幅'};
+ const metric=mode==='lit'||mode==='lit_error'?'rgb':'mask';
+ el('tiles').className='tiles'+(el('stretch').checked?' stretch':'');
+ el('tiles').innerHTML=['pt','prior','fitted'].map(name=>{
+    const src=pics[name][mode]||pics[name][metric==='rgb'?'lit':'mask'];
+    const sub=name==='pt'?(metric==='rgb'?'PathTracer':'GBufferRT'):'MAE '+f(g[name][metric].mae);
+    return '<figure><figcaption>'+names[name]+'<small>'+sub+'</small></figcaption><div class="frame"><img alt="'+names[name]+'" src="'+src+'"></div></figure>';
+ }).join('');
+ el('legend').textContent={lit:'三幅图使用相同的显示变换。最近邻放大只改变页面显示。',mask:'白色表示完全遮挡，黑色表示完全穿过。',lit_error:'左侧为参考。其余两图越亮表示线性 RGB 绝对误差越大，三通道取平均。',coverage_error:'左侧为参考。蓝色表示覆盖过多，橙色表示覆盖不足，±25 个百分点处饱和。'}[mode];
+ el('stats').innerHTML=Object.keys(g).map(name=>{
+   const s=g[name];
+   return row([names[name],pct(s.coverage,3),s.mask?f(s.mask.mae):'—',s.mask?f(s.mask.rmse):'—',pct(s.relative_contrast??1,1),s.rgb?f(s.rgb.mae):'—',s.rgb?f(s.rgb.rmse):'—'],name==='fitted');
+ }).join('');
+ el('levels').innerHTML=keys.map(k=>{
+   const q=cases[k].config,{prior:a,fitted:b}=cases[k][filt];
+   return row([link(k),size(q),f(q.voxel_in_pixels,3),f(a.rgb.mae),f(b.rgb.mae),diff(b.rgb.mae_reduction),f(a.mask.mae),f(b.mask.mae),diff(b.mask.mae_reduction)],k===key);
+ }).join('');
+ el('same').innerHTML=keys.filter(k=>cases[k][filt].fine).map(k=>{
+    const {fine:a,fitted:b}=cases[k][filt];
+    return row([link(k),size(cases[k].config),f(a.rgb.mae),f(b.rgb.mae),f(a.mask.mae),f(b.mask.mae),f(cases[k].direct_lod_mae.rgb)],k===key);
+ }).join('');
+ el('samples').textContent='当前画面各方法均为 '+c.samples+' spp。GPIS 采用沿射线的固定格点噪声及分段三次求交。所有结果按表中分辨率直接渲染。';
+}
+for(const id of ['key','mode','filter','stretch'])el(id).onchange=draw;
+for(const id of ['same','levels'])el(id).onclick=e=>{if(e.target.dataset.view){el('key').value=e.target.dataset.view;draw();el('key').scrollIntoView({block:'center'})}};
+draw();
+</script>
+</html>

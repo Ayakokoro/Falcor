@@ -56,7 +56,7 @@ float3 shadeClipmapVoxel(ClipRayGrid grid, UnifiedFieldCell cell, float t, float
     float2 fill = smoothstep(halfLine - feather, halfLine + feather, edgeDistance);
     fill = lerp(fill, 1.f - 2.f * halfLine, smoothstep(0.35f, 1.f, pixelWidth));
 
-    float cloudWeight = saturate(cell.evaluate(float3(0.5f)).value.w);
+    float cloudWeight = GPIS_SIGNED_PHASE ? 0.f : saturate(cell.evaluate(float3(0.5f)).value.w);
     float3 albedo = lerp(float3(0.66f, 0.30f, 0.10f), float3(0.32f, 0.73f, 0.96f), cloudWeight);
     float faceLight = 0.58f + 0.47f * dot(normal, normalize(float3(-0.48f, 0.86f, 0.38f)));
     float levelLight = (grid.level & 1) == 0 ? 1.f : 0.85f;

@@ -28,6 +28,15 @@
 #ifndef GPIS_MULTISCALE_ACF
 #define GPIS_MULTISCALE_ACF 0
 #endif
+#ifndef GPIS_KERNEL_PAIR
+#define GPIS_KERNEL_PAIR 0
+#endif
+#ifndef GPIS_MIXTURE
+#define GPIS_MIXTURE 0
+#endif
+#ifndef GPIS_SIGNED_PHASE
+#define GPIS_SIGNED_PHASE 0
+#endif
 #define GPIS_NATIVE_GRID ((GPIS_BAKED_MOUNTAIN != 0) || (GPIS_SDF_LOD != 0) || (GPIS_BAKED_CLOUD != 0))
 
 #if GPIS_UNIFIED_FIELD
@@ -87,10 +96,20 @@ struct SdfField
 #endif
     int3 mountainCells;
     Texture3D<float> mountainMean, mountainSigma, mountainEll;
+#if GPIS_SIGNED_PHASE
+    Texture3D<float> signedPhase;
+#endif
     float2 mountainParameters;
     uint mountainFitted;
 #if GPIS_SPATIAL_FIT
     StructuredBuffer<SpatialPrecision> spatialPrecision;
+#if GPIS_KERNEL_PAIR || GPIS_MIXTURE
+    StructuredBuffer<SpatialPrecision> secondPrecision;
+#endif
+#if GPIS_MIXTURE
+    Texture3D<float> secondMean, secondSigma;
+    float mixtureWeight; // Probability of the first GP for the entire path.
+#endif
     float2 spatialEllBounds;
     uint spatialEnabled;
 #endif
@@ -134,18 +153,27 @@ struct SdfField
 // per-invocation storage for each inlined texture read on the SPIR-V target.
 ParameterBlock<SdfField> gField;
 
-#if GPIS_SPATIAL_FIT
-SpatialPrecision loadSpatialPrecision(int3 node)
+#if GPIS_NATIVE_GRID
+uint spatialNodeIndex(int3 node)
 {
     int3 size = gField.mountainCells + 1;
-    uint index = uint(node.x + size.x * (node.y + size.y * node.z));
-    return gField.spatialPrecision[index];
+    return uint(node.x + size.x * (node.y + size.y * node.z));
+}
+#endif
+
+#if GPIS_SPATIAL_FIT
+SpatialPrecision loadSpatialPrecision(int3 node, bool secondComponent = false)
+{
+#if GPIS_MIXTURE
+    if (secondComponent) return gField.secondPrecision[spatialNodeIndex(node)];
+#endif
+    return gField.spatialPrecision[spatialNodeIndex(node)];
 }
 
 #if GPIS_GRADIENT_MOMENTS
 // Fetch the full matrix only at a root. The ray traversal still interpolates
-// only the eight scalar projections, so no matrix is live across its knots.
-SpatialPrecision spatialHitPrecision(int3 cell, float3 f)
+// only the eight scalar projections per kernel, so no matrix is live across its knots.
+SpatialPrecision spatialHitPrecision(int3 cell, float3 f, bool secondComponent)
 {
     SpatialPrecision result = {};
     [unroll] for (int j = 0; j < 8; ++j)
@@ -153,7 +181,14 @@ SpatialPrecision spatialHitPrecision(int3 cell, float3 f)
         int3 offset = int3(j & 1, (j >> 1) & 1, j >> 2);
         float3 w = lerp(1.f - f, f, float3(offset));
         float weight = w.x * w.y * w.z;
-        SpatialPrecision q = loadSpatialPrecision(cell + offset);
+        SpatialPrecision q = loadSpatialPrecision(cell + offset, secondComponent);
+#if GPIS_KERNEL_PAIR
+        // Condition the total gradient on the derivative of the summed
+        // polynomial. The two independent components each carry sigma^2 / 2.
+        SpatialPrecision q2 = gField.secondPrecision[spatialNodeIndex(cell + offset)];
+        q.diagonal = .5f * (q.diagonal + q2.diagonal);
+        q.offDiagonal = .5f * (q.offDiagonal + q2.offDiagonal);
+#endif
         result.diagonal += weight * q.diagonal;
         result.offDiagonal += weight * q.offDiagonal;
     }
@@ -202,7 +237,7 @@ int3 clipCellCount(int level = 0)
 #endif
 }
 
-ClipNodeValue clipNode(int level, int3 node)
+ClipNodeValue clipNode(int level, int3 node, bool secondComponent = false)
 {
 #if GPIS_TABULATED
     int3 s = node & gField.sigmaMask[level].xyz;
@@ -211,6 +246,17 @@ ClipNodeValue clipNode(int level, int3 node)
                                : float3(gField.mean1[node], gField.sigma1[s], gField.ell1[l]);
     return float4(values, 0.f);
 #elif GPIS_NATIVE_GRID
+#if GPIS_MIXTURE
+    // Native grids have no clip transitions. Select before interpolation and
+    // sign tests, using the same component as the projected and hit precisions.
+    if (secondComponent)
+    {
+        float2 secondParams = gField.mountainParameters;
+        if (gField.mountainFitted != 0u)
+            secondParams = float2(gField.secondSigma.Load(int4(node, 0)), gField.mountainEll.Load(int4(node, 0)));
+        return float4(gField.secondMean.Load(int4(node, 0)), secondParams, 0.f);
+    }
+#endif
     float mean = gField.mountainMean.Load(int4(node, 0));
     float2 parameters = gField.mountainParameters;
     if (gField.mountainFitted != 0u)
@@ -221,7 +267,11 @@ ClipNodeValue clipNode(int level, int3 node)
     else if (mean >= 5.f * parameters.x)
         parameters.x = 0.f;
 #endif
+#if GPIS_SIGNED_PHASE
+    return float4(mean, parameters, gField.signedPhase.Load(int4(node, 0)));
+#else
     return float4(mean, parameters, float(GPIS_BAKED_CLOUD));
+#endif
 #else
     int3 address = node + gField.clipOffsets[level].xyz;
     address -= int3(address >= gField.clipResolution) * gField.clipResolution;
@@ -493,6 +543,7 @@ float3 sdfHitAlbedo(SdfMaterialHit hit, bool coupled, uint flightSeed, inout flo
         else if (axis >= 0)
             uRM += gSdfMaterial.records[pbr + 3u].xy * local[axis];
     }
+#ifndef GPIS_GRID_ONLY
     // A flight shades a single hit. Only the residual's marginal at this
     // position is needed. Keep this stream separate from geometry and BSDF draws.
     if (gSdfMaterial.noiseOffset != 0u)
@@ -516,6 +567,7 @@ float3 sdfHitAlbedo(SdfMaterialHit hit, bool coupled, uint flightSeed, inout flo
             }
         }
     }
+#endif
     if (hasMaps) rm = 1.f / (1.f + exp(-clamp(uRM, -80.f, 80.f)));
     return 1.f / (1.f + exp(-clamp(u, -80.f, 80.f)));
 }

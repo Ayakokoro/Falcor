@@ -3,7 +3,9 @@
 #define GPIS_GRID_ONLY 1
 #define GPIS_MESH_CLIPMAP 1
 #define GPIS_UNIFIED_FIELD 1
+#ifndef MACRO_VDB
 #define GPIS_TABULATED 1
+#endif
 #define GPIS_SDF_LOD 1
 #define GPIS_BAKED_MATERIAL 1
 import Utils.Color.ColorHelpers;
@@ -27,14 +29,26 @@ struct Params
     uint gSeed;
     float gFieldBandSigma;
     float3 gSunDirection, gSunIrradiance;
+#ifdef GPIS_VISIBILITY_PAIR
+    float3 gProbeDirection;
+#endif
     float gSunSkyScale;
     float3 gGroundAlbedo;
     float gGroundHalfExtent;
     uint gSdfPrimaryAlbedo, gUseRussianRoulette, gRussianRouletteStartBounce;
-    uint gMaxBounces, gSdfDirectOnly, gPhase, gSdfPrimaryDistance;
+    uint gMaxBounces, gSdfDirectOnly, gPhase, gSdfPrimaryDistance, gVdbStepsPerCell;
+    float3 gSdfFixedAlbedo;
+    uint gSdfFrostbiteDiffuse;
+    float2 gSdfFixedRM;
 };
 uniform Params CB;
 RWTexture2D<float4> gOutput;
+#ifdef GPIS_VISIBILITY_PAIR
+RWTexture2D<float4> gVisibilityPair, gCosinePair;
+#endif
+#ifdef MACRO_FIRST_HIT
+RWTexture2D<float4> gFirstHit;
+#endif
 #ifdef MACRO_COVERAGE
 RWTexture2D<float> gCoverage;
 #endif
@@ -90,9 +104,31 @@ struct Collision
 {
     float distance;
     float3 m;
+#if GPIS_SIGNED_PHASE
+    float4 phase;
+#endif
     float area;
     SdfMaterialHit material;
 };
+
+float3 sampleVisibleNormal(Collision hit, float3 view, inout uint state)
+{
+#if GPIS_SIGNED_PHASE
+    // Sample the projected component in whitened coordinates, then map
+    // both it and the two independent transverse components back together.
+    float3 v = phaseGradientMap(hit.phase,view);
+    float scale = length(v);
+    float u = dot(hit.m,view)/scale;
+    v /= scale;
+    float3 t, b;
+    branchlessONB(v,t,b);
+    float x = visibleAxis(u,state);
+    float2 tangent = normalPair(state);
+    return normalize(hit.m + phaseGradientMap(hit.phase,(x-u)*v + tangent.x*t + tangent.y*b));
+#else
+    return visibleNormal(hit.m,view,state);
+#endif
+}
 
 #ifdef MACRO_DELTA
 #include "MacrofacetDelta.slang"
@@ -105,6 +141,7 @@ bool traceMedium(float3 origin, float3 direction, float limit, float target, boo
 {
     event = {};
     opticalDepth = 0.f;
+#if GPIS_TABULATED
     float2 a = statSpan(0, origin, direction, limit);
     float2 b = statSpan(1, origin, direction, limit);
     bool useTree = CB.gFieldBandSigma > 0.f && gField.octreeNodeCount != 0u;
@@ -113,11 +150,18 @@ bool traceMedium(float3 origin, float3 direction, float limit, float target, boo
         int id = b.x < a.x ? 1-i : i;
         float2 span = id == 0 ? a : b;
         if (span.x >= span.y) continue;
+#else
+    {
+        const int id = 0;
+        float2 span = float2(0.f, limit);
+        if (!clipBox(origin, direction, gField.boundsMin, gField.boundsMax, span) || span.x >= span.y) return false;
+#endif
         float lengthInBox = span.y - span.x;
         ClipRayGrid grid = beginClipRayGrid(origin+span.x*direction, direction, 0.f, lengthInBox, id);
         float t = 0.f, nextQuery = 0.f;
         [loop] while (t < lengthInBox)
         {
+#if GPIS_TABULATED
             if (useTree && t >= nextQuery)
             {
                 float regionEnd;
@@ -132,26 +176,48 @@ bool traceMedium(float3 origin, float3 direction, float limit, float target, boo
                     continue;
                 }
             }
+#endif
             float3 edges = grid.nextFaces();
             float end = min(lengthInBox, min(edges.x,min(edges.y,edges.z)));
             if (end > t)
             {
                 UnifiedFieldCell cell = loadUnifiedCell(grid);
-                float3 f = saturate(grid.p-float3(grid.cell)+(.5f*(t+end))*grid.indexDir);
-                UnifiedFieldSample p = cell.evaluate(f);
-                MacroSegment s;
-                if (macroSegment(p,-direction,grid.voxelWidth,end-t,s))
+#if GPIS_TABULATED
+                const uint steps = 1u;
+#else
+                // The trilinear interpolant of mu-6*sigma is nonnegative
+                // throughout a cell when all eight corners are positive.
+                bool active = false;
+                [unroll] for (int j = 0; j < 8; ++j)
+                    active = active || cell.nodes[j].x <= 6.f*cell.nodes[j].y;
+                uint steps = active ? CB.gVdbStepsPerCell : 0u;
+#endif
+                [loop] for (uint j = 0; j < steps; ++j)
                 {
+                    float left = j == 0u ? t : lerp(t,end,float(j)/steps);
+                    float right = j+1u == steps ? end : lerp(t,end,float(j+1u)/steps);
+                    float3 f = saturate(grid.p-float3(grid.cell)+(.5f*(left+right))*grid.indexDir);
+                    UnifiedFieldSample p = cell.evaluate(f);
+                    MacroSegment s;
+                    if (!macroSegment(p,-direction,grid.voxelWidth,right-left,s)) continue;
                     if (opticalDepth + s.tau >= target)
                     {
                         if (shadow) return true;
-                        float at = lerp(t,end,s.eventFraction(target-opticalDepth));
+                        float at = lerp(left,right,s.eventFraction(target-opticalDepth));
                         event.distance = span.x + at;
                         event.m = s.m;
+#if GPIS_SIGNED_PHASE
+                        event.phase = s.phase;
+#endif
                         event.area = s.area;
-                        event.material.objectIndex = id;
                         event.material.indexPoint = grid.p + at*grid.indexDir;
+#if GPIS_TABULATED
+                        event.material.objectIndex = id;
                         event.material.localEll = p.value.z;
+#else
+                        event.material.mean = p.value.x;
+                        event.material.meanGradient = float3(p.dx.x,p.dy.x,p.dz.x)/grid.voxelWidth;
+#endif
                         return true;
                     }
                     opticalDepth += s.tau;
@@ -170,22 +236,27 @@ bool traceMedium(float3 origin, float3 direction, float limit, float target, boo
 
 float groundDistance(float3 origin, float3 direction)
 {
-    if (CB.gGroundHalfExtent <= 0.f || origin.y <= gField.groundY || direction.y >= 0.f) return -1.f;
-    float t = (gField.groundY-origin.y)/direction.y;
+#if GPIS_TABULATED
+    float height = gField.groundY;
+#else
+    const float height = 0.f;
+#endif
+    if (CB.gGroundHalfExtent <= 0.f || origin.y <= height || direction.y >= 0.f) return -1.f;
+    float t = (height-origin.y)/direction.y;
     return all(abs(origin.xz+t*direction.xz) <= CB.gGroundHalfExtent) ? t : -1.f;
 }
 
-float sunTransmission(float3 origin, uint state)
+float sunTransmission(float3 origin, uint state, float3 toLight)
 {
-    if (groundDistance(origin,CB.gSunDirection) > 0.f) return 0.f;
+    if (groundDistance(origin,toLight) > 0.f) return 0.f;
     float tau;
     Collision unused;
 #ifdef MACRO_DELTA
     uint shadowSeed = latticeHash(state ^ 0xaba2f987u);
-    traceDelta(origin,CB.gSunDirection,1.e30f,true,shadowSeed,tau,unused);
+    traceDelta(origin,toLight,1.e30f,true,shadowSeed,tau,unused);
     return tau;
 #else
-    if (traceMedium(origin,CB.gSunDirection,1.e30f,18.f,true,tau,unused)) return 0.f;
+    if (traceMedium(origin,toLight,1.e30f,18.f,true,tau,unused)) return 0.f;
     return exp(-tau);
 #endif
 }
@@ -205,6 +276,13 @@ void main(uint3 tid : SV_DispatchThreadID)
 {
     uint2 pixel = tid.xy;
     if (any(pixel >= CB.gFrameDim)) return;
+#ifdef GPIS_VISIBILITY_PAIR
+    gVisibilityPair[pixel] = 0.f;
+    gCosinePair[pixel] = 0.f;
+#endif
+#ifdef MACRO_FIRST_HIT
+    gFirstHit[pixel] = 0.f;
+#endif
     uint state;
     float3 direction = normalize(gpisCameraRay(pixel,CB.gFrameDim,CB.gSeed,CB.gCameraU,CB.gCameraV,CB.gCameraW,state));
     float3 origin = CB.gCameraPosition;
@@ -260,14 +338,27 @@ void main(uint3 tid : SV_DispatchThreadID)
         }
         origin += (volume ? hit.distance : planeT)*direction;
         fromGround = !volume;
+#if GPIS_TABULATED
         if (fromGround) origin.y = gField.groundY;
+#else
+        if (fromGround) origin.y = 0.f;
+#endif
         float3 v = -direction, l = CB.gSunDirection;
         float3 response, weight, nextDir;
+#ifdef GPIS_VISIBILITY_PAIR
+        float3 probeNormal = 0.f;
+#endif
         bool scatter = bounce < CB.gMaxBounces && CB.gSdfDirectOnly == 0u;
         if (volume)
         {
-            float2 rm = 0.f;
-            float3 albedo = sdfHitAlbedo(hit.material,true,state,rm);
+            float2 rm = float2(.5f, 0.f);
+            float3 albedo = sdfHitAlbedo(hit.material,GPIS_TABULATED != 0,state,rm);
+            // Override the surface only, preserving the same free flight and ground.
+            if (CB.gSdfFixedAlbedo.x >= 0.f) albedo = CB.gSdfFixedAlbedo;
+            if (CB.gPhase == 3u) rm = CB.gSdfFixedRM;
+#ifdef MACRO_FIRST_HIT
+            if (bounce == 0u) gFirstHit[pixel] = float4(albedo,1.f);
+#endif
             if (CB.gSdfPrimaryAlbedo != 0u)
             {
                 gOutput[pixel] = float4(albedo, CB.gSdfPrimaryDistance != 0u ? hit.distance : 1.f);
@@ -278,7 +369,7 @@ void main(uint3 tid : SV_DispatchThreadID)
             // ideal coloured mirror as the fixed-lattice reference material.
             if (scatter)
             {
-                nextDir = normalize(reflect(direction,visibleNormal(hit.m,v,state)));
+                nextDir = normalize(reflect(direction,sampleVisibleNormal(hit,v,state)));
                 weight = albedo;
             }
 #else
@@ -290,22 +381,50 @@ void main(uint3 tid : SV_DispatchThreadID)
                 if (dot(v+l,v+l) > 1.e-12f)
                 {
                     float3 h = normalize(v+l);
-                    response = evalFresnelSchlick(albedo,float3(1.f),saturate(dot(v,h))) *
-                               statKeyResponse(hit.m,h,hit.area,0.f);
+#if GPIS_SIGNED_PHASE
+                    float key = phaseKeyResponse(hit.m,h,hit.area,hit.phase);
+#else
+                    float key = statKeyResponse(hit.m,h,hit.area,0.f);
+#endif
+                    response = evalFresnelSchlick(albedo,float3(1.f),saturate(dot(v,h))) * key;
                 }
                 if (scatter)
                 {
-                    float3 n = visibleNormal(hit.m,v,state);
+                    float3 n = sampleVisibleNormal(hit,v,state);
                     nextDir = normalize(reflect(direction,n));
                     weight = evalFresnelSchlick(albedo,float3(1.f),saturate(dot(n,v)));
+                }
+            }
+            else if (CB.gPhase == 2u)
+            {
+                // The same visible normal is used for the direct light and continuation.
+                float3 n = sampleVisibleNormal(hit,v,state);
+#ifdef GPIS_VISIBILITY_PAIR
+                probeNormal = n;
+#endif
+                weight = albedo;
+                response = weight * (saturate(dot(n,l))*.31830988618f);
+                if (scatter)
+                {
+                    float3 tangent, bitangent;
+                    branchlessONB(n,tangent,bitangent);
+                    float2 uv;
+                    uv.x = draw(state);
+                    uv.y = draw(state);
+                    float pdf;
+                    float3 d = sample_cosine_hemisphere_concentric(uv,pdf);
+                    nextDir = normalize(tangent*d.x + bitangent*d.y + n*d.z);
                 }
             }
             else
             {
                 // Integrate a finite-width material by sampling the conditional
                 // visible normal once and sharing it between NEE and continuation.
-                float3 n = visibleNormal(hit.m,v,state);
-                GPISOpaqueBSDF bsdf = makeGPISBSDF(albedo,rm,saturate(dot(n,v)));
+                float3 n = sampleVisibleNormal(hit,v,state);
+#ifdef GPIS_VISIBILITY_PAIR
+                probeNormal = n;
+#endif
+                GPISOpaqueBSDF bsdf = makeGPISBSDF(albedo,rm,saturate(dot(n,v)),CB.gSdfFrostbiteDiffuse != 0u);
                 float pdf;
                 response = evalGPISBSDF(bsdf,n,v,l,pdf);
                 if (scatter)
@@ -318,7 +437,11 @@ void main(uint3 tid : SV_DispatchThreadID)
         }
         else
         {
+#if GPIS_TABULATED
             weight = tabulatedGroundColor(origin,CB.gGroundAlbedo);
+#else
+            weight = CB.gGroundAlbedo;
+#endif
             response = weight * (saturate(l.y)*.31830988618f);
             float2 u;
             u.x = draw(state);
@@ -327,8 +450,27 @@ void main(uint3 tid : SV_DispatchThreadID)
             nextDir = sample_cosine_hemisphere_concentric(u,pdf).xzy;
         }
 #ifndef GPIS_SHADERBALL_REFERENCE
-        if (any(response > 0.f) && any(CB.gSunIrradiance > 0.f))
-            radiance += beta * CB.gSunIrradiance * response * sunTransmission(origin,state);
+        bool lit = any(response > 0.f) && any(CB.gSunIrradiance > 0.f);
+        bool traceLight = lit;
+#ifdef GPIS_VISIBILITY_PAIR
+        float cosA = saturate(dot(probeNormal, l));
+        traceLight = traceLight || (bounce == 0u && cosA > 0.f);
+#endif
+        float transmission = 0.f;
+        if (traceLight) transmission = sunTransmission(origin,state,l);
+        if (lit) radiance += beta * CB.gSunIrradiance * response * transmission;
+#ifdef GPIS_VISIBILITY_PAIR
+        if (bounce == 0u && volume)
+        {
+            // Two local optical-depth integrals, sharing the same collision and normal.
+            float cosB = saturate(dot(probeNormal,CB.gProbeDirection));
+            float a = cosA > 0.f ? transmission : 0.f;
+            float b = 0.f;
+            if (cosB > 0.f) b = sunTransmission(origin,state ^ 0x426e0aabu,CB.gProbeDirection);
+            gVisibilityPair[pixel] = float4(1.f,a,b,a*b);
+            gCosinePair[pixel] = float4(a*cosA,b*cosB,cosA,cosB);
+        }
+#endif
 #endif
         if (!scatter) break;
         beta *= weight;

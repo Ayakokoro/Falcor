@@ -20,6 +20,20 @@ python -B Scene/PerforatedLayers/ValidateMultiscaleACF.py --size 18 --samples 10
 
 输出在 `build/PerforatedLayers/multiscale-acf/` 和其 `matched/` 子目录中。打开 `report.html` 查看首碰反照率、首碰后板概率和穿过两板的概率。参考图使用精细 SDF 和指定的 GP 先验。测量区域选取投影到 z = 0 时像素中心横纵坐标均在 ±0.85 内的像素，每个分辨率的边界像素覆盖不同。图像指标应在同一分辨率内比较。`metrics.json` 中另有减去采样噪声偏差的分批估计和标准误。
 
+### 固定双板几何场的跨格距实验
+
+在上述 Release 环境中运行。输入为已有的对齐双板资产 `build/PerforatedLayers/visibility-fit/Joint.vdb` 和 `build/PerforatedLayers/volume-acf/fft64.vdb`，可用 `--joint` 和 `--fft` 指定路径。这两份单尺度资产需含相同的细层、粗层精度矩阵和格距元数据。此实验不会重新拟合它们。普通的双尺度 ACF 烘焙产物不能直接作为这两份输入。
+
+```powershell
+python -B Scene/PerforatedLayers/ValidateSpacing.py
+python -B Scene/PerforatedLayers/ValidateSpacing.py --check-drift
+python -B Scene/PerforatedLayers/AnalyzeSpacing.py
+```
+
+- `SpacingVariants.cpp` 从粗层对角精度矩阵计算 ℓmin = 1 / √max Qᵢᵢ，另外保留文件中较保守的 `gpis.minEll` 下界。临时 VDB 副本只改动 `sdf` 的两个格距元数据。原生网格加载器按文件下界乘 `gpis.latticeSpacingInEll` 确定世界格距。实验同时包含拟合代理使用的世界格距 0.012。
+- 精细参考固定为原始细场和原始格距。每个测试格距都用联合拟合场和 FFT 初始场分别渲染。三类首碰事件按前板、后板和穿过两板统计，法线倾角是命中点上 arccos |n_z| 的均值。相同种子配对相机抖动，改变格距后随机场实现也会改变。
+- 输出目录是 `build/PerforatedLayers/spacing-generalization`。`report.html` 可离线打开。`run.json` 记录输入哈希和格距，`timing.json` 保留两轮计时，`metrics.json` 保留逐视角误差及 8 批配对估计。`--check-drift` 另用独立的种子区间和 2048 spp 测试关键档位，结果写至 `drift.json`。采集中断后保持代码、相机和硬件不变，可加 `--resume` 复用已经计时的视角。
+
 ### 烘焙与加载
 
 - Python 使用 `falcor.bake_mesh_sdf(mesh, output, 129, fit_lod=True, coarse_resolution=17, moment_fit="surface", multiscale_acf=True)`。命令行使用 `MeshSDFBake.exe mesh.obj output.vdb -r 129 --fit-lod --coarse-resolution 17 --moment-fit surface --multiscale-acf`。材质选项与原来一致。`gradient` 使用体内残差振幅，`surface` 使用表面样本振幅，二者都先拟合表面梯度协方差。

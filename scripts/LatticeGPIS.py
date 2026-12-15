@@ -50,6 +50,19 @@ sdfBSDF="auto" selects GGX for those assets and Lambert for RGB-only assets.
 "ggx" uses the baked parameters if available, falling back to sdfRoughness
 and sdfMetallic (defaults 0.5 and 0). "ggxFixed" always uses these constants.
 "lambert" uses only the base color. These modes operate on baked SDF materials.
+Both Lattice and Macrofacet accept sdfFixedAlbedo=float3(r,g,b) in linear
+RGB. The default float3(-1) keeps the asset color. Macrofacet phase="ggxFixed"
+uses sdfRoughness and sdfMetallic. With GGX, sdfFrostbiteDiffuse=True matches
+the default StandardMaterial diffuse term. See Scene/WeatheredStatue.
+For shaded mesh VDBs with sdfSunEnabled=True, connect both visibilityPair
+and cosinePair to measure two directions at the same primary event. A is
+sdfSunDirection and B is sdfProbeDirection (default +Y). B adds no illumination.
+visibilityPair returns (hit, A, B, A*B) where A and B include front-facing
+tests and visibility or Macrofacet transmission. cosinePair returns
+(A*cosA, B*cosB, cosA, cosB) with clamped cosines. All channels are zero on
+misses and ground hits. Macrofacet requires a sampled normal (Lambert or GGX).
+The probes use separate shadow flights conditional on a common hit. They
+do not model one shared 3D realization. Unconnected probes compile out.
 sdfPrimaryRM=True outputs roughness and metallic in R and G. sdfDirectOnly=True
 stops after direct sunlight with sdfSunEnabled=True on fitted LOD assets.
 Open Scene/GroovedPlate/RenderBSDF.py or run Scene/GroovedPlate/ValidateBSDF.py.
@@ -85,6 +98,16 @@ enable directional rendering automatically and work without a texture.
 The ray uses interpolated d^T Q d and a cubic Hermite segment. At a hit,
 the tangent gradient is conditioned on the actual slope of this cubic.
 Scene/GroovedPlate/Validate.py compares the three fits with a triangle reference.
+
+The optional Bay Cedar kernel pair stores two independent precision tensors
+on the filtered level. Each component has half the total variance. They use
+the same knots and a single cubic per interval. Set multiscaleACF=False to
+use the first tensor with full variance. See Scene/isBayCedar/README.md.
+
+For a Bay Cedar mixture VDB, each camera path selects one GP using the
+baked global probability. Its shadow and bounce rays retain that choice.
+Use the filtered level and directional kernels. RunMixture.py in the same
+scene folder reproduces the shared, separate-mean and full experiments.
 
 For an SDF with fitted LODs, sdfSkyLighting=True selects the mountain sky
 and distant key. The default retains the original area light. To compare

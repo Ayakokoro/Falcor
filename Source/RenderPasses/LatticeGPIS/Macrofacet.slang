@@ -46,9 +46,41 @@ float statKeyResponse(float3 m, float3 h, float projected, float roughness)
     return scale * D / (4.f * projected);
 }
 
+#if GPIS_SIGNED_PHASE
+// At a zero, in units of sigma/ell, the gradient is N(m, R) with
+// R = c^2 I + h h^T, c = cos(phi), h = ell grad(phi). The rotated
+// variable -sin(phi) G + cos(phi) Z is independent of the field value.
+// Apply the symmetric square root L of R without a matrix factorization.
+float3 phaseGradientMap(float4 phase, float3 x)
+{
+    float c = phase.w;
+    float root = sqrt(c*c + dot(phase.xyz, phase.xyz));
+    return c*x + phase.xyz*(dot(phase.xyz,x)/(root+c));
+}
+
+float3 phaseGradientInverse(float4 phase, float3 x)
+{
+    float c = phase.w;
+    float root = sqrt(c*c + dot(phase.xyz, phase.xyz));
+    return (x - phase.xyz*(dot(phase.xyz,x)/(root*(root+c)))) / c;
+}
+
+// Whiten the normal and change variables in the radial third moment.
+float phaseKeyResponse(float3 m, float3 h, float projected, float4 phase)
+{
+    float3 q = phaseGradientInverse(phase,h);
+    float q2 = dot(q,q);
+    float det = phase.w*phase.w*length(phase);
+    return statKeyResponse(phaseGradientInverse(phase,m), q*rsqrt(q2), projected, 0.f)/(det*q2*q2);
+}
+#endif
+
 struct MacroSegment
 {
     float3 m;
+#if GPIS_SIGNED_PHASE
+    float4 phase;
+#endif
     float z, u, dz, cdf, area, tau;
 
     // Invert the same piecewise optical depth used for shadow transmission.
@@ -74,14 +106,34 @@ bool macroSegment(UnifiedFieldSample p, float3 view, float voxel, float width, o
     // Locally stationary isotropic kernel. Condition on F=0, retaining
     // the amplitude derivative. m is in units s = sigma / ell, so
     // chi = phi(z)/Phi(z) * E[(v.G)+] / ell for G ~ N(m,I).
+#ifdef MACRO_VDB
+    // Native sheet bakes have exact vacuum nodes. Test before forming mu/sigma.
+    if (p.value.y <= 0.f || p.value.x > 6.f * p.value.y) return false;
+#endif
     float sigma = max(p.value.y, 1.e-12f);
     float ell = p.value.z;
     float z = p.value.x / sigma;
     float3 dMu = float3(p.dx.x, p.dy.x, p.dz.x);
     float3 dSigma = float3(p.dx.y, p.dy.y, p.dz.y);
     float3 m = ((dMu - z * dSigma) / voxel) * (ell / sigma);
+#if GPIS_SIGNED_PHASE
+    // The directional gradient deviation changes both the normalized drift
+    // and the hazard. Keep m in the original units for normal sampling.
+    s.phase = float4((ell/voxel)*float3(p.dx.w,p.dy.w,p.dz.w), max(1.e-5f,cos(p.value.w)));
+    float scale = length(float2(s.phase.w, dot(s.phase.xyz,view)));
+    float u = dot(m,view)/scale;
+    ell /= scale;
+#else
     float u = dot(m, view);
+#endif
+#ifdef MACRO_VDB
+    // mu/sigma has a pole next to vacuum. A linear extrapolation from a
+    // cell midpoint can invent a zero there. Integrate the local hazard
+    // with composite midpoint quadrature, held constant on each substep.
+    float dz = 0.f;
+#else
     float dz = u * (width / ell);
+#endif
     if (u < -5.f || z - .5f * abs(dz) > 6.f) return false;
     // Integrate the hazard over the locally linear z(t). Midpoint
     // sampling alone can step over an arbitrarily narrow transition.
@@ -98,10 +150,14 @@ bool macroSegment(UnifiedFieldSample p, float3 view, float voxel, float width, o
     s.dz = dz;
     s.cdf = cdf;
     s.area = area;
+#if GPIS_SIGNED_PHASE
+    s.area *= scale; // projected area in the original units of sigma/ell
+#endif
     s.tau = max(0.f, tau);
     return s.tau > 0.f;
 }
 
+#if GPIS_TABULATED
 float2 statSpan(int id, float3 origin, float3 dir, float limit)
 {
     if (id >= int(gField.objectCount)) return float2(1.e30f, 0.f);
@@ -111,3 +167,4 @@ float2 statSpan(int id, float3 origin, float3 dir, float limit)
         return float2(1.e30f, 0.f);
     return span;
 }
+#endif

@@ -52,12 +52,19 @@ private:
         std::filesystem::path sdfFile;
         SdfLOD sdfLOD = SdfLOD::Auto;
         bool sdfDirectionalKernel = true;
+        // 0 original, 1 conditional mean, 2 empirical Gaussian, 3 projected axes, 4 axes,
+        // 5 centered original Gaussian, 6 empirical Gaussian with original drift,
+        // 7 projected axes for shading only (preserves the GP birth gradient).
+        uint32_t sdfTransverseMode = 0;
+        std::filesystem::path sdfTransverseFile;
+        std::filesystem::path sdfLocalRateFile; // Optional canopy free-flight control, with mode 7.
         bool multiscaleACF = true; // Use the fitted two-scale kernel when available on the filtered SDF level.
         bool sdfSkyLighting = false;
         bool sdfSunEnabled = false;
         bool shaderballReference = false; // Shared quad, environment and mirror for tabulated comparisons.
         bool sunriseSky = false; // Camera sky and aerial perspective for the textured spatial clipmap.
         float3 sdfSunDirection = float3(-.90f, .36f, .24f); // World direction from the hit towards the light.
+        float3 sdfProbeDirection = float3(0.f, 1.f, 0.f); // Second shadow probe, only used by the paired visibility outputs.
         float3 sdfSunIrradiance = float3(6.8f, 6.1f, 5.f);
         float sdfSunSkyScale = .22f;
         bool sdfUseSceneEnvMap = false;
@@ -66,6 +73,8 @@ private:
         float sdfGroundHalfExtent = 600.f; // Square centered at world origin on y = 0.
         SdfMaterialMode sdfMaterialMode = SdfMaterialMode::Auto;
         SdfBSDF sdfBSDF = SdfBSDF::Auto;
+        float3 sdfFixedAlbedo = float3(-1.f);
+        bool sdfFrostbiteDiffuse = false;
         float sdfRoughness = .5f, sdfMetallic = 0.f;
         bool sdfPrimaryRM = false;
         bool sdfDirectOnly = false;
@@ -161,6 +170,9 @@ private:
     float3 mStatEye = {}, mStatU = {}, mStatV = {}, mStatW = {};
     bool mUsingSceneEnvMap = false;
     ref<Buffer> mpStationaryWeights;
+    ref<Buffer> mpTransverseLookup, mpTransverseAxes;
+    ref<Buffer> mpLocalLookup, mpLocalRates;
+    uint32_t mLocalChannels = 0;
     ref<Buffer> mpDensityMeanTable;
     float mStationarySpacingInEll = 0.f;
     int32_t mStationaryRadius = 0;

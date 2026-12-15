@@ -9,16 +9,18 @@ struct GPISOpaqueBSDF
     float3 diffuseIn;
     float alpha;
     float pSpecular;
+    float frostbiteRoughness;
 };
 
-GPISOpaqueBSDF makeGPISBSDF(float3 baseColor, float2 rm, float nDotV)
+GPISOpaqueBSDF makeGPISBSDF(float3 baseColor, float2 rm, float nDotV, bool frostbite = false)
 {
     GPISOpaqueBSDF bsdf;
     // Use the same finite-width lower bound as Falcor's StandardBSDF.
     bsdf.alpha = max(rm.x * rm.x, 0.0064f);
     bsdf.f0 = lerp(float3(0.04f), baseColor, rm.y);
     float3 fView = evalFresnelSchlick(bsdf.f0, float3(1.f), saturate(nDotV));
-    bsdf.diffuseIn = baseColor * (1.f - rm.y) * (1.f - fView);
+    bsdf.frostbiteRoughness = frostbite ? rm.x : -1.f;
+    bsdf.diffuseIn = baseColor * (1.f - rm.y) * (frostbite ? float3(1.f) : 1.f - fView);
     float s = luminance(fView);
     float d = luminance(bsdf.diffuseIn);
     bsdf.pSpecular = d > 0.f ? clamp(s / max(s + d, 1.e-12f), 0.05f, 0.95f) : 1.f;
@@ -42,6 +44,15 @@ float3 evalGPISBSDF(GPISOpaqueBSDF bsdf, float3 n, float3 v, float3 l, out float
     float specPdf = D * evalG1GGX(bsdf.alpha * bsdf.alpha, nv) / (4.f * nv);
     pdf = (1.f - bsdf.pSpecular) * cosPdf + bsdf.pSpecular * specPdf;
     float3 diffuse = bsdf.diffuseIn * (1.f - evalFresnelSchlick(bsdf.f0, float3(1.f), nl));
+    if (bsdf.frostbiteRoughness >= 0.f)
+    {
+        // FrostbiteDiffuseBRDF.evalWeight in world coordinates, matching StandardMaterial.
+        float r = bsdf.frostbiteRoughness;
+        float lh = saturate(dot(l, h));
+        float fd90 = (.5f + 2.f * lh * lh) * r;
+        diffuse = bsdf.diffuseIn * lerp(1.f, 1.f / 1.51f, r)
+            * evalFresnelSchlick(1.f, fd90, nv) * evalFresnelSchlick(1.f, fd90, nl);
+    }
     return diffuse * cosPdf + F * (D * G / (4.f * nv));
 }
 

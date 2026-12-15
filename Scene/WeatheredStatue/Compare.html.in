@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>风化雕像 · 三种反射材质的 GPIS 过滤对照</title>
+<style>
+:root{color-scheme:dark;--paper:#101720;--panel:#17222e;--ink:#f1f5f6;--line:#304155;--tint:#76e9c9;--sub:#b2c0ce}
+*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);margin:auto;padding:30px clamp(14px,3vw,44px);
+max-width:1490px;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header,nav,.bar,figcaption,.choices,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+header,.bar,figcaption{justify-content:space-between}h1,h2,p,figure{margin:0}h1{font-size:clamp(21px,3.4vw,34px);
+letter-spacing:-.02em;line-height:1.4}h2{font-size:19px}a{color:var(--tint);text-underline-offset:3px}
+p,small,th,.sub{color:var(--sub)}p{margin:.5em 0;font-size:14px}small,.sub{font-size:13px}
+.tag{color:var(--tint);font-size:12px;letter-spacing:.15em;font-weight:700}
+nav{gap:15px;font-size:14px}.controls{display:flex;align-items:center;flex-wrap:wrap;gap:12px 28px;
+padding:13px 0;border-block:1px solid var(--line);margin:20px 0 8px}.choices{gap:6px}
+button{font:inherit;font-size:14px;border:1px solid var(--line);border-radius:5px;background:var(--panel);
+color:inherit;padding:5px 12px;cursor:pointer}button[aria-pressed=true]{color:#09211e;
+background:var(--tint);border-color:var(--tint);font-weight:600}
+button:hover{border-color:var(--tint)}button:focus-visible{outline:2px solid white;outline-offset:3px}
+.method{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:6px 0 16px}
+figure{border:1px solid var(--line);background:var(--panel);border-radius:6px;overflow:hidden}
+figcaption{font-size:13px;padding:8px 10px}figcaption b{font-weight:550}figcaption span{color:var(--sub)}
+.frame{display:block;aspect-ratio:1;overflow:hidden;background:#000;cursor:crosshair;touch-action:pan-y}
+.frame img{width:100%;height:100%;display:block}.zoomed img{image-rendering:pixelated}
+.statline{height:4px;background:#263748}.statline span{display:block;height:100%;background:#83accd}
+.bar{margin-top:22px}.legend{padding:5px 0;gap:12px}.legend i{display:inline-block;margin-right:5px;
+width:10px;height:10px;border-radius:50%}.scroll{overflow:auto;margin:12px 0}table{width:100%;border-collapse:collapse;
+font-size:13px;white-space:nowrap;text-align:right}th,td{border-bottom:1px solid var(--line);padding:8px 10px}
+th{background:#1e2d3d;font-weight:500}th:nth-child(-n+4),td:nth-child(-n+4){text-align:left}
+tbody.muted{opacity:.73}tbody:hover{opacity:1}tbody{border-top:2px solid #42566c}tr.active{background:var(--panel)}
+td.best{color:var(--tint);font-weight:700}tbody tr:hover{background:#243649}
+.jumper{padding:0;background:none;border:0;text-decoration:underline;text-underline-offset:4px;font-size:13px}
+details{margin-top:18px;border-top:1px solid var(--line)}summary{cursor:pointer;color:var(--tint);padding-top:12px}
+footer{margin-top:25px;border-top:1px solid var(--line);padding:15px 0}
+@media(max-width:940px){.method{grid-template-columns:repeat(2,minmax(0,1fr))}body{padding-top:18px}}
+@media(max-width:510px){.method{gap:6px}figcaption{font-size:11px;padding:5px}button{font-size:13px;padding:4px 8px}}
+</style>
+<header>
+  <div><div class="tag">FALCOR　 /　 WEATHERED STATUE</div><h1>风化雕像的几何过滤与高光保持</h1></div>
+  <nav><a href="comparison.png">渲染总图</a><a href="error.png">误差总图</a><a href="metrics.csv">CSV</a><a href="metrics.json">JSON</a></nav>
+</header>
+<p>同一份扫描网格，三种灰色材质。对比粗均值面、局部消光和沿线随机求交，观察轮廓、衣褶与亮区如何变化。三组均关闭纹理及法线贴图。</p>
+<noscript><p>交互对照需要启用 JavaScript。上方可直接打开静态渲染、误差图及统计表。</p></noscript>
+<main>
+<div class="controls" id="controls">
+  <div class="choices" id="view" aria-label="相机"></div>
+  <div class="choices" id="grid" aria-label="粗网格"></div>
+  <div class="choices" id="mode" aria-label="显示内容"></div>
+  <div class="choices" id="scale" aria-label="局部放大"></div>
+</div>
+<div class="bar" style="margin-top:9px"><b id="scope"></b><a id="sheet">打开当前三组对照图</a><small>在任一图片上移动指针可同步定位放大区域。点击图片打开原尺寸。</small></div>
+<div class="legend sub" id="legend"></div>
+<div id="gallery"></div>
+<div class="bar"><h2>相对网格 PT 的误差</h2><small>同一组内前景 MAE 最小值用绿色标出。点击视角可切换上方图片。</small></div>
+<div class="scroll"><table id="statistics">
+<thead><tr><th>视角</th><th>材质</th><th>网格</th><th>方法</th><th>前景 MAE ↓</th><th>相对均值改善</th>
+<th>低通 MAE ↓</th><th>HDR RMSE ↓</th><th>平均亮度偏差</th><th>亮区 MAE ↓</th><th>亮区 IoU ↑</th><th>P99 偏差</th>
+<th>上部 MAE ↓</th><th>下部 MAE ↓</th></tr></thead>
+</table></div>
+<p>前景 MAE 和低通 MAE 越低越好。平均亮度和 P99 的偏差越接近零越好。亮区标记基于总亮度，包含漫反射和间接光。亮区结果对采样噪声敏感，金属组尤其如此。</p>
+<p>全景底座的薄边缘会影响整体误差。为单独检查人物区域，按图像高度的 55% 向下取整划分上部和下部，分别计算前景 MAE。上部排除底座，下部包含底座和少量衣摆。这是看过首轮结果后增加的辅助指标，特写不分区。</p>
+<details open>
+<summary>实验设置和指标定义</summary>
+<p>原网格约 111 万个三角形，使用平滑法线。光源为侧上方方向光，强度 (5, 4.75, 4.5)，以及强度 0.35 的 studio_small_08_4k 环境图。启用俄罗斯轮盘赌。图像采用相同的帐篷像素滤波，采样数见每幅图上方。</p>
+<p>粗均值面只对投影均值求零点。Macrofacet 和 Lattice 共用同一份粗均值、标量振幅和相关长度。Macrofacet 每格取 16 步积分局部消光，Lattice 以最短相关长度的一半为格距沿射线采样并求首次穿越。每档网格从同一分辨率的细 SDF 独立投影。</p>
+<p>网格 PT 的两种 GGX 材质使用 Falcor StandardMaterial。三个粗场渲染路径使用相同的 GGX 和 Frostbite 漫射项，材质粗糙度跨层保持固定。网格与 GP 渲染的法线处理和路径采样仍有差别。测量结果包含这些差异及有限采样噪声。固定材质实验衡量几何过滤，未拟合纹理或几何与材质的交叉协方差。</p>
+<p>所有预览在线性 RGB 平均后，逐通道取 max(0, x) 并作 x / (1 + x) 映射，再编码为 sRGB。曝光固定为 1。误差图是在未量化的显示域内逐通道取绝对差并放大 4 倍。分辨率和测量区域不受交互缩放影响。</p>
+<p>前景 MAE 是按网格 PT 覆盖率加权的显示域 RGB 平均绝对误差。低通 MAE 先在线性域用标准差 1 像素的高斯滤波再作相同比较。相对均值改善等于 1 − 前景 MAE / Mean Only 前景 MAE。HDR RMSE 在线性 RGB 上按相同覆盖率加权。亮度 Y = 0.2126 R + 0.7152 G + 0.0722 B，平均亮度偏差相对于网格 PT 的前景平均亮度。</p>
+<p>亮区仅统计网格 PT 覆盖率至少 99% 的像素。在这一区域归一化应用标准差 1 像素的高斯滤波，取网格 PT 线性亮度的第 95 百分位作为共同阈值。亮区 MAE 在网格 PT 的亮区内计算原始显示域误差。IoU 为两幅亮区掩码的交集与并集面积之比。P99 偏差比较同一区域中两幅滤波亮度图的第 99 百分位。横线表示参考值为零或内部像素不足。</p>
+</details>
+</main>
+<footer class="sub">Statue by <a href="https://www.artec3d.com/3d-models/statue">Artec 3D</a> · 工作副本修整并封闭了底座，调整了朝向和尺度。</footer>
+<script>
+const data = /*RESULTS*/;
+const el = id => document.getElementById(id);
+const names = {pt:'Mesh PT',mean:'Mean Only',macro:'Macrofacet',lattice:'Lattice'};
+const titles = {Lambert:'A　漫反射',Glossy:'B　光泽石材',Metal:'C　灰色金属'};
+const desc = {Lambert:'Lambert　基色 0.4',Glossy:'GGX　基色 0.4　粗糙度 0.30　金属度 0',Metal:'GGX　基色 0.7　粗糙度 0.20　金属度 1'};
+const views = {full:'全景',close:'上半身特写'};
+const first = data.groups[0];
+const state = {view:first.view,grid:first.grid,mode:'rgb',scale:1,x:.5,y:.5};
+const choices = key => [...new Set(data.groups.map(g=>g[key]))];
+const same = (a,b) => a.view===b.view && a.grid===b.grid;
+const fmt = (v,n=4) => v==null ? '—' : v.toFixed(n);
+const percent = v => v==null ? '—' : (v>0?'+':'')+(100*v).toFixed(1)+'%';
+const matching = g => data.rows.filter(r=>same(r,g) && r.material===g.material);
+function controls(key, options) {
+    el(key).replaceChildren(...options.map(([value,title])=>{
+        const b=document.createElement('button');
+        b.textContent=title;
+        b.setAttribute('aria-pressed',String(state[key]===value));
+        b.onclick=()=>{state[key]=value;render()};
+        return b;
+    }));
+}
+function zoom() {
+    const anchor = 100*state.x+'% '+100*state.y+'%';
+    el('gallery').classList.toggle('zoomed',state.scale!==1);
+    el('gallery').querySelectorAll('img').forEach(i=>{
+        i.style.transformOrigin=anchor;
+        i.style.transform='scale('+state.scale+')';
+    });
+}
+function figures(g) {
+    const rows = matching(g), maxMAE = Math.max(.000001,...rows.map(r=>r.fg_mae));
+    const frame = method=>{
+        const row = rows.find(r=>r.method===method);
+        const channel = method==='pt' && state.mode==='error' ? 'rgb' : state.mode;
+        const link = g.prefix+'-'+method+'-'+channel+'.png';
+        const metric = state.mode==='highlight' ? '亮区 IoU' : '前景 MAE';
+        const value = row ? fmt(state.mode==='highlight'?row.highlight_iou:row.fg_mae):'';
+        const width = row && state.mode!=='highlight' ? 100*row.fg_mae/maxMAE : 0;
+        return '<figure><figcaption><b>'+names[method]+'</b><span>'+g.spp[method]+' spp</span></figcaption>'+
+            '<a class="frame" href="'+link+'" target="_blank" rel="noopener"><img src="'+link+'" alt="'+g.material+' / '+names[method]+'"></a>'+
+            '<div class="statline"><span style="width:'+width+'%"></span></div>'+
+            '<figcaption>'+(row?metric:'网格参考')+'<b>'+value+'</b></figcaption></figure>';
+    };
+    return '<div class="bar"><h2>'+titles[g.material]+'</h2><small>'+desc[g.material]+'　·　'+g.size+'² px</small></div>'+
+        '<div class="method">'+Object.keys(names).map(frame).join('')+'</div>';
+}
+function render() {
+    controls('view',choices('view').map(k=>[k,views[k]]));
+    controls('grid',choices('grid').map(k=>[k,k+'³']));
+    controls('mode',[['rgb','渲染'],['error','绝对误差 ×4'],['highlight','亮区匹配']]);
+    controls('scale',[[1,'1×'],[2,'2×'],[4,'4×']]);
+    const current = data.groups.filter(g=>same(g,state));
+    el('sheet').href=state.view+'-'+state.grid+'.png';
+    const pairs = [...new Set(current.map(g=>g.fine+'³ → '+g.grid+'³'))].join(' / ');
+    const bounces = current[0].max_surface_bounces;
+    el('scope').textContent=views[state.view]+'　·　'+pairs+(bounces!=null?'　·　网格 PT 反弹上限 '+bounces:'');
+    el('legend').innerHTML=state.mode==='highlight' ?
+      '<span><i style="background:#56e5c6"></i>相符</span><span><i style="background:#be97ff"></i>遗漏</span><span><i style="background:#ffaa4d"></i>新增</span><span>各行以网格参考亮度 P95 为阈值。</span>' :
+      (state.mode==='error'?'左列保留网格参考，其他列按相同尺度显示差异。':'各列曝光相同。')+
+      ' 下方蓝条为本行前景 MAE 相对于该行最大误差的比例。';
+    el('gallery').innerHTML=current.map(figures).join('');
+    el('gallery').querySelectorAll('.frame').forEach(a=>a.onpointermove=e=>{
+        const box=a.getBoundingClientRect();
+        state.x=(e.clientX-box.left)/box.width;
+        state.y=(e.clientY-box.top)/box.height;
+        zoom();
+    });
+    zoom();
+    el('statistics').querySelectorAll('tbody').forEach((b,i)=>{
+        const selected=same(data.groups[i],state);
+        b.classList.toggle('muted',!selected);
+        b.querySelectorAll('tr').forEach(t=>t.classList.toggle('active',selected));
+    });
+}
+for(const g of data.groups){
+    const rows=matching(g), best=Math.min(...rows.map(r=>r.fg_mae));
+    const table=el('statistics').createTBody();
+    for(const r of rows) {
+        const tr = table.insertRow();
+        const link=document.createElement('button');
+        link.textContent=views[g.view]; link.className='jumper';
+        link.onclick=()=>{state.view=g.view;state.grid=g.grid;render();el('controls').scrollIntoView()};
+        tr.insertCell().append(link);
+        [r.material,r.grid+'³',names[r.method],fmt(r.fg_mae),r.method==='mean'?'基准':percent(r.gain_vs_mean),
+         fmt(r.fg_lowpass_mae),fmt(r.fg_hdr_rmse),percent(r.y_bias),fmt(r.highlight_mae),fmt(r.highlight_iou,3),
+         percent(r.p99_bias),fmt(r.upper_mae),fmt(r.lower_mae)].forEach(t=>tr.insertCell().textContent=t);
+        if(r.fg_mae===best) tr.cells[4].className='best';
+    }
+}
+render();
+</script>
+</html>

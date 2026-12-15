@@ -8,12 +8,84 @@
 #include "Scene/Lights/EnvMap.h"
 #include "Utils/Image/Bitmap.h"
 #include "Utils/Timing/Profiler.h"
+#include <fstream>
 
 namespace
 {
 const float3 kReferenceEye(2.f, 3.f, 7.f);
 const float3 kReferenceTarget(0.f, 0.6f, 0.f);
 constexpr const char* kStatOutputs[] = {"statDepth0", "statDepth1", "statNormal", "statDiag", "statCross"};
+
+// CEDARTR1 stores sparse XYZ node indices (X fastest) and two unsigned
+// unit axes with probabilities. Lookup 0 represents missing observations.
+void loadTransverseAxes(const ref<Device>& device, const std::filesystem::path& path, int3 cells,
+                        ref<Buffer>& lookup, ref<Buffer>& axes)
+{
+    struct Header { char magic[8]; uint32_t x, y, z, count; };
+    struct Record { uint32_t node; float data[8]; };
+    static_assert(sizeof(Header) == 24 && sizeof(Record) == 36);
+    std::ifstream file(path, std::ios::binary);
+    Header h = {};
+    file.read(reinterpret_cast<char*>(&h), sizeof(h));
+    FALCOR_CHECK(file && std::string_view(h.magic, 8) == "CEDARTR1" &&
+                 h.x == uint32_t(cells.x + 1) && h.y == uint32_t(cells.y + 1) && h.z == uint32_t(cells.z + 1),
+                 "Invalid transverse axis file or mismatched grid dimensions in '{}'.", path);
+    const uint64_t size = uint64_t(h.x) * h.y * h.z;
+    FALCOR_CHECK(size <= UINT32_MAX && h.count && h.count <= size && h.count < UINT32_MAX / 2 &&
+                 std::filesystem::file_size(path) == sizeof(Header) + uint64_t(h.count) * sizeof(Record),
+                 "Invalid number of transverse records in '{}'.", path);
+    std::vector<uint32_t> index(size, 0);
+    std::vector<float4> values(2 * (h.count + 1), float4(0.f));
+    for (uint32_t i = 1; i <= h.count; ++i)
+    {
+        Record r;
+        file.read(reinterpret_cast<char*>(&r), sizeof(r));
+        FALCOR_CHECK(file && r.node < size && !index[r.node], "Invalid or repeated transverse node at record {} in '{}'.", i, path);
+        index[r.node] = i;
+        for (uint32_t j = 0; j < 2; ++j)
+        {
+            const float* a = r.data + 4 * j;
+            float3 n(a[0], a[1], a[2]);
+            FALCOR_CHECK(std::abs(dot(n, n) - 1.f) < .001f && a[3] >= 0.f && a[3] <= 1.f,
+                         "Invalid transverse axis at record {} in '{}'.", i, path);
+            values[2 * i + j] = float4(n, a[3]);
+        }
+        FALCOR_CHECK(std::abs(r.data[3] + r.data[7] - 1.f) < .0001f, "Invalid transverse weights at record {} in '{}'.", i, path);
+    }
+    lookup = device->createStructuredBuffer(sizeof(uint32_t), uint32_t(size), ResourceBindFlags::ShaderResource,
+                                            MemoryType::DeviceLocal, index.data());
+    axes = device->createStructuredBuffer(sizeof(float4), uint32_t(values.size()), ResourceBindFlags::ShaderResource,
+                                          MemoryType::DeviceLocal, values.data());
+}
+
+// CEDARLC1. Address 0 is vacuum, UINT32_MAX marks resolved wood.
+// The other addresses select one scalar rate or u and six precision entries.
+uint32_t loadLocalRates(const ref<Device>& device, const std::filesystem::path& path, int3 cells,
+                        ref<Buffer>& lookup, ref<Buffer>& rates)
+{
+    struct Header { char magic[8]; uint32_t x, y, z, channels, count; };
+    static_assert(sizeof(Header) == 28);
+    std::ifstream file(path, std::ios::binary);
+    Header h = {};
+    file.read(reinterpret_cast<char*>(&h), sizeof(h));
+    FALCOR_CHECK(file && std::string_view(h.magic, 8) == "CEDARLC1" &&
+                 h.x == uint32_t(cells.x + 1) && h.y == uint32_t(cells.y + 1) && h.z == uint32_t(cells.z + 1) &&
+                 (h.channels == 1 || h.channels == 7), "Invalid local rate grid '{}'.", path);
+    const uint64_t n = uint64_t(h.x) * h.y * h.z;
+    const uint64_t m = uint64_t(h.channels) * (uint64_t(h.count) + 1);
+    FALCOR_CHECK(n <= UINT32_MAX && h.count && h.count <= n && m <= UINT32_MAX &&
+                 std::filesystem::file_size(path) == sizeof(h) + 4 * (n + m), "Invalid local rate file size '{}'.", path);
+    std::vector<uint32_t> ids(n);
+    std::vector<float> values(m);
+    file.read(reinterpret_cast<char*>(ids.data()), 4 * n);
+    file.read(reinterpret_cast<char*>(values.data()), 4 * m);
+    FALCOR_CHECK(file && std::all_of(ids.begin(), ids.end(), [&](uint32_t i) { return i == UINT32_MAX || i <= h.count; }) &&
+                 std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }),
+                 "Invalid local rate data '{}'.", path);
+    lookup = device->createStructuredBuffer(4, uint32_t(n), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, ids.data());
+    rates = device->createStructuredBuffer(4, uint32_t(m), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, values.data());
+    return h.channels;
+}
 } // namespace
 
 extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
@@ -111,12 +183,16 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("sdfFile", options.sdfFile);
     props.getTo("sdfLOD", options.sdfLOD);
     props.getTo("sdfDirectionalKernel", options.sdfDirectionalKernel);
+    props.getTo("sdfTransverseMode", options.sdfTransverseMode);
+    props.getTo("sdfTransverseFile", options.sdfTransverseFile);
+    props.getTo("sdfLocalRateFile", options.sdfLocalRateFile);
     props.getTo("multiscaleACF", options.multiscaleACF);
     props.getTo("sdfSkyLighting", options.sdfSkyLighting);
     props.getTo("sdfSunEnabled", options.sdfSunEnabled);
     props.getTo("shaderballReference", options.shaderballReference);
     props.getTo("sunriseSky", options.sunriseSky);
     props.getTo("sdfSunDirection", options.sdfSunDirection);
+    props.getTo("sdfProbeDirection", options.sdfProbeDirection);
     props.getTo("sdfSunIrradiance", options.sdfSunIrradiance);
     props.getTo("sdfSunSkyScale", options.sdfSunSkyScale);
     props.getTo("sdfUseSceneEnvMap", options.sdfUseSceneEnvMap);
@@ -125,6 +201,8 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("sdfGroundHalfExtent", options.sdfGroundHalfExtent);
     props.getTo("sdfMaterialMode", options.sdfMaterialMode);
     props.getTo("sdfBSDF", options.sdfBSDF);
+    props.getTo("sdfFixedAlbedo", options.sdfFixedAlbedo);
+    props.getTo("sdfFrostbiteDiffuse", options.sdfFrostbiteDiffuse);
     props.getTo("sdfRoughness", options.sdfRoughness);
     props.getTo("sdfMetallic", options.sdfMetallic);
     props.getTo("sdfPrimaryRM", options.sdfPrimaryRM);
@@ -302,7 +380,44 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
                  "A spatial SDF kernel requires an SDF asset baked with fitted LODs.");
     const bool coarse = hasLevels && (wantCoarse || (options.sdfLOD == SdfLOD::Auto && !newField && mCoarseSdf));
     const auto* sdfLevel = field ? field->level(mpDevice, coarse) : nullptr;
+    FALCOR_CHECK(options.sdfTransverseMode <= 7, "sdfTransverseMode must be in [0,7].");
+    FALCOR_CHECK(!options.sdfTransverseMode ||
+                 (options.sdfLOD == SdfLOD::Filtered && sdfLevel && (options.sdfTransverseMode == 7 ||
+                  (options.sdfDirectionalKernel && sdfLevel->hasSpatialFit() && sdfLevel->hasGradientMoments()))),
+                 "Use a fixed filtered SDF with directional gradient moments for gradient replacement.");
+    ref<Buffer> transverseLookup, transverseAxes;
+    if (options.sdfTransverseMode >= 2 && options.sdfTransverseMode != 5)
+    {
+        FALCOR_CHECK(!options.sdfTransverseFile.empty(), "Provide sdfTransverseFile for transverse modes 2-4 and 6-7.");
+        if (newField || !mpTransverseLookup || props.has("sdfTransverseFile"))
+            loadTransverseAxes(mpDevice, resolve(options.sdfTransverseFile), sdfLevel->cells(), transverseLookup, transverseAxes);
+        else
+        {
+            transverseLookup = mpTransverseLookup;
+            transverseAxes = mpTransverseAxes;
+        }
+    }
     auto material = field && options.sdfMaterialMode != SdfMaterialMode::Legacy ? field->material(mpDevice, coarse) : nullptr;
+    ref<Buffer> localLookup, localRates;
+    uint32_t localChannels = 0;
+    FALCOR_CHECK(options.sdfLocalRateFile.empty() || options.sdfTransverseMode == 7, "Local rates require shading mode 7.");
+    if (options.sdfTransverseMode == 7)
+    {
+        FALCOR_CHECK(material && options.sdfMaterialMode == SdfMaterialMode::Mean,
+                     "Shading mode 7 requires a canopy field with mean albedo.");
+        if (!options.sdfLocalRateFile.empty())
+        {
+            FALCOR_CHECK(sdfLevel->hasMixture(), "Local canopy rates require the shared mixture as the wood reference.");
+            if (newField || !mpLocalRates || props.has("sdfLocalRateFile"))
+                localChannels = loadLocalRates(mpDevice, resolve(options.sdfLocalRateFile), sdfLevel->cells(), localLookup, localRates);
+            else
+            {
+                localLookup = mpLocalLookup;
+                localRates = mpLocalRates;
+                localChannels = mLocalChannels;
+            }
+        }
+    }
     const bool useDensity = !unified && !options.cloudDensityFile.empty();
     std::unique_ptr<DensityClipmap> newDensity;
     if (useDensity && (!mpDensityClipmap || props.has("cloudDensityFile") || options.cloudDensityGrid != mOptions.cloudDensityGrid ||
@@ -328,11 +443,16 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     if (tabulated && options.tabulatedOctree) field->tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma);
     if ((!unified && !sdfLevel && !tabulated) || options.latticeMode) updateStationaryWeights(options);
     const bool spatialChanged = (sdfLevel && sdfLevel->hasSpatialFit()) != (mpSdfLevel && mpSdfLevel->hasSpatialFit()) ||
+                                (sdfLevel && sdfLevel->hasSignedPhase()) != (mpSdfLevel && mpSdfLevel->hasSignedPhase()) ||
+                                (sdfLevel && sdfLevel->hasKernelPair()) != (mpSdfLevel && mpSdfLevel->hasKernelPair()) ||
+                                (sdfLevel && sdfLevel->hasMixture()) != (mpSdfLevel && mpSdfLevel->hasMixture()) ||
                                 (sdfLevel && sdfLevel->hasMultiscaleACF() && options.sdfDirectionalKernel && options.multiscaleACF) !=
                                 (mpSdfLevel && mpSdfLevel->hasMultiscaleACF() && mOptions.sdfDirectionalKernel && mOptions.multiscaleACF) ||
                                 (sdfLevel && sdfLevel->hasGradientMoments()) != (mpSdfLevel && mpSdfLevel->hasGradientMoments()) ||
                                 (newVolume && mpFixedVolume && newVolume->hasSpatialFit() != mpFixedVolume->hasSpatialFit());
     if (modeChanged || spatialChanged || tabulated != bool(mpField && mpField->tabulated()) ||
+        options.sdfTransverseMode != mOptions.sdfTransverseMode ||
+        localChannels != mLocalChannels ||
         options.latticeMode != mOptions.latticeMode || options.latticePairCapacity != mOptions.latticePairCapacity ||
         options.sdfSkyLighting != mOptions.sdfSkyLighting || options.sdfSunEnabled != mOptions.sdfSunEnabled ||
         options.shaderballReference != mOptions.shaderballReference ||
@@ -358,6 +478,11 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     if (!useMesh || baked) mpClipmap.reset();
     if (newField) mpField = std::move(newField);
     mpSdfLevel = sdfLevel;
+    mpTransverseLookup = std::move(transverseLookup);
+    mpTransverseAxes = std::move(transverseAxes);
+    mpLocalLookup = std::move(localLookup);
+    mpLocalRates = std::move(localRates);
+    mLocalChannels = localChannels;
     mCoarseSdf = coarse;
     mpSdfMaterial = std::move(material);
     if (useMesh || baked) mpField.reset();
@@ -401,6 +526,8 @@ void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap
     // per group, 64 pairs of floats per ray consume 32 KiB of shared memory.
     FALCOR_CHECK(latticePairCapacity == 16 || latticePairCapacity == 32 || latticePairCapacity == 64,
                  "latticePairCapacity must be 16, 32 or 64 Gaussian pairs per ray.");
+    FALCOR_CHECK(all(sdfFixedAlbedo == float3(-1.f)) || (all(sdfFixedAlbedo >= 0.f) && all(sdfFixedAlbedo <= 1.f)),
+                 "Expected sdfFixedAlbedo in [0, 1] or (-1, -1, -1) for the asset material.");
     FALCOR_CHECK(sdfRoughness >= 0.f && sdfRoughness <= 1.f && sdfMetallic >= 0.f && sdfMetallic <= 1.f,
                  "SDF roughness and metallic must be in [0, 1].");
     if (sdfGroundEnabled)
@@ -545,12 +672,16 @@ Properties LatticeGPISPass::getProperties() const
     props["sdfFile"] = mOptions.sdfFile;
     props["sdfLOD"] = mOptions.sdfLOD;
     props["sdfDirectionalKernel"] = mOptions.sdfDirectionalKernel;
+    props["sdfTransverseMode"] = mOptions.sdfTransverseMode;
+    props["sdfTransverseFile"] = mOptions.sdfTransverseFile;
+    props["sdfLocalRateFile"] = mOptions.sdfLocalRateFile;
     props["multiscaleACF"] = mOptions.multiscaleACF;
     props["sdfSkyLighting"] = mOptions.sdfSkyLighting;
     props["sdfSunEnabled"] = mOptions.sdfSunEnabled;
     props["shaderballReference"] = mOptions.shaderballReference;
     props["sunriseSky"] = mOptions.sunriseSky;
     props["sdfSunDirection"] = mOptions.sdfSunDirection;
+    props["sdfProbeDirection"] = mOptions.sdfProbeDirection;
     props["sdfSunIrradiance"] = mOptions.sdfSunIrradiance;
     props["sdfSunSkyScale"] = mOptions.sdfSunSkyScale;
     props["sdfUseSceneEnvMap"] = mOptions.sdfUseSceneEnvMap;
@@ -559,6 +690,8 @@ Properties LatticeGPISPass::getProperties() const
     props["sdfGroundHalfExtent"] = mOptions.sdfGroundHalfExtent;
     props["sdfMaterialMode"] = mOptions.sdfMaterialMode;
     props["sdfBSDF"] = mOptions.sdfBSDF;
+    props["sdfFixedAlbedo"] = mOptions.sdfFixedAlbedo;
+    props["sdfFrostbiteDiffuse"] = mOptions.sdfFrostbiteDiffuse;
     props["sdfRoughness"] = mOptions.sdfRoughness;
     props["sdfMetallic"] = mOptions.sdfMetallic;
     props["sdfPrimaryRM"] = mOptions.sdfPrimaryRM;
@@ -634,6 +767,8 @@ RenderPassReflection LatticeGPISPass::reflect(const CompileData& compileData)
     guide("normalDepth", "First-hit world normal and ray distance including ground, -1 on miss", ResourceFormat::RGBA32Float);
     guide("albedoRoughness", "First-hit linear albedo and roughness", ResourceFormat::RGBA32Float);
     guide("hitInfo", "GPIS hit, cloud weight, metallic, diagnostic view flag", ResourceFormat::RGBA16Float);
+    guide("visibilityPair", "Primary hit, front-facing sun visibility A, probe visibility B, A * B", ResourceFormat::RGBA32Float);
+    guide("cosinePair", "Visible cosines A and B, unoccluded cosines A and B", ResourceFormat::RGBA32Float);
     guide("statDepth0", "First-event probabilities in depth bins 0-3", ResourceFormat::RGBA16Float);
     guide("statDepth1", "First-event probabilities in depth bins 4-7", ResourceFormat::RGBA16Float);
     guide("statNormal", "Conditional mean normal and log key light response", ResourceFormat::RGBA16Float);
@@ -711,6 +846,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     const auto normalDepth = renderData.getTexture("normalDepth");
     const auto albedoRoughness = renderData.getTexture("albedoRoughness");
     const auto hitInfo = renderData.getTexture("hitInfo");
+    const auto visibilityPair = renderData.getTexture("visibilityPair");
+    const auto cosinePair = renderData.getTexture("cosinePair");
     uint2 dims(output->getWidth(), output->getHeight());
     if (mpSdfLevel && mOptions.sdfLOD == SdfLOD::Auto)
     {
@@ -725,7 +862,13 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         {
             const auto* next = mpField->level(mpDevice, coarse);
             auto material = mOptions.sdfMaterialMode == SdfMaterialMode::Legacy ? nullptr : mpField->material(mpDevice, coarse);
-            if (next->hasSpatialFit() != mpSdfLevel->hasSpatialFit()) mpTrace = nullptr;
+            if (next->hasSpatialFit() != mpSdfLevel->hasSpatialFit() ||
+                next->hasSignedPhase() != mpSdfLevel->hasSignedPhase() ||
+                next->hasKernelPair() != mpSdfLevel->hasKernelPair() ||
+                next->hasMixture() != mpSdfLevel->hasMixture() ||
+                next->hasMultiscaleACF() != mpSdfLevel->hasMultiscaleACF() ||
+                next->hasGradientMoments() != mpSdfLevel->hasGradientMoments())
+                mpTrace = nullptr;
             mpSdfLevel = next;
             mpSdfMaterial = std::move(material);
             mCoarseSdf = coarse;
@@ -750,6 +893,15 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     const bool useSun = !shaderball && mOptions.sdfSunEnabled &&
                         (tabulated || unifiedTerrain || bakedCloud || (mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader()));
     const bool useGround = (useSun || shaderball) && (mpSdfLevel || tabulated) && mOptions.sdfGroundEnabled;
+    FALCOR_CHECK(bool(visibilityPair) == bool(cosinePair), "Connect visibilityPair and cosinePair together.");
+    if (visibilityPair)
+    {
+        FALCOR_CHECK(useSun && mpSdfLevel && mpSdfMaterial && !mOptions.sdfPrimaryAlbedo && !mOptions.sdfPrimaryRM &&
+                     !mOptions.sdfPrimaryNormals && !mOptions.sdfPrimaryDistance,
+                     "Visibility probes require shaded, sunlit mesh SDF rendering.");
+        FALCOR_CHECK(std::isfinite(length(mOptions.sdfProbeDirection)) && length(mOptions.sdfProbeDirection) > 1.e-6f,
+                     "sdfProbeDirection must be a finite, nonzero direction.");
+    }
     const bool useSceneEnvMap = useSun && (mpSdfLevel || tabulated) && mOptions.sdfUseSceneEnvMap && mpScene && mpScene->getEnvMap();
     if (useSceneEnvMap != mUsingSceneEnvMap)
     {
@@ -769,6 +921,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         if (normalDepth) defines.add("GPIS_WRITE_NORMAL_DEPTH", "1");
         if (albedoRoughness) defines.add("GPIS_WRITE_ALBEDO_ROUGHNESS", "1");
         if (hitInfo) defines.add("GPIS_WRITE_HIT_INFO", "1");
+        if (visibilityPair) defines.add("GPIS_VISIBILITY_PAIR", "1");
         if (mpClipmap || native || tabulated) defines.add("GPIS_MESH_CLIPMAP", "1");
         if (tabulated)
         {
@@ -785,9 +938,16 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         if (useSceneEnvMap) defines.add("GPIS_SDF_SCENE_ENV", "1");
         if (useSun && unifiedTerrain && mOptions.sunriseSky) defines.add("GPIS_SUNRISE_SKY", "1");
         if (native && native->hasSpatialFit()) defines.add("GPIS_SPATIAL_FIT", "1");
+        if (native && native->hasSignedPhase()) defines.add("GPIS_SIGNED_PHASE", "1");
         if (native && native->hasGradientMoments()) defines.add("GPIS_GRADIENT_MOMENTS", "1");
+        if (mOptions.sdfTransverseMode) defines.add("GPIS_TRANSVERSE_MODE", std::to_string(mOptions.sdfTransverseMode));
+        if (mLocalChannels) defines.add("GPIS_LOCAL_CHANNELS", std::to_string(mLocalChannels));
+        if (native && native->hasMixture()) defines.add("GPIS_MIXTURE", "1");
         if (native && native->hasMultiscaleACF() && mOptions.sdfDirectionalKernel && mOptions.multiscaleACF)
+        {
             defines.add("GPIS_MULTISCALE_ACF", "1");
+            if (native->hasKernelPair()) defines.add("GPIS_KERNEL_PAIR", "1");
+        }
         if (mpSdfMaterial || tabulated) defines.add("GPIS_BAKED_MATERIAL", "1");
         if (mOptions.usesUnifiedField() || mpSdfLevel || tabulated)
         {
@@ -843,6 +1003,16 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     }
 
     auto root = mpTrace->getRootVar();
+    if (mpTransverseLookup)
+    {
+        root["gTransverseLookup"] = mpTransverseLookup;
+        root["gTransverseAxes"] = mpTransverseAxes;
+    }
+    if (mpLocalLookup)
+    {
+        root["gLocalLookup"] = mpLocalLookup;
+        root["gLocalRates"] = mpLocalRates;
+    }
     auto cb = root["CB"];
     cb["gCameraPosition"] = camera.posW;
     cb["gCameraU"] = camera.cameraU;
@@ -875,6 +1045,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         const auto bsdf = mOptions.sdfBSDF;
         cb["gSdfUseBSDF"] = uint32_t(bsdf == SdfBSDF::Auto ? (tabulated || mpSdfMaterial->hasPBR()) : bsdf != SdfBSDF::Lambert);
         cb["gSdfRoughness"] = mOptions.sdfRoughness;
+        cb["gSdfFixedAlbedo"] = mOptions.sdfFixedAlbedo;
+        cb["gSdfFrostbiteDiffuse"] = uint32_t(mOptions.sdfFrostbiteDiffuse);
         cb["gSdfMetallic"] = mOptions.sdfMetallic;
         cb["gSdfPrimaryRM"] = uint32_t(mOptions.sdfPrimaryRM);
         cb["gSdfDirectOnly"] = uint32_t(mOptions.sdfDirectOnly && useSun);
@@ -930,7 +1102,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (mOptions.latticeMode) cb["gLatticeBaseEll"] = mOptions.latticeBaseEll;
     if ((!mOptions.usesUnifiedField() && !mpSdfLevel && !tabulated) || mOptions.latticeMode)
         root["gStationaryWeights"] = mpStationaryWeights;
-    if (native) native->bind(root["gField"], mpSdfLevel && mOptions.sdfLOD == SdfLOD::MeanOnly, bakedCloud || mOptions.sdfDirectionalKernel);
+    if (native) native->bind(root["gField"], mpSdfLevel && mOptions.sdfLOD == SdfLOD::MeanOnly,
+                             bakedCloud || mOptions.sdfDirectionalKernel, mOptions.multiscaleACF);
     else if (mpClipmap) mpClipmap->bind(root["gField"]);
     else mpField->bind(root["gField"]);
     if (mpClipmap && mOptions.usesUnifiedField())
@@ -945,6 +1118,12 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     if (normalDepth) root["gNormalDepth"] = normalDepth;
     if (albedoRoughness) root["gAlbedoRoughness"] = albedoRoughness;
     if (hitInfo) root["gHitInfo"] = hitInfo;
+    if (visibilityPair)
+    {
+        root["gVisibilityPair"] = visibilityPair;
+        root["gCosinePair"] = cosinePair;
+        cb["gProbeDirection"] = normalize(mOptions.sdfProbeDirection);
+    }
     mpTrace->execute(context, uint3(dims, 1));
     ++mFrameIndex;
 }
@@ -956,6 +1135,20 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         static const Gui::DropdownList capacities = {{16, "16"}, {32, "32"}, {64, "64"}};
         bool changed = widget.dropdown("Lattice cache (pairs)", capacities, options.latticePairCapacity);
         widget.tooltip("Gaussian pairs cached per ray. Multiscale ACF caches up to 32 pairs per component. Wider supports use full evaluation.");
+        return changed;
+    };
+    auto editBSDF = [&](Options& options)
+    {
+        bool changed = widget.dropdown("Surface BSDF", options.sdfBSDF);
+        if (options.sdfBSDF != SdfBSDF::Lambert)
+            changed |= widget.checkbox("Frostbite diffuse", options.sdfFrostbiteDiffuse);
+        bool fixed = options.sdfFixedAlbedo.x >= 0.f;
+        if (widget.checkbox("Override albedo", fixed))
+        {
+            options.sdfFixedAlbedo = float3(fixed ? .5f : -1.f);
+            changed = true;
+        }
+        if (fixed) changed |= widget.rgbColor("Fixed albedo", options.sdfFixedAlbedo);
         return changed;
     };
     auto editSun = [&](Options& options)
@@ -1103,7 +1296,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         }
         changed |= widget.checkbox("Use scene environment", options.sdfUseSceneEnvMap);
         changed |= widget.checkbox("Ground", options.sdfGroundEnabled);
-        changed |= widget.dropdown("Surface BSDF", options.sdfBSDF);
+        changed |= editBSDF(options);
         if (options.sdfBSDF == SdfBSDF::GGXFixed)
         {
             changed |= widget.var("Roughness", options.sdfRoughness, 0.f, 1.f, .01f);
@@ -1156,10 +1349,18 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         if (!supportsSun || !options.sdfSunEnabled) changed |= widget.checkbox("Sky and distant light", options.sdfSkyLighting);
         if (mpSdfLevel->hasSpatialFit() && options.sdfLOD != SdfLOD::MeanOnly)
             changed |= widget.checkbox("Directional kernel", options.sdfDirectionalKernel);
+        if (mpSdfLevel->hasMixture())
+        {
+            widget.text(fmt::format("GP mixture, first component probability {:.4g}", mpSdfLevel->mixtureWeight()));
+            widget.tooltip("The camera ray, shadow rays and bounces all use the same sampled component.");
+        }
         if (mpSdfLevel->hasMultiscaleACF() && options.sdfDirectionalKernel && options.sdfLOD != SdfLOD::MeanOnly)
         {
-            changed |= widget.checkbox("Multiscale ACF", options.multiscaleACF);
-            widget.tooltip("Use the fitted two-scale kernel. Disable to compare at the same variance and gradient covariance.");
+            changed |= widget.checkbox(mpSdfLevel->hasKernelPair() ? "Two directional kernels" : "Multiscale ACF",
+                                       options.multiscaleACF);
+            widget.tooltip(mpSdfLevel->hasKernelPair()
+                           ? "Each directional kernel gets half the variance. Disable to use the first kernel at full variance."
+                           : "Use the fitted two-scale kernel. Disable to compare at the same variance and gradient covariance.");
         }
         const char* selected = !mCoarseSdf ? "fine" : (mOptions.sdfLOD == SdfLOD::MeanOnly ? "mean only" : "filtered");
         widget.text(fmt::format("Active LOD: {}, voxel width: {:.5g}", selected, mpSdfLevel->voxelSize()));
@@ -1168,7 +1369,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     {
         changed |= widget.dropdown("Baked SDF material", options.sdfMaterialMode);
         widget.tooltip("Auto samples all baked residuals. Coupled uses the fitted logit mean. Stochastic falls back to coupled on older bakes.");
-        changed |= widget.dropdown("Surface BSDF", options.sdfBSDF);
+        changed |= editBSDF(options);
         widget.tooltip("Auto uses GGX with baked roughness and metallic, Lambert otherwise. ggxFixed overrides both maps.");
         if (options.sdfBSDF == SdfBSDF::GGXFixed || (options.sdfBSDF == SdfBSDF::GGX && mpSdfMaterial && !mpSdfMaterial->hasPBR()))
         {
