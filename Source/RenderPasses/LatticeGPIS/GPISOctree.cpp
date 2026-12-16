@@ -139,7 +139,7 @@ uint32_t GPISOctree::makeBranch(std::vector<uint32_t>& nodes, const uint32_t (&c
 }
 
 int4 GPISOctree::appendGrid(int3 cells, const std::vector<uint32_t>& signs,
-                             std::vector<uint32_t>& nodes, std::vector<uint32_t>& entries)
+                            std::vector<uint32_t>& nodes, std::vector<uint32_t>& entries, std::vector<uint4>& mixedBricks)
 {
     const int3 blocks = (cells + 7) / 8;
     FALCOR_CHECK(signs.size() == size_t(blocks.x) * blocks.y * blocks.z, "Invalid GPIS octree brick count.");
@@ -155,7 +155,25 @@ int4 GPISOctree::appendGrid(int3 cells, const std::vector<uint32_t>& signs,
         {
             const int3 b = p / 8;
             uint32_t mask = signs[b.x + blocks.x * (b.y + blocks.y * b.z)];
-            for (int i = 0; i < 8; ++i) children[i] = (mask >> (2 * i)) & 3u;
+            for (int i = 0; i < 8; ++i)
+            {
+                const int3 q = p + kBrick * childOffset(i);
+                if (any(q >= cells))
+                {
+                    children[i] = children[0];
+                    continue;
+                }
+                children[i] = (mask >> (2 * i)) & 3u;
+                if (children[i] == 3u)
+                {
+                    // The last two octree levels fit in 64 two-bit cell signs.
+                    // Their addresses are absolute, even for a second object.
+                    const uint32_t base = uint32_t(nodes.size());
+                    children[i] = base + 3u;
+                    mixedBricks.emplace_back(uint3(q), base);
+                    nodes.resize(nodes.size() + 4);
+                }
+            }
         }
         else
         {
@@ -171,8 +189,8 @@ int4 GPISOctree::appendGrid(int3 cells, const std::vector<uint32_t>& signs,
     nodes.push_back(root);
     FALCOR_CHECK(nodes.size() + 3 <= (std::numeric_limits<uint32_t>::max() >> 5), "GPIS octree exceeds packed entry range.");
 
-    // Cache the path down to 16-cell tiles. Descending to a 4-cell brick
-    // then takes at most two more reads, just as for a clipmap entry.
+    // Cache the path down to 16-cell tiles. Two reads reach a 4-cell brick.
+    // Only a mixed brick needs one more read for both finer levels.
     const int3 tiles = (cells + 15) / 16;
     const int base = int(entries.size());
     for (int z = 0; z < tiles.z; ++z)

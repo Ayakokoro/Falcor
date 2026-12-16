@@ -1,4 +1,5 @@
-"""D3D12 integration tests for integral and delta tracking on analytic slabs."""
+"""D3D12 tests for macrofacet free flights on analytic slabs."""
+import argparse
 import math
 from pathlib import Path
 import struct
@@ -55,7 +56,8 @@ def slab_cdf(means, ell, depth):
     return -math.expm1(-tau)
 
 
-def check(folder):
+def check(folder, fixed_only=False):
+    modes = ("fixed",) if fixed_only else ("integral", "delta", "fixed")
     scene = folder / "Slab.pyscene"
     scene.write_text("""camera = Camera()
 camera.position = float3(0,0,3)
@@ -73,7 +75,7 @@ sceneBuilder.addCamera(camera)
     gp = graph.create_pass("Volume", "MacrofacetGPISPass", {
         "sdfFile": str(field), "sdfSunEnabled": True, "sdfSunDirection": f.float3(0,0,1),
         "sdfSunIrradiance": f.float3(4*math.pi,4*math.pi,4*math.pi), "sdfSunSkyScale": 0.,
-        "sdfDirectOnly": True, "seed": 42,
+        "sdfDirectOnly": True, "seed": 42, **({"tracking": "fixed"} if fixed_only else {}),
     })
     graph.mark_output("Volume.color")
     graph.mark_output("Volume.coverage")
@@ -92,8 +94,8 @@ sceneBuilder.addCamera(camera)
             alpha.append(rgba[:, 3])
         return np.stack(hits), np.stack(colors), np.stack(alpha)
 
-    assert gp.properties["tracking"] == "integral"
-    for mode in ("integral", "delta"):
+    assert gp.properties["tracking"] == modes[0]
+    for mode in modes:
         # With m=0, the conductor phase is 1/(4 pi), chi=1/(pi ell)=1.
         # The direct return integrates exp(-2t) over the unit slab. Ratio
         # tracking can return zero even though the primary collision was real.
@@ -104,6 +106,10 @@ sceneBuilder.addCamera(camera)
         assert np.all(value[mask == 0] == 0.) and np.all(value >= 0.)
         if mode == "integral":
             assert np.all(value[mask > 0] >= math.exp(-1.)-.001)
+        elif mode == "fixed":
+            # This scene's unit response makes binary shadow tests observable.
+            assert np.any((mask > 0) & (value == 0.))
+            np.testing.assert_allclose(value[value > 0], 1., atol=2.e-6)
         else:
             # A silent fallback to integration everywhere would also pass
             # the mean tests, but would never yield these low shadow weights.
@@ -141,7 +147,9 @@ sceneBuilder.addCamera(camera)
         ("near vacuum", (4., 4.), (1.,), 1/math.pi, (.5,)),
     ):
         write_slab(field, means, ell, sigmas)
-        for mode in ("integral", "delta"):
+        for mode in modes:
+            if mode == "fixed" and min(sigmas) <= 0:
+                continue
             hits, albedo, distances = read(sdfFile=str(field), tracking=mode, sdfPrimaryAlbedo=True,
                                            sdfPrimaryDistance=True, tabulatedOctree=True, tabulatedOctreeSigma=6.)
             np.testing.assert_array_equal(hits, albedo)
@@ -156,15 +164,34 @@ sceneBuilder.addCamera(camera)
                 tol = min(.004, 5*math.sqrt(expected*(1.-expected)/hits.size) + .00002)
                 np.testing.assert_allclose(actual, expected, atol=tol, err_msg=f"{mode} {name} at depth {d}")
             print(mode, name, "coverage, expected", hits.mean(), expected, flush=True)
+    # At the front z >= 100 or z >= 5, but an unbounded tangent predicts
+    # z = 0. The rear cell keeps their common octree leaf active. The 5
+    # sigma fixture also exercises slope limiting inside the cutoff.
+    for middle, tol in ((.01, 0.), (.2, 3.e-5)):
+        write_slab(field, (1., 1., 0.), 1., sigmas=(0., middle, 1.))
+        for mode in modes:
+            if mode == "fixed":
+                try:
+                    gp.set_properties(dict(sdfFile=str(field), tracking=mode))
+                except f.RuntimeError as exc:
+                    assert "requires sigma" in str(exc)
+                else:
+                    raise AssertionError("Fixed tracking accepted a zero-amplitude input")
+                continue
+            hits, _, depth = read(sdfFile=str(field), tracking=mode, sdfPrimaryAlbedo=True, sdfPrimaryDistance=True)
+            assert hits.any() and ((hits > 0) & (depth < 2.-1.e-5)).mean() <= tol
     write_slab(field, (0., 0.), 1/math.pi, rear_ell=4/math.pi)
-    for mode in ("integral", "delta"):
+    for mode in modes:
         hits, _, depth = read(sdfFile=str(field), tracking=mode, sdfPrimaryAlbedo=True, sdfPrimaryDistance=True)
         np.testing.assert_allclose(hits.mean(), 1.-math.exp(-1.25), atol=.004)
         np.testing.assert_allclose((depth >= 3.).mean(), math.exp(-1.)-math.exp(-1.25), atol=.004)
         assert not np.any((depth > 2.001) & (depth < 3.))
-    print("PASS integral and delta tracking, analytic coverage/CDF, shadows, multiscattering, octree and two objects")
+    print("PASS", modes, "coverage/CDF, shadows, multiscattering, octree and two objects")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixed-only", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2] / "build") as temp:
-        check(Path(temp))
+        check(Path(temp), args.fixed_only)

@@ -8,15 +8,18 @@
 class GPISOctree
 {
 public:
+    static constexpr uint32_t kBoundsStride = 5 * sizeof(float); // OctreeBounds.slang
     GPISOctree(int resolution, int levels);
     void recordRow(int level, Falcor::int3 absoluteNode, int count, const Falcor::float4* samples);
     bool update(const std::vector<Falcor::int3>& origins, int firstLevel, float bandSigma);
     const std::vector<uint32_t>& nodes() const { return mNodes; }
 
-    // Independent rectangular grid. Each 8^3 block contains eight packed
-    // two-bit brick signs. Return the path-cache dimensions and base offset.
+    // Independent rectangular grid. A mixed 4^3 brick points to four packed
+    // words instead of a child run. Emit its origin and destination for the
+    // second GPU pass. Return the path-cache dimensions and base offset.
     static Falcor::int4 appendGrid(Falcor::int3 cells, const std::vector<uint32_t>& signs,
-                                   std::vector<uint32_t>& nodes, std::vector<uint32_t>& entries);
+                                   std::vector<uint32_t>& nodes, std::vector<uint32_t>& entries,
+                                   std::vector<Falcor::uint4>& mixedBricks);
 
 private:
     struct Brick

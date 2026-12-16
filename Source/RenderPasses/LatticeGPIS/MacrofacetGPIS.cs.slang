@@ -183,8 +183,10 @@ bool traceMedium(float3 origin, float3 direction, float limit, float target, boo
             {
                 UnifiedFieldCell cell = loadUnifiedCell(grid);
 #if GPIS_TABULATED
-                const uint steps = 1u;
+                float positiveFloor = macroCellFloor(cell);
+                uint steps = positiveFloor <= 6.f ? 1u : 0u;
 #else
+                float positiveFloor = 0.f;
                 // The trilinear interpolant of mu-6*sigma is nonnegative
                 // throughout a cell when all eight corners are positive.
                 bool active = false;
@@ -199,7 +201,7 @@ bool traceMedium(float3 origin, float3 direction, float limit, float target, boo
                     float3 f = saturate(grid.p-float3(grid.cell)+(.5f*(left+right))*grid.indexDir);
                     UnifiedFieldSample p = cell.evaluate(f);
                     MacroSegment s;
-                    if (!macroSegment(p,-direction,grid.voxelWidth,right-left,s)) continue;
+                    if (!macroSegment(p,-direction,grid.voxelWidth,right-left,positiveFloor,s)) continue;
                     if (opticalDepth + s.tau >= target)
                     {
                         if (shadow) return true;

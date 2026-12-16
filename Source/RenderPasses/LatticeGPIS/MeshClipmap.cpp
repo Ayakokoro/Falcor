@@ -237,6 +237,7 @@ void MeshClipmap::publishOctree(RenderContext* context, float fieldBandSigma)
 
 void MeshClipmap::beginUpdate(Level& level, int3 origin)
 {
+    level.boundsDirty = true;
     const int3 delta = origin - level.origin;
     const bool refill = !level.valid || any(abs(delta) >= int3(mResolution));
     level.dirtyRegions.clear();
@@ -373,6 +374,60 @@ void MeshClipmap::upload(RenderContext* context)
     vars["gGroupsX"] = groupsX;
     mpUploadPass->execute(context, groupsX * 64, (uint32_t(mRows.size()) + groupsX - 1) / groupsX);
     mUpdatedVoxels += mSampleFieldRow ? mFieldValues.size() : mDistances.size();
+}
+
+void MeshClipmap::bindNodeBounds(RenderContext* context, const ShaderVar& root, float spacing, float radiusInEll)
+{
+    if (mpPreview && !getActiveLevelCount())
+    {
+        mpPreview->bindNodeBounds(context, root, spacing, radiusInEll);
+        return;
+    }
+
+    // Each 8^3 node is the world-aligned parent of eight 4^3 entry tiles.
+    // Like the entry cache, reserve one extra row for non-aligned windows.
+    const uint32_t dim = uint32_t(mResolution - 1) / 8u + 1u;
+    if (!mpBuildNodeBounds)
+    {
+        DefineList defines;
+        defines.add("GPIS_CLIP_BOUNDS", "1");
+        defines.add("GPIS_MESH_CLIPMAP", "1");
+        defines.add("GPIS_UNIFIED_FIELD", "1");
+        mpBuildNodeBounds = ComputePass::create(context->getDevice(), "RenderPasses/LatticeGPIS/BuildOctreeBounds.cs.slang",
+                                               "main", defines);
+    }
+    if (!mpNodeBounds)
+        mpNodeBounds = context->getDevice()->createStructuredBuffer(GPISOctree::kBoundsStride, dim * dim * dim * uint32_t(mLevels.size()),
+                                                                    ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess);
+    if (spacing != mBoundsSpacing || radiusInEll != mBoundsRadius)
+    {
+        for (auto& level : mLevels) level.boundsDirty = true;
+        mBoundsSpacing = spacing;
+        mBoundsRadius = radiusInEll;
+    }
+    bool bound = false;
+    for (int i = int(mLevels.size()) - 1; i >= int(mFirstLevel); --i)
+    {
+        auto& level = mLevels[i];
+        if (!level.boundsDirty) continue;
+        auto vars = mpBuildNodeBounds->getRootVar();
+        if (!bound)
+        {
+            bind(vars["gField"]);
+            vars["gBounds"] = mpNodeBounds;
+            vars["gSpacing"] = spacing;
+            vars["gRadius"] = radiusInEll;
+            bound = true;
+        }
+        vars["gLevel"] = i;
+        vars["gVoxel"] = level.spacing;
+        mpBuildNodeBounds->execute(context, uint3(dim * 256u, dim, dim));
+        level.boundsDirty = false;
+        // Fine transition faces use the published parent, including after
+        // a move while the next finer level is still being refilled.
+        if (i > 0) mLevels[i - 1].boundsDirty = true;
+    }
+    root["gOctreeBounds"] = mpNodeBounds;
 }
 
 void MeshClipmap::bind(const ShaderVar& var) const

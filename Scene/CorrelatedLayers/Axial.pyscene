@@ -1,0 +1,8 @@
+# A tightly collimated bundle travelling from +Z through one continuous field.
+camera = Camera()
+camera.position = float3(0, 0, 1)
+camera.target = float3(0, 0, 0)
+camera.up = float3(0, 1, 0)
+camera.frameWidth = 36.
+camera.focalLength = 65536.
+sceneBuilder.addCamera(camera)

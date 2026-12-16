@@ -1,6 +1,7 @@
 """Shared Mogwai and headless entry for the converted Tungsten GPIS scenes."""
 
 import argparse
+import math
 from pathlib import Path
 from runpy import run_path
 
@@ -65,8 +66,8 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     parser = argparse.ArgumentParser(description=f"Render {name} with Lattice GPIS or an analytic macrofacet medium.")
     parser.add_argument("--renderer", choices=("lattice", "macrofacet"), default=default_renderer or "lattice")
     parser.add_argument("--phase", choices=("conductor", "ggx"), help="Macrofacet scattering. Defaults to ideal conductor.")
-    parser.add_argument("--tracking", choices=("integral", "delta"),
-                        help="Macrofacet free flights and shadows. Defaults to optical-depth integration.")
+    parser.add_argument("--tracking", choices=("integral", "delta", "fixed"),
+                        help="Macrofacet tracking. Use fixed for pointwise delta with fixed 4^3 bounds on all rays.")
     parser.add_argument("--max-bounces", type=int, help="Macrofacet continuation limit. Defaults to 20.")
     parser.add_argument("--direct-only", action="store_true", help="Macrofacet direct sun diagnostic.")
     parser.add_argument("--width", type=int, help="Preview width. Defaults to 320 pixels on the longer side.")
@@ -76,10 +77,19 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     parser.add_argument("--denoise", choices=("off", "plain", "guided", "stat-depth", "stat-normal", "stat-specular"), default="off",
                         help="Filter HDR radiance before tone mapping and also save the unfiltered .raw.npy. Primary views bypass filtering.")
     parser.add_argument("--no-octree", action="store_true", help="Trace every cell without octree skipping.")
+    parser.add_argument("--octree-leaf-size", type=int, choices=(1, 4),
+                        help="Minimum octree side in cells. Defaults to 1 for Lattice and 4 for Macrofacet.")
+    parser.add_argument("--adaptive-steps", type=int, choices=(0, 2, 4), default=0,
+                        help="Test up to 2 or 4 whole knot intervals within one cell. 4 uses a statistical test.")
+    parser.add_argument("--node-sigma", type=float, default=0.,
+                        help="Cross-voxel statistical margin in standard deviations. Try 6. Zero disables node jumps.")
     parser.add_argument("--lattice-mode", type=int, choices=(0, 1, 2), default=0,
                         help="0 single lattice (default), 1 Tungsten blend, 2 gradient variance matching.")
     parser.add_argument("--pair-capacity", type=int, choices=(16, 32, 64), default=pair_capacity,
                         help="Gaussian pairs cached per ray in mode 0 (scene default %(default)s).")
+    parser.add_argument("--knot-subdivisions", type=int, choices=(0, 1, 2), default=0,
+                        help="Single-level convolution at voxel faces (0), knots (1) or half steps (2). "
+                             "Unsupported length profiles fall back to faces. Source spacing stays at 0.5 ell_min.")
     parser.add_argument("--octree-sigma", type=float, help="Statistical half-band for octree skipping in local sigma.")
     if name in ("ChessSet", "DragonGPIS"):
         parser.add_argument("--lod", type=int, choices=range(5), default=0, help="Baked GPIS level, 0 for the original field.")
@@ -92,6 +102,10 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     height = args.height if args.height is not None else round(width / aspect)
     if min(width, height, args.samples) < 1:
         parser.error("Choose a positive width, height and sample count.")
+    if not math.isfinite(args.node_sigma) or args.node_sigma < 0:
+        parser.error("--node-sigma must be finite and nonnegative.")
+    if args.node_sigma and (args.no_octree or args.renderer != "lattice" or args.lattice_mode or args.knot_subdivisions):
+        parser.error("--node-sigma requires the octree and the single-level lattice with face evaluation.")
     stem = name + ("-primary" if args.primary else "")
     if getattr(args, "lod", 0):
         label = f"L{args.lod}-{args.lod_method or 'project'}"
@@ -102,17 +116,31 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     elif getattr(args, "lod_method", None):
         parser.error("--lod-method requires --lod 1 through 4.")
     if args.renderer == "macrofacet":
-        if args.denoise != "off" or args.lattice_mode or args.pair_capacity != pair_capacity:
+        if args.denoise != "off" or args.lattice_mode or args.pair_capacity != pair_capacity or args.knot_subdivisions or args.adaptive_steps:
             parser.error("The Macrofacet renderer does not use lattice options or GPIS first-hit denoising.")
         stem += "-macrofacet-" + (args.phase or "conductor")
-        if args.tracking == "delta":
-            stem += "-delta"
+        if args.tracking in ("delta", "fixed"):
+            stem += "-" + args.tracking
         if args.direct_only:
             stem += "-direct"
     elif args.phase or args.tracking or args.max_bounces is not None or args.direct_only:
         parser.error("--phase, --tracking, --max-bounces and --direct-only require --renderer macrofacet.")
     if args.lattice_mode:
         stem += f"-lattice{args.lattice_mode}"
+    if args.octree_leaf_size is not None:
+        if args.no_octree:
+            parser.error("--octree-leaf-size requires the octree.")
+        stem += f"-leaf{args.octree_leaf_size}"
+    if args.adaptive_steps:
+        if args.lattice_mode or args.knot_subdivisions:
+            parser.error("--adaptive-steps requires the single-level lattice with face evaluation.")
+        stem += f"-adaptive{args.adaptive_steps}"
+    if args.node_sigma:
+        stem += f"-node{args.node_sigma:g}"
+    if args.knot_subdivisions:
+        if args.lattice_mode:
+            parser.error("--knot-subdivisions requires --lattice-mode 0.")
+        stem += f"-knots{args.knot_subdivisions}"
     if args.denoise != "off":
         stem += f"-denoise-{args.denoise}"
     output = args.output or ROOT / "build" / "TungstenGPIS" / (stem + ".png")
@@ -124,9 +152,16 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     output.parent.mkdir(parents=True, exist_ok=True)
     device = f.Device(type=f.DeviceType.D3D12)
     app = f.Testbed(width=width, height=height, create_window=False, device=device)
+    # Release the importer's temporary buffers before uploading the GPIS grids.
+    app.load_scene(scene)
+    app.scene.camera.aspectRatio = width / height
     traversal = {"tabulatedOctree": not args.no_octree}
+    if args.octree_leaf_size is not None:
+        traversal["tabulatedOctreeLeafSize"] = args.octree_leaf_size
     if args.renderer == "lattice":
-        traversal.update(latticePairCapacity=args.pair_capacity, latticeMode=args.lattice_mode)
+        traversal.update(latticePairCapacity=args.pair_capacity, latticeMode=args.lattice_mode,
+                         latticeKnotSubdivisions=args.knot_subdivisions, latticeAdaptiveSteps=args.adaptive_steps,
+                         latticeNodeSigma=args.node_sigma)
     else:
         traversal.update(phase=args.phase or "conductor", tracking=args.tracking or "integral", sdfDirectOnly=args.direct_only)
         if args.max_bounces is not None:
@@ -141,8 +176,6 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     if args.denoise != "off":
         graph.mark_output("Denoise.raw")
     app.render_graph = graph
-    app.load_scene(scene)
-    app.scene.camera.aspectRatio = width / height
     for _ in range(args.samples):
         app.frame()
     rgba = graph.get_output(hdr_output).to_numpy().reshape(height, width, 4)
@@ -157,7 +190,14 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     preview = graph.get_output("Filmic.dst").to_numpy().reshape(height, width, 4)
     write_png = run_path(str(ROOT / "Scene" / "MountainCloud" / "RenderSunrise.py"))["write_png"]
     write_png(output, preview)
-    label = (f"lattice mode {args.lattice_mode}" if args.renderer == "lattice"
+    label = (f"lattice mode {args.lattice_mode}, adaptive steps requested {args.adaptive_steps}" if args.renderer == "lattice"
              else f"macrofacet {traversal['phase']} {traversal['tracking']}")
+    if args.no_octree:
+        label += ", octree off"
+    else:
+        leaf_size = graph.get_pass("GPIS").properties["tabulatedOctreeLeafSize"]
+        label += f", {leaf_size}^3 leaves"
+    if args.node_sigma:
+        label += f", node margin {args.node_sigma:g} sigma"
     print(f"{output} ({width} x {height}, {args.samples} spp, {label})", flush=True)
 

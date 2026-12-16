@@ -1,4 +1,4 @@
-// Delta tracking on the same piecewise optical depth as the integral baseline.
+// One cached, direction-independent rate for each 4^3 brick.
 StructuredBuffer<float> gMajorants;
 
 float brickRate(int id, int3 cell)
@@ -15,8 +15,8 @@ float brickRate(int id, int3 cell)
 }
 
 // Use an exponential clock in integrated majorant units. Carry the unused
-// part across brick and object boundaries. For a shadow ray multiply the
-// null weights (ratio tracking) instead of drawing acceptance decisions.
+// part across brick and object boundaries. In fixed mode shadow rays use
+// the same binary acceptance test as continuation and camera rays.
 bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout uint state,
                 out float transmittance, out Collision event)
 {
@@ -48,7 +48,11 @@ bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout
             }
 
             float rate = brickRate(id,grid.cell);
+#ifdef MACRO_FIXED_DELTA
+            const bool integrate = false;
+#else
             bool integrate = rate < 0.f;
+#endif
             int3 lower = grid.cell & -4;
             int3 upper = min(lower+3,clipCellCount(id)-1);
             ClipRayGrid last = grid;
@@ -56,7 +60,51 @@ bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout
             if (!integrate) last.cell = lower + max(grid.step,0)*(upper-lower);
             float3 edges = last.nextFaces();
             float end = min(lengthInBox,min(edges.x,min(edges.y,edges.z)));
+            // The octree may now split a majorant brick into smaller regions.
+            // Do not step over the start of a culled positive subregion.
+            if (useTree && nextQuery > t) end = min(end, nextQuery);
             float budget = rate * (end-t);
+#ifdef MACRO_FIXED_DELTA
+            if (!(end > t) || !(rate >= 0.f) || !isfinite(budget))
+            {
+                transmittance = asfloat(0x7fc00000u);
+                return false;
+            }
+            [loop] while (target < budget)
+            {
+                float candidate = t + target/rate;
+                grid.cell = clamp(unifiedCellAfterJump(grid,candidate),lower,upper);
+                UnifiedFieldCell cell = loadUnifiedCell(grid);
+                float3 f = saturate(grid.p-float3(grid.cell)+candidate*grid.indexDir);
+                UnifiedFieldSample p = cell.evaluate(f);
+                float sigma = p.value.y, ell = p.value.z, q = p.value.x/sigma;
+                float2 deriv = p.rayDerivative(grid.indexDir).xy;
+                float u = (q*deriv.y-deriv.x)*(ell/sigma);
+                float area = u < -2.5f ? statTailMoments(u).x : u*statCdf(u)+statPdf(u);
+                float probability = (statHazard(q)*area/ell)/rate;
+                if (!(probability >= 0.f && probability <= 1.f))
+                {
+                    transmittance = asfloat(0x7fc00000u);
+                    return false;
+                }
+                if (draw(state) < probability)
+                {
+                    transmittance = 0.f;
+                    if (shadow) return true;
+                    event.distance = span.x + candidate;
+                    float3 dMu = float3(p.dx.x,p.dy.x,p.dz.x);
+                    float3 dSigma = float3(p.dx.y,p.dy.y,p.dz.y);
+                    event.m = ((dMu-q*dSigma)/grid.voxelWidth)*(ell/sigma);
+                    event.area = area;
+                    event.material.objectIndex = id;
+                    event.material.indexPoint = grid.p + candidate*grid.indexDir;
+                    event.material.localEll = ell;
+                    return true;
+                }
+                target -= log(draw(state));
+            }
+            target -= budget;
+#else
             [loop] while (integrate || target < budget)
             {
                 float lo = t, hi = end, candidate = t;
@@ -76,7 +124,7 @@ bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout
                 float3 f = saturate(grid.p-float3(grid.cell)+(.5f*(lo+hi))*grid.indexDir);
                 UnifiedFieldSample p = cell.evaluate(f);
                 MacroSegment s;
-                if (hi > lo && macroSegment(p,-direction,grid.voxelWidth,hi-lo,s))
+                if (hi > lo && macroSegment(p,-direction,grid.voxelWidth,hi-lo,macroCellFloor(cell),s))
                 {
                     bool accepted = false;
                     float localTau = target;
@@ -129,6 +177,7 @@ bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout
                 target -= log(draw(state));
             }
             if (!integrate) target -= budget;
+#endif
             t = end;
         }
     }

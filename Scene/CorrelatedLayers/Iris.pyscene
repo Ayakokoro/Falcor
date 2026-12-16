@@ -1,0 +1,9 @@
+# GPIS assets are bound in Render.py.
+camera = Camera()
+camera.position = float3(1.95, 2.38, 5.6)
+camera.target = float3(0., 1.01, 0.)
+camera.up = float3(0., 1., 0.)
+camera.frameWidth = 36.
+camera.frameHeight = 36.
+camera.focalLength = 92.
+sceneBuilder.addCamera(camera)

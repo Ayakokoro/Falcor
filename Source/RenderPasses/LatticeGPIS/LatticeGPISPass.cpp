@@ -253,10 +253,15 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("latticeMode", options.latticeMode);
     props.getTo("latticeBaseEll", options.latticeBaseEll);
     props.getTo("latticePairCapacity", options.latticePairCapacity);
+    props.getTo("latticeKnotSubdivisions", options.latticeKnotSubdivisions);
+    props.getTo("latticeAdaptiveSteps", options.latticeAdaptiveSteps);
+    props.getTo("latticeNodeSigma", options.latticeNodeSigma);
+    props.getTo("sdfShadowAnyHit", options.sdfShadowAnyHit);
     props.getTo("kernelRadiusInEll", options.kernelRadiusInEll);
     props.getTo("fieldBlendWidth", options.fieldBlendWidth);
     props.getTo("fieldBandSigma", options.fieldBandSigma);
     props.getTo("tabulatedOctree", options.tabulatedOctree);
+    props.getTo("tabulatedOctreeLeafSize", options.tabulatedOctreeLeafSize);
     props.getTo("tabulatedOctreeSigma", options.tabulatedOctreeSigma);
     props.getTo("randomLatticePhase", options.randomLatticePhase);
     props.getTo("densityFirst", options.densityFirst);
@@ -368,13 +373,20 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     const bool hasLevels = field && field->hasLevels();
     const bool tabulated = field && field->tabulated();
     if (!tabulated && !props.has("latticeMode")) options.latticeMode = 0;
+    FALCOR_CHECK(options.latticeKnotSubdivisions <= 2, "latticeKnotSubdivisions must be 0, 1 or 2.");
+    FALCOR_CHECK(options.latticeAdaptiveSteps == 0 || options.latticeAdaptiveSteps == 2 || options.latticeAdaptiveSteps == 4,
+                 "latticeAdaptiveSteps must be 0, 2 or 4.");
+    uint32_t knotSubdivisions = options.latticeKnotSubdivisions;
+    if (!tabulated || options.latticeMode || !knotSubdivisions ||
+        !field->tabulated()->supportsKnotCache(options.latticeSpacingInEll / knotSubdivisions))
+        knotSubdivisions = 0;
     FALCOR_CHECK(options.latticeMode <= 2 && (tabulated || !options.latticeMode),
                  "latticeMode must be 0 (single), 1 (two-level) or 2 (gradient matched). Modes 1 and 2 require a .gpis field.");
     FALCOR_CHECK(all(isfinite(options.latticeBaseEll)) && all(options.latticeBaseEll >= 0.f),
                  "latticeBaseEll must contain two finite nonnegative lengths. Zero selects the object's minimum.");
     if (tabulated)
         field->tabulated()->validateLattice(options.latticeSpacingInEll, options.kernelRadiusInEll, options.latticeMode != 0,
-                                           options.latticeBaseEll);
+                                           options.latticeBaseEll, std::max(1u, knotSubdivisions));
     FALCOR_CHECK(!tabulated || (options.surfaceEnabled && !options.cloudEnabled), "A tabulated GPIS scene contains its own objects.");
     FALCOR_CHECK(!field || options.kernelMode != KernelMode::Spatial || hasLevels || tabulated,
                  "A spatial SDF kernel requires an SDF asset baked with fitted LODs.");
@@ -440,7 +452,21 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         const double reach = std::hypot(double(e.x), double(e.y), double(e.z)) + double(volume.kernelRadiusInEll()) * volume.maxEll();
         FALCOR_CHECK(reach / spacing < 8388608., "Cloud lattice spacing exceeds float index precision.");
     }
-    if (tabulated && options.tabulatedOctree) field->tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma);
+    if (tabulated && options.tabulatedOctree)
+    {
+        field->tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma, options.tabulatedOctreeLeafSize);
+        if (options.usesTabulatedNodeBounds())
+            field->tabulated()->prepareNodeBounds(mpDevice, options.latticeSpacingInEll, options.kernelRadiusInEll);
+    }
+    const bool adaptive = tabulated && options.latticeAdaptiveSteps && !options.latticeMode && !options.latticeKnotSubdivisions;
+    ref<Buffer> adaptiveKernels;
+    if (adaptive)
+    {
+        const bool rebuild = newField || !mOptions.latticeAdaptiveSteps || mOptions.latticeMode || mOptions.latticeKnotSubdivisions ||
+                             options.latticeSpacingInEll != mOptions.latticeSpacingInEll || options.kernelRadiusInEll != mOptions.kernelRadiusInEll;
+        adaptiveKernels = rebuild ? field->tabulated()->buildAdaptiveKernels(mpDevice, options.latticeSpacingInEll, options.kernelRadiusInEll)
+                                  : mpAdaptiveKernels;
+    }
     if ((!unified && !sdfLevel && !tabulated) || options.latticeMode) updateStationaryWeights(options);
     const bool spatialChanged = (sdfLevel && sdfLevel->hasSpatialFit()) != (mpSdfLevel && mpSdfLevel->hasSpatialFit()) ||
                                 (sdfLevel && sdfLevel->hasSignedPhase()) != (mpSdfLevel && mpSdfLevel->hasSignedPhase()) ||
@@ -454,6 +480,11 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         options.sdfTransverseMode != mOptions.sdfTransverseMode ||
         localChannels != mLocalChannels ||
         options.latticeMode != mOptions.latticeMode || options.latticePairCapacity != mOptions.latticePairCapacity ||
+        knotSubdivisions != mActiveKnotSubdivisions || (knotSubdivisions && newField) ||
+        options.latticeAdaptiveSteps != mOptions.latticeAdaptiveSteps || bool(adaptiveKernels) != bool(mpAdaptiveKernels) ||
+        options.usesTabulatedNodeBounds() != mOptions.usesTabulatedNodeBounds() ||
+        options.usesClipNodeBounds() != mOptions.usesClipNodeBounds() ||
+        options.sdfShadowAnyHit != mOptions.sdfShadowAnyHit ||
         options.sdfSkyLighting != mOptions.sdfSkyLighting || options.sdfSunEnabled != mOptions.sdfSunEnabled ||
         options.shaderballReference != mOptions.shaderballReference ||
         options.sdfGroundEnabled != mOptions.sdfGroundEnabled ||
@@ -463,6 +494,8 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         options.usesDualFieldShader() != mOptions.usesDualFieldShader() ||
         options.usesDensityShader() != mOptions.usesDensityShader() || bool(texture) != bool(mpBaseColor))
         mpTrace = nullptr;
+    mActiveKnotSubdivisions = knotSubdivisions;
+    mpAdaptiveKernels = std::move(adaptiveKernels);
     mOptions = std::move(options);
     mError.clear();
     mReset = true;
@@ -551,6 +584,8 @@ void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap
     FALCOR_CHECK(std::isfinite(clipmapUpdateBudgetMs) && clipmapUpdateBudgetMs >= 0.f,
                  "Clipmap update budget must be finite and nonnegative.");
     FALCOR_CHECK(std::isfinite(tabulatedOctreeSigma) && tabulatedOctreeSigma > 0.f, "Tabulated octree band must be finite and positive.");
+    FALCOR_CHECK(tabulatedOctreeLeafSize == 1 || tabulatedOctreeLeafSize == 4, "tabulatedOctreeLeafSize must be 1 or 4.");
+    FALCOR_CHECK(std::isfinite(latticeNodeSigma) && latticeNodeSigma >= 0.f, "latticeNodeSigma must be finite and nonnegative.");
     FALCOR_CHECK(std::isfinite(fieldBandSigma) && fieldBandSigma >= 0.f, "Field band width in sigma must be finite and nonnegative.");
     FALCOR_CHECK(std::isfinite(cloudExtinctionScale) && cloudExtinctionScale >= 0.f, "Cloud extinction scale must be finite and nonnegative.");
     FALCOR_CHECK(std::isfinite(cloudDensityWorldScale) && cloudDensityWorldScale > 0.f && std::isfinite(1.f / cloudDensityWorldScale),
@@ -720,10 +755,15 @@ Properties LatticeGPISPass::getProperties() const
     props["latticeMode"] = mOptions.latticeMode;
     props["latticeBaseEll"] = mOptions.latticeBaseEll;
     props["latticePairCapacity"] = mOptions.latticePairCapacity;
+    props["latticeKnotSubdivisions"] = mOptions.latticeKnotSubdivisions;
+    props["latticeAdaptiveSteps"] = mOptions.latticeAdaptiveSteps;
+    props["latticeNodeSigma"] = mOptions.latticeNodeSigma;
+    props["sdfShadowAnyHit"] = mOptions.sdfShadowAnyHit;
     props["kernelRadiusInEll"] = mOptions.kernelRadiusInEll;
     props["fieldBlendWidth"] = mOptions.fieldBlendWidth;
     props["fieldBandSigma"] = mOptions.fieldBandSigma;
     props["tabulatedOctree"] = mOptions.tabulatedOctree;
+    props["tabulatedOctreeLeafSize"] = mOptions.tabulatedOctreeLeafSize;
     props["tabulatedOctreeSigma"] = mOptions.tabulatedOctreeSigma;
     props["randomLatticePhase"] = mOptions.randomLatticePhase;
     props["densityFirst"] = mOptions.densityFirst;
@@ -765,6 +805,8 @@ RenderPassReflection LatticeGPISPass::reflect(const CompileData& compileData)
             .bindFlags(ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource);
     };
     guide("normalDepth", "First-hit world normal and ray distance including ground, -1 on miss", ResourceFormat::RGBA32Float);
+    guide("traversalStats", "Visited cells, convolutions, skipped 2-step and 4-step intervals", ResourceFormat::RGBA32Uint);
+    guide("nodeStats", "Node tests, jumps, crossed axis planes, jumps within birth support", ResourceFormat::RGBA32Uint);
     guide("albedoRoughness", "First-hit linear albedo and roughness", ResourceFormat::RGBA32Float);
     guide("hitInfo", "GPIS hit, cloud weight, metallic, diagnostic view flag", ResourceFormat::RGBA16Float);
     guide("visibilityPair", "Primary hit, front-facing sun visibility A, probe visibility B, A * B", ResourceFormat::RGBA32Float);
@@ -844,6 +886,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     const auto& camera = (mpScene ? mpScene->getCamera() : mpCamera)->getData();
     auto output = renderData.getTexture("color");
     const auto normalDepth = renderData.getTexture("normalDepth");
+    const auto traversalStats = renderData.getTexture("traversalStats");
+    const auto nodeStats = renderData.getTexture("nodeStats");
     const auto albedoRoughness = renderData.getTexture("albedoRoughness");
     const auto hitInfo = renderData.getTexture("hitInfo");
     const auto visibilityPair = renderData.getTexture("visibilityPair");
@@ -889,6 +933,10 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     const bool bakedCloud = mOptions.usesBakedCloud();
     const bool unifiedTerrain = mpClipmap && mpBaseColor && mOptions.usesUnifiedField() && !mOptions.showsClipmapVoxels();
     const bool tabulated = mpField && mpField->tabulated();
+    const bool clipField = mpClipmap && mOptions.usesUnifiedField() && !mOptions.showsClipmapVoxels();
+    const bool nodeBounds = (tabulated && mOptions.usesTabulatedNodeBounds()) || (clipField && mOptions.usesClipNodeBounds());
+    FALCOR_CHECK((!traversalStats && !nodeStats) || (tabulated && !mOptions.latticeMode) || clipField,
+                 "Traversal counters require a single-level tabulated GPIS or a unified clipmap.");
     const bool shaderball = tabulated && mOptions.shaderballReference;
     const bool useSun = !shaderball && mOptions.sdfSunEnabled &&
                         (tabulated || unifiedTerrain || bakedCloud || (mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader()));
@@ -919,6 +967,9 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
                      "Statistical guides require a tabulated .gpis field and all five stat outputs.");
         DefineList defines;
         if (normalDepth) defines.add("GPIS_WRITE_NORMAL_DEPTH", "1");
+        if (traversalStats) defines.add("GPIS_TRAVERSAL_STATS", "1");
+        if (nodeStats) defines.add("GPIS_NODE_STATS", "1");
+        if (nodeBounds) defines.add("GPIS_ADAPTIVE_NODES", "1");
         if (albedoRoughness) defines.add("GPIS_WRITE_ALBEDO_ROUGHNESS", "1");
         if (hitInfo) defines.add("GPIS_WRITE_HIT_INFO", "1");
         if (visibilityPair) defines.add("GPIS_VISIBILITY_PAIR", "1");
@@ -927,6 +978,13 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         {
             defines.add("GPIS_TABULATED", "1");
             defines.add("GPIS_LATTICE_MODE", std::to_string(mOptions.latticeMode));
+            if (mpAdaptiveKernels) defines.add("GPIS_ADAPTIVE_STEPS", std::to_string(mOptions.latticeAdaptiveSteps));
+            if (mActiveKnotSubdivisions)
+            {
+                defines.add("GPIS_KNOT_SUBDIVISIONS", std::to_string(mActiveKnotSubdivisions));
+                if (mpField->tabulated()->hasLinearProfiles()) defines.add("GPIS_LINEAR_PROFILES", "1");
+            }
+            if (useSun && mOptions.sdfShadowAnyHit) defines.add("GPIS_SHADOW_ANY_HIT", "1");
         }
         if (mOptions.usesBakedMountain()) defines.add("GPIS_BAKED_MOUNTAIN", "1");
         if (bakedCloud) defines.add("GPIS_BAKED_CLOUD", "1");
@@ -1003,6 +1061,19 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     }
 
     auto root = mpTrace->getRootVar();
+    if (mpAdaptiveKernels) root["gAdaptiveKernels"] = mpAdaptiveKernels;
+    if (nodeBounds)
+    {
+        if (tabulated) mpField->tabulated()->bindNodeBounds(root);
+        else
+        {
+            const float spacing = mOptions.latticeSpacingInEll * std::min(mOptions.correlationLength, mOptions.cloudCorrelationLength);
+            mpClipmap->bindNodeBounds(context, root, spacing, mOptions.kernelRadiusInEll);
+        }
+        root["gNodeSigma"] = mOptions.latticeNodeSigma;
+    }
+    if (traversalStats) root["gTraversalStats"] = traversalStats;
+    if (nodeStats) root["gNodeStats"] = nodeStats;
     if (mpTransverseLookup)
     {
         root["gTransverseLookup"] = mpTransverseLookup;
@@ -1135,6 +1206,15 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         static const Gui::DropdownList capacities = {{16, "16"}, {32, "32"}, {64, "64"}};
         bool changed = widget.dropdown("Lattice cache (pairs)", capacities, options.latticePairCapacity);
         widget.tooltip("Gaussian pairs cached per ray. Multiscale ACF caches up to 32 pairs per component. Wider supports use full evaluation.");
+        return changed;
+    };
+    auto editNodeMargin = [&](Options& options)
+    {
+        bool enabled = options.latticeNodeSigma > 0.f;
+        bool changed = widget.checkbox("Cross-voxel node jumps", enabled);
+        if (changed) options.latticeNodeSigma = enabled ? 6.f : 0.f;
+        widget.tooltip("Use local octree bounds to skip multiple voxels. A statistical test, independent of the octree band.");
+        if (enabled) changed |= widget.var("Node margin (sigma)", options.latticeNodeSigma, 1.f, 32.f, .25f);
         return changed;
     };
     auto editBSDF = [&](Options& options)
@@ -1290,9 +1370,11 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         widget.tooltip("Skip same-sign GPIS regions outside the statistical band. Disable for full cell traversal.");
         if (options.tabulatedOctree)
         {
+            static const Gui::DropdownList leaves = {{1, "1 x 1 x 1"}, {4, "4 x 4 x 4"}};
+            changed |= widget.dropdown("Minimum leaf", leaves, options.tabulatedOctreeLeafSize);
             changed |= widget.var("Octree band (sigma)", options.tabulatedOctreeSigma, 1.f, 32.f, 0.5f);
             widget.tooltip("Smaller widths can miss more crossings. Changing this value rebuilds the tree.");
-            widget.text(fmt::format("Octree nodes: {}", mpField->tabulated()->octreeNodeCount()));
+            widget.text(fmt::format("Octree words: {}", mpField->tabulated()->octreeNodeCount()));
         }
         changed |= widget.checkbox("Use scene environment", options.sdfUseSceneEnvMap);
         changed |= widget.checkbox("Ground", options.sdfGroundEnabled);
@@ -1314,7 +1396,29 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
             changed |= widget.var("Base ell per object", options.latticeBaseEll, 0.f, std::numeric_limits<float>::max(), .001f);
             widget.tooltip("Reference lengths for the 2.5x scale ladder. Zero uses the object's minimum ell.");
         }
-        else changed |= editPairCapacity(options);
+        else
+        {
+            changed |= editPairCapacity(options);
+            static const Gui::DropdownList cache = {{0, "Every voxel face"}, {1, "Knot cache"}, {2, "Half-step cache"}};
+            changed |= widget.dropdown("Noise evaluation", cache, options.latticeKnotSubdivisions);
+            widget.tooltip("Approximate the same single-level noise between knots. Does not change Gaussian source spacing.");
+            if (mOptions.latticeKnotSubdivisions && !mActiveKnotSubdivisions)
+                widget.text("Using face evaluation for this length profile or spacing.");
+            if (!options.latticeKnotSubdivisions)
+            {
+                static const Gui::DropdownList steps = {{0, "Off"}, {2, "2 intervals"}, {4, "4 intervals (statistical)"}};
+                changed |= widget.dropdown("Adaptive intersection", steps, options.latticeAdaptiveSteps);
+                widget.tooltip("Skip whole knot intervals within a voxel of constant length. Four-step tests allow a small tail risk.");
+                if (mOptions.latticeAdaptiveSteps && !mpAdaptiveKernels)
+                    widget.text("No eligible within-cell intervals for this field and spacing.");
+                if (options.tabulatedOctree) changed |= editNodeMargin(options);
+            }
+        }
+        if (options.sdfSunEnabled && !options.shaderballReference)
+        {
+            changed |= widget.checkbox("Any-hit sun visibility (experimental)", options.sdfShadowAnyHit);
+            widget.tooltip("Skip root refinement for occlusion queries. This shader variant can be slower. Leave off for normal use.");
+        }
         changed |= widget.checkbox("Russian roulette", options.useRussianRoulette);
         if (changed)
         {
@@ -1425,6 +1529,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
             {
                 changed |= widget.var("Octree band (sigma)", options.fieldBandSigma, 0.f, std::numeric_limits<float>::max(), 0.1f);
                 widget.tooltip("Skip whole same-sign regions. Smaller widths can miss more crossings. Set 0 to disable octree skipping.");
+                if (options.fieldBandSigma > 0.f && !options.showsClipmapVoxels()) changed |= editNodeMargin(options);
             }
             changed |= widget.checkbox("Random lattice phase", options.randomLatticePhase);
             widget.tooltip("Shift the 1D lattice once per primary, bounce or shadow ray. The clipmap remains fixed.");

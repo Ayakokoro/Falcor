@@ -39,6 +39,9 @@ add_library(GPISDensityStorage STATIC
     LatticeNoise.slang
     Intersection.slang
     UnifiedGPIS.slang
+    AdaptiveLattice.slang
+    AdaptiveNodes.slang
+    OctreeBounds.slang
     MultiscaleACF.slang
     TwoLevelBlend.slang
     TwoLevelLattice.slang
@@ -76,8 +79,10 @@ target_sources(LatticeGPISPass PRIVATE
     SdfField.cpp
     TabulatedGPIS.h
     TabulatedGPIS.cpp
+    AdaptiveLattice.cpp
     TabulatedGPISFormat.h
     ClassifyTabulatedGPIS.cs.slang
+    BuildOctreeBounds.cs.slang
     BakeShaderball.cs.slang
 )
 

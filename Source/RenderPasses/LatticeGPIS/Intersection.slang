@@ -9,7 +9,7 @@ float latticeInteriorCut(float u)
 
 // Split at the derivative roots and search the resulting monotone intervals in
 // order. Sampling only the two voxel faces would miss a thin negative pocket.
-bool latticeFirstDowncrossing(float4 p, float endValue, inout bool positiveOnLeft, out float uHit)
+bool latticeFirstDowncrossing(float4 p, float endValue, inout bool positiveOnLeft, out float uHit, bool anyHit = false)
 {
     uHit = 0.f;
     float4 controls = float4(p.x, p.x + p.y / 3.f, p.x + (2.f * p.y + p.z) / 3.f, endValue);
@@ -49,6 +49,9 @@ bool latticeFirstDowncrossing(float4 p, float endValue, inout bool positiveOnLef
         float right = hi == 1.f ? endValue : latticePolynomialJet(p, hi).x;
         if (right < 0.f && (left > 0.f || (left == 0.f && positiveOnLeft)))
         {
+            // A shadow query only needs the existence of a crossing in
+            // this monotone interval. All preceding tests stay identical.
+            if (anyHit) return true;
             if (left == 0.f) { uHit = lo; return true; }
             [unroll]
             for (uint step = 0; step < 16; ++step)

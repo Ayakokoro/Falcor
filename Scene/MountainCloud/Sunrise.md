@@ -109,3 +109,23 @@ python Scene/MountainCloud/ValidateSunriseTransmission.py --samples 1024 --cloud
 打开 `build/sunrise/transmission/compare.html` 和 `raw-compare.html`。B 用 delta tracking，C 至 E 用一维 GPIS。所有模式保留山体包围盒以对齐 Clipmap，去掉山的遮挡及山云混合，关闭着色。纯云的真空背景为 32σ。相机射线未命中的比例是整条射线的透射率。首碰距离仅对命中的射线求平均。
 
 透射率对照先用 B 的前半样本选出透射率在 5% 到 95% 之间的像素，再用各组的后半样本比较。`metrics.json` 的 `partial` 同时记录交换两半的结果。另在竖纹区域测量首碰深度误差。E 采用相关长度 0.052 和一维格距 0.020，`fine` 只把格距改成 0.010，`short` 在相同细格距下把相关长度改为 0.026，并按相同的目标消光重新转换均值。调整格距也会改变有限格点近似的核，不能将它的影响全部归于三次求交。
+
+## 纯云的 Lattice 格距实验
+
+[BenchmarkCloudSpacing.py](BenchmarkCloudSpacing.py) 固定 Sunrise 机位、预过滤云海、三层 129³ 节点 Clipmap、±3σ 符号树和 6σ 自适应跳跃，关闭山体贡献。使用预先解码的 GP 参数、固定相位、Renewal+ 和 3ℓ 核支撑。每组内只改变一维格距。即使单独渲染云，统一着色器仍按两种相关长度的最小值计算间距。定义实际比值 $q=\Delta/\ell_{\rm cloud}$，应将 `latticeSpacingInEll` 设为 $q\ell_{\rm cloud}/\min(0.04,\ell_{\rm cloud})$。在这里，$q=0.75$ 对应默认云的 0.975 和短相关长度云的 0.75。
+
+在 Release Python 环境下从仓库根目录依次运行。第二次质量测试与测速使用相同分辨率。
+
+```powershell
+foreach ($ell in @("0.0065", "0.052")) {
+    python -B Scene/MountainCloud/BenchmarkCloudSpacing.py timing --ell $ell
+    python -B Scene/MountainCloud/BenchmarkCloudSpacing.py quality --ell $ell
+    python -B Scene/MountainCloud/BenchmarkCloudSpacing.py quality --ell $ell --width 512 --samples 96 --lit-samples 48 --output build/sunrise/spacing/large
+}
+python -B Scene/MountainCloud/AnalyzeSunriseSpacing.py
+python -B Scene/MountainCloud/AnalyzeSunriseSpacing.py --folder build/sunrise/spacing/large --timings build/sunrise/spacing
+```
+
+结果位于 `build/sunrise/spacing` 和其 `large` 子目录中的 `metrics.csv`、`metrics.json`。每组以 $q=0.25$ 为数值参考，以原配置 `latticeSpacingInEll=0.5` 为测速基线。首碰法线和距离、完整光照分别计时。遍历统计和读回在计时之外运行。
+
+每组先用独立的 64 帧选择至少一次命中的云区，再对先导命中率在 5% 至 95% 的半透明像素单独统计。`T_pp` 和 `partial_pp` 为两种区域的透射率差，单位为百分点。`cdfMax_pp` 是在先导命中距离的九个十分位点上，首碰累计概率与参考的最大绝对差，未命中算作无限远。`Y_pct` 是云区平均线性亮度的相对变化。置信区间由逐帧配对差估计，跨格距的同种子样本不对应同一个空间实现。区块均方误差扣除了抽样方差，负估计值表示在这批样本中尚未分辨出偏差。

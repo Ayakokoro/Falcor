@@ -29,6 +29,7 @@ public:
     // A positive sampling budget spreads spatial updates over frames. Returns true when the visible grid changes.
     bool update(Falcor::RenderContext* context, Falcor::float3 cameraPosition, double budgetMs = 0.0, float fieldBandSigma = 0.f);
     void bind(const Falcor::ShaderVar& var) const;
+    void bindNodeBounds(Falcor::RenderContext* context, const Falcor::ShaderVar& root, float spacing, float radiusInEll);
     Falcor::AABB getBounds() const { return mBounds; }
     Falcor::AABB getMeshBounds() const;
     float getFinestSpacing() const { return mLevels.front().spacing; }
@@ -49,6 +50,7 @@ private:
         Falcor::int3 ringOffset = Falcor::int3(0); ///< Physical texel coordinates of the logical lower corner.
         float spacing = 0.f;
         bool valid = false;
+        bool boundsDirty = true;
         std::vector<Region> dirtyRegions;
         size_t regionIndex = 0;
         int nextRow = 0;
@@ -87,6 +89,9 @@ private:
     Falcor::ref<Falcor::Buffer> mpOctreeNodes;
     Falcor::ref<Falcor::Buffer> mpOctreeEntries;
     Falcor::ref<Falcor::ComputePass> mpBuildOctreeEntries;
+    Falcor::ref<Falcor::Buffer> mpNodeBounds;
+    Falcor::ref<Falcor::ComputePass> mpBuildNodeBounds;
+    float mBoundsSpacing = 0.f, mBoundsRadius = 0.f;
     bool mOctreeUploadPending = false;
     Falcor::AABB mBounds;
     int mResolution;

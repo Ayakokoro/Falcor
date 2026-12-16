@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Renewal+ 下的多层遮挡 · Falcor GPIS</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5f2;color:#162730;font:16px/1.75 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}header{background:#0e272d;color:#f7faf8;padding:42px 0 30px}.wrap,main{width:min(1180px,93vw);margin:auto}header b,.tag{letter-spacing:.15em;font-weight:700;color:#50d1be;font-size:13px}header p{color:#c1d4d4;max-width:850px}h1,h2,h3,p,figure{margin:0 0 14px}h1{line-height:1.3;margin:14px 0 12px;font-size:clamp(29px,4.25vw,54px);font-weight:680;letter-spacing:.01em}h2{font-size:clamp(21px,2.4vw,29px);line-height:1.45}h3{font-size:19px;margin-top:21px}nav{position:sticky;top:0;z-index:2;background:white;border-bottom:1px solid #e1e5e2;overflow:auto}nav .wrap{display:flex;gap:24px;white-space:nowrap;padding:11px 0;font-size:14px}a{color:#046c69;text-decoration-thickness:1px;text-underline-offset:4px}nav a{color:#173943;text-decoration:none}nav a:hover,a:hover{color:#bc521d}section{background:#fff;padding:clamp(16px,2.7vw,32px);border-radius:14px;border:1px solid #e0e6e3;margin:21px 0;scroll-margin-top:65px}p{max-width:94ch}section .tag{display:block;color:#13766d;margin-bottom:7px}strong{color:#066b65}header strong{color:#84f1db}.small,small,figcaption,.hint{display:block;color:#516971;font-size:14px;line-height:1.75}.hint{margin-top:12px}.cols,.triplet,.readout{display:grid;grid-template-columns:1fr 1fr;align-items:start;gap:14px}.triplet,.readout{grid-template-columns:repeat(3,1fr)}.control{display:flex;gap:12px 22px;flex-wrap:wrap;align-items:center;margin:18px 0}.control label{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:15px;color:#36505a}label output{font-weight:700;min-width:2ch}select,button{color:#173943;font:inherit;cursor:pointer;border:1px solid #c4cfcd;padding:5px 10px;border-radius:7px;background:white}input[type=range]{accent-color:#056e66;width:150px}button:hover{background:#eef9f4}.readout{margin:15px 0}.readout div{padding:12px 18px;background:#eff6f3;border-radius:9px}.readout b{font-size:clamp(21px,2.5vw,32px);display:block;color:#07655e;font-weight:630;line-height:1.45}.readout .orange{background:#fff4ea}.readout .orange b{color:#a24718}figure{min-width:0}img{display:block;width:100%;height:auto;object-fit:contain;border-radius:6px;background:#26363a}figure p{font-size:15px;font-weight:650;line-height:1.45;margin:0 0 6px}figcaption{margin-top:6px}.scroller{max-width:100%;overflow:auto;margin-top:16px}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}th,td{border-bottom:1px solid #e4eae9;text-align:right;padding:9px 12px}th{background:#eff2f0;color:#304e58;font-weight:650}tr:hover td{background:#f3faf8}th:first-child,td:first-child{text-align:left}td:first-child{font-weight:600}.note,details{font-size:15px;line-height:1.7;margin-top:18px;padding:14px 17px;background:#f3f6f4;border-radius:7px}.note{border-left:3px solid #039381}summary{cursor:pointer;font-weight:650}details div{margin-top:12px}.math{font-family:Cambria,"Times New Roman",serif;text-align:center;font-size:19px;line-height:1.6;padding:14px;margin:12px auto;background:#eff5f2;overflow:auto}code{font:14px/1.5 Consolas,monospace;overflow-wrap:anywhere}.plot svg{display:block;width:100%;min-width:520px}.plot{overflow:auto}.legend{display:flex;align-items:center;gap:8px 18px;justify-content:center;flex-wrap:wrap;font-size:14px;margin-top:15px}.legend span:before{display:inline-block;content:"";width:20px;height:3px;margin-right:6px;vertical-align:middle;background:var(--c)}.tl{color:#08796a}.tm{color:#af4b1a}.callout{color:#435c67}.anchor{letter-spacing:.06em;font-size:13px}footer{color:#506870;font-size:14px;padding:15px 0 38px}.nowrap{white-space:nowrap}.empty{padding:12px;color:#526a74}.compact{max-width:840px}
+@media(max-width:680px){body{font-size:15px}.cols,.triplet{grid-template-columns:1fr}.readout{gap:6px}.readout div{padding:9px 10px}.readout small{font-size:12px}.readout b{font-size:18px}nav .wrap{gap:16px}.math{font-size:17px}section{margin:12px 0}header{padding:24px 0 14px}.control{gap:10px}.legend{justify-content:flex-start}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<b>FALCOR　 /　 LATTICE GPIS × MACROFACET</b>
+<h1>Renewal+ 下的多层遮挡</h1>
+<p>从正面看，八个遮挡层的平均几何在各处都一样。仅靠相关长度的变化，能否看见一个图案？我们用同一份 GP 场比较两种渲染器，并用独立数值积分核对首碰结果。Lattice 在同一段射线内保留沿线相关性，发生碰撞后只保留最近命中点的场值和梯度。</p>
+</div></header>
+<nav><div class="wrap"><a href="#mask">层间距</a><a href="#iris">斜视渲染</a><a href="#curve">首碰分布</a><a href="#light">Renewal+ 验证</a><a href="#objects">原始资产</a><a href="#timing">求交性能</a><a href="#kernel">非平稳核</a><a href="#next">降方差</a></div></nav>
+<main>
+<section id="mask">
+<span class="tag">01　 /　 每层的透光率几乎相同</span>
+<h2 id="maskTitle"></h2>
+<p id="maskIntro"></p>
+<div class="control"><label>实验变量<select id="maskMode"><option value="length">只变相关长度 ℓ</option><option value="gap">只变层间距 d</option></select></label>
+<label>左图<select id="maskA"></select></label><label>右图<select id="maskB"></select></label></div>
+<div class="cols" id="maskPics"></div>
+<div id="maskRead" class="readout"></div>
+<p class="hint" id="maskNote"></p>
+<p class="hint">白色表示透过，数值取线性透射率 T。图像保留所有边缘，统计排除轮廓和外框各 3 格。开启八叉树时使用 3σ 截断。两组都是合成场，原始 DragonGPIS 的测量见第 05 节。</p>
+</section>
+<section id="iris">
+<span class="tag">02　 /　 斜视与多次反射</span>
+<h2>16 层旋转叶片的遮挡</h2>
+<p>谷底的高度和轮廓随半径、方位角及层深变化。相机斜视，边缘有通孔与实心肋条。同一份 293 × 293 × 65 网格、同一光照与 Lambert 反射，主射线和完整反射分别渲染。</p>
+<div class="control"><label>显示<select id="irisMode"><option value="beauty">完整光照</option><option value="primary">透射率与独立 GP 参考</option><option value="error">透射率绝对误差 × 2</option></select></label></div>
+<div id="irisPics" class="cols"></div>
+<div id="irisRead" class="readout"></div>
+<p id="irisNote"></p>
+<p class="hint">图像为 768 × 768、1024 spp。独立参考读取实际 FP16 均值，使用不同于渲染器的连续平方指数核级数展开和条件积分，256 spp。参考只验证主射线的透射率。完整光照图用于观察差异，采用相同的 Reinhard 与 sRGB 显示。透射率图只做 sRGB 编码。</p>
+</section>
+<section id="curve">
+<span class="tag">03　 /　 沿线生存概率</span>
+<h2>通过了一层，会如何改变下一层的命中概率？</h2>
+<p>令 F = μ + σG，G 为单位方差的平稳平方指数 GP。层间距 d、相关长度 ℓ、谷底归一化均值 a = μ<sub>min</sub>/σ，q = d/ℓ。调节层数和 a，可以看到从强相关到近独立的过渡。相同的一条射线依次经过所有谷底。</p>
+<div class="control">
+<label>层数 N<input type="range" min="1" max="16" step="1" value="16" id="N"><output id="nText">16</output></label>
+<label>谷底 a<select id="a"><option>0</option><option selected>0.5</option><option>1</option><option>1.5</option></select></label>
+<label>附加曲线<select id="extra"><option value="fast">格点缓存</option><option value="precise">半步缓存</option><option value="two">双层格点</option><option value="fine">原单层 Δ = 0.25ℓ</option><option value="macro-delta">Macrofacet delta tracking</option></select></label>
+<button id="extreme">最大差异</button><button id="single">单层对照</button></div>
+<div id="stackPlot" class="plot"></div><div id="stackRead" class="readout"></div><div id="stackTable" class="scroller"></div>
+<p id="stackNote" class="hint"></p>
+<details><summary>为什么会分开？独立参考如何验证？</summary><div>
+<p>每层的空隙事件为 G(tᵢ) &gt; −a。陡坡使漏掉谷底以外穿越的概率很小。N 个谷底的联合高斯协方差为 Kᵢⱼ = exp[−(i−j)²q²/2]。以二维正交概率为例，a = 0 时</p>
+<div class="math">T₂ ≈ ¼ + arcsin(exp(−q²/2)) / (2π)</div>
+<p>局部消光沿射线积分后，分段透射率相乘。相同谷底在陡坡极限给出 T<sub>M</sub> ≈ Φ(a)<sup>N</sup>。当 q → 0，真实联合透光率趋近 Φ(a)，当 q 足够大且坡度仍足够陡，两者趋于一致。Φ 表示标准正态累积分布。</p>
+<p>参考对完整 K 做特征分解采样。陡坡无量纲斜率 β = 2(8−a)/q，设 r = φ(β)/β − Φ(−β)，φ 为标准正态密度。对每条斜坡用反方向穿越次数的期望界定漏检概率，中心采样与连续生存概率之差至多为 2Nr[Φ(8)−Φ(a)]。局部模型的有限斜率解为 [Φ(a)/Φ(8)]<sup>N(1+2r)</sup>。表中误差还包含蒙特卡洛噪声。</p>
+</div></details>
+</section>
+<section id="signed">
+<h3>把两层间的相关性反过来会怎样？</h3>
+<p>复用项目已有的 Checkerboards 带符号核 VDB 测试。在相隔 8 个体素的两个窄谷里，分别混合局部标准高斯 G 与沿此次射线共享的独立标准正态 Z。权重为 w 时取 √(1−w²) G + w Z。两处独立局部噪声之间的距离约为 25ℓ，因而总相关系数接近两个权重之积。</p>
+<div class="math">T₂ ≈ 1/4 + arcsin(w₁w₂) / (2π)</div>
+<div class="scroller" id="signedTable"></div>
+<p class="hint">这个对照使用已有的带符号扩展。普通的单个平方指数核无法产生这种负相关。只有后层权重变号，其局部振幅和法线统计保持不变。双点极限忽略了窄谷内的其他穿越。</p>
+</section>
+<section id="light">
+<span class="tag">04　 /　 Renewal+ 验证</span>
+<h2>只保留最近命中点，下一段射线如何采样？</h2>
+<p>按 <a href="https://cs.dartmouth.edu/~wjarosz/publications/seyb24from.pdf#page=7">Seyb 等的 Renewal+ 模型</a>，每次散射后仅保留命中点 p 和该处的局部表面信息。这里传给新射线的条件为 F(p) = 0 与未归一化的梯度 g = ∇F(p)。新一段使用独立的高斯系数。在同一段内，所有格点和体素继续使用这一组系数。</p>
+<div class="math">F(p) = 0　　dF(p + tω) / dt |<sub>t=0</sub> = g · ω</div>
+<p>让相机正视一层半开的薄片，后方有不透明背板。两者位于同一 GPIS，均为白色 Lambert 表面。改变前后间距 d 和光照角度 θ，按 π / cos θ 设置辐照度。图中纵轴是归一化直射亮度。每种模型都有单独的 CPU 参考。</p>
+<div class="control">
+<label>光照夹角 θ<select id="theta"><option>0</option><option>5</option><option>15</option><option>30</option><option>60</option></select>°</label>
+<label>Lattice 求交<select id="renewalMethod"><option value="lattice">原单层</option><option value="fast">格点缓存</option><option value="precise">半步缓存</option><option value="two">双层格点</option></select></label>
+<label>局部消光求交<select id="localMethod"><option value="macro">Macrofacet 积分</option><option value="macro-delta">Macrofacet δ</option></select></label>
+</div>
+<div class="plot" id="angPlot"></div><div class="readout" id="angRead"></div>
+<div class="scroller" id="angTable"></div>
+<p id="renewalNote" class="hint"></p>
+<div class="note">当背板与前层相距数倍 ℓ 时，命中点的场值和梯度对远处的影响衰减。在该两层测试中，两个模型的归一化亮度都趋近 0.75。间距较小时，起点条件对前层位置的影响依然显著。</div>
+<details><summary>如何检验起点条件和一维卷积？</summary><div>
+<p>令 G 为单位方差、单位相关长度的平稳平方指数过程，x 为按 ℓ 归一化的沿线距离。给定 G(0) = r 和 G′(0) = b，条件均值和协方差为</p>
+<div class="math">m(x) = exp(−x²/2) (r + bx)<br>C(x,y) = exp(−(x−y)²/2) − exp(−(x²+y²)/2) (1+xy)</div>
+<p>以 B 表示起点卷积值与沿线导数两行权重。对新抽取的标准高斯系数 ξ 做投影，令 y = (r,b)ᵀ。</p>
+<div class="math">ξ′ = ξ + Bᵀ(BBᵀ)⁻¹(y − Bξ)</div>
+<p>这一步使 Bξ′ = y。下表是双精度计算的单层卷积对连续核的最大绝对差。使用 3ℓ 的有限支撑、0 到 9ℓ 内 91 个点，条件为 (0,0)、(−0.7,0.9)、(0.3,−0.35)。协方差覆盖所有点对。该检查不含三次求交误差。</p>
+<div class="scroller" id="renewalCheckTable"></div>
+<p>独立直射光参考在两个陡坡上对可能的命中值和梯度做 Rice 加权积分。给定背板命中状态，分别计算入射段与出射段通过前层的条件概率，将两者相乘，再对命中状态取期望。局部消光参考在陡坡极限下对前层两次通过各取 1/2。简化利用了这里的斜率和几何结构。</p>
+</div></details>
+<details><summary>各求交模式的 GPU 耗时</summary><div>
+<div class="scroller" id="shadowTime"></div>
+<p class="hint">256 × 256 的直射光 GPIS Pass，单位为毫秒，取 24 帧中位数。表中仅列计时的角度和间距。</p>
+</div></details>
+</section>
+<section id="objects">
+<span class="tag">05　 /　 现有模型对照</span>
+<h2>在真实资产中还看得见吗？</h2>
+<p>下方加载 Tungsten 迁移到 Falcor 的原始 .gpis 文件。相机、几何场、HDR 环境、太阳与 GGX 材质设置固定。比较两种算法的期望图像，原单层只作对照。</p>
+<div class="control"><label>场景<select id="scene"></select></label><label>显示<select id="assetStage"><option value="beauty">完整光照</option><option value="primary">透射率</option></select></label><label>右图<select id="assetMethod"></select></label></div>
+<div class="cols" id="assetPics"></div><div class="scroller" id="assetTable"></div><p class="hint" id="assetNote"></p>
+<div id="patches">
+<h3>整图掩盖了哪些局部差异？</h3>
+<p>将各张透射率图划为互不重叠的方块。前 256 spp 选出平均有符号差的绝对值最大的方块，后 256 spp 独立测量同一个方块。差值为 Lattice 减去 Macrofacet。正值表示更多光线穿过。红框标出上方所选资产中的 8 × 8 区域，放大图只展示后半批次。</p>
+<div class="triplet" id="patchPics"></div>
+<div class="scroller" id="patchTable"></div>
+<p class="hint">不同大小的方块各自选择，位置不必相同。坐标从左上角 (0, 0) 开始。标准误使用后半部分的 4 个 64 spp 批次。这个统计量衡量选定区域内能复现的差异，不代表全图平均误差。</p>
+<div id="probeBlock">
+<h3>直接在原始 .gpis 场上验证</h3>
+<p>对上面四个 8 × 8 区域，独立解码三线性场，按照相同的相机与像素滤波器发射新射线。CPU 用一维高斯卷积的协方差矩阵计算跨点生存概率，另用细分后的局部消光率积分作为 Macrofacet 对照。各列均为平均透射率。</p>
+<div class="scroller" id="probeTable"></div>
+<p id="probeInterpretation"></p>
+<p class="hint" id="probeNote"></p>
+<details><summary>包围盒入口处的空隙假设</summary><div>
+<p>若起点处 μ/σ 不大，入射射线可能从场内部开始。当前 Lattice 追踪相对起始符号的首次改变，整段全正或全负都算无碰撞。局部积分从 1 开始累积透射率。另取一种边界约定，令包围盒外为真空，进入时场值为负便立即遮挡。此时比较全程为正的 GP 概率与 Φ(μ₀/σ₀) 乘以局部透射率。表中对每条射线、每个相交物体分别计算后再聚合。</p>
+<div class="scroller" id="entranceTable"></div>
+<p class="hint">修正入口的曲线仅用于 CPU 诊断。它无法抵消沿路多次穿越之间的相关性。</p>
+</div></details>
+<div id="profileBlock">
+<h3>沿一条真实射线看第二次遮挡</h3>
+<div class="control"><label>资产<select id="probeScene"><option>DragonGPIS</option><option>ChessSet</option></select></label></div>
+<p id="rayNote"></p>
+<div class="cols"><div class="plot" id="meanPlot"></div><div class="plot" id="survivePlot"></div></div>
+<p class="hint">取选定方块左上角像素的中心射线，横轴为从相机出发的距离。左图画出归一化均值，右图画出到该点始终为空隙的概率，两种曲线均采用真空入口。曲线对活动区域内的数值作线性重采样，整块均值另含像素内抖动。</p>
+</div>
+</div>
+</div>
+<details id="vacuum"><summary>CoffeeMug 蒸汽的黑块为何不能用作相关性证据？</summary><div>
+<div class="triplet" id="coffeePics"></div>
+<p>均值 μ 与振幅 σ 各自是三线性的，但 μ/σ 接近真空时会急剧变化。在像素 (167, 139) 的中心射线上，某个体素内所有角点的 μ/σ 均大于 760，中点切线却外推到约 −154。积分与 δ 追踪共用该段计算，都会凭空得到一次遮挡。</p>
+<p>先检查整个体素。若 min μ &gt; 6 max σ，则三线性插值在本体素内不可能进入已有的 6σ 正侧截断带。对仍需积分的正均值、变振幅体素，用 min μ / max σ 作为下界，限制切线斜率，使它在两端都满足该下界。逆采样使用同一斜率，法线分布不变。下表用 CPU 计算实际量化场上像素中心射线的透射率。细分列用每个体素内 64 段的积分作对照。</p>
+<div id="coffeeTable" class="scroller"></div><p id="coffeeNote" class="hint"></p></div></details>
+<details><summary>怎样分离两张图的采样噪声？</summary><div>将图像均分为 B 个独立样本批次，令每个批次两种方法的像素差为 Dᵢ。用 Σᵢ≠ⱼ DᵢDⱼ / [B(B−1)] 估计期望差的平方，再对像素平均。用逐批留一法估计标准误。估计值小于两倍标准误时显示“未分辨”，仅表示样本精度有限。透射率报告绝对 RMS，完整光照报告线性亮度 RMS 除以原单层期望亮度的 RMS。图中使用相同的色调映射，数字来自映射前数据。</div></details>
+</section>
+<section id="timing">
+<span class="tag">06　 /　 D3D12 性能</span>
+<h2>减少卷积次数，保留分段三次求交</h2>
+<p>格点缓存把昂贵的卷积移到插值节点。每个体素面继续读取 μ、σ、ℓ，通过缓存重建场值与沿线导数。每段仍求一条三次 Hermite 曲线的首次下降穿越。噪声源格距 Δ = 0.5ℓ<sub>min</sub> 保持不变，半步模式只加密插值节点。</p>
+<div class="control"><label>计时范围<select id="stage"><option value="primary">主射线与命中输出</option><option value="beauty">完整路径追踪</option></select></label><label>数值<select id="stat"><option value="ms">GPU 毫秒 / 帧</option><option value="speed">相对原单层速度</option></select></label></div>
+<div class="scroller" id="timeTable"></div>
+<p class="hint" id="timeNote"></p>
+<div class="control"><label>详细测量<select id="perfScene"></select></label></div><div class="scroller" id="methodTable"></div>
+<p class="hint">NVIDIA GeForce RTX 4060 Laptop GPU，Release，D3D12。每种方法预热 5 帧后，用 Falcor profiler 记录 GPIS Pass 的 GPU 时间。正序与逆序各 16 帧，报告中位数与四分位区间。排除场景烘焙、着色器编译、累积与回读时间。主射线模式仍执行相机采样、命中点梯度与材质读取。完整路径包含阴影、反射和俄罗斯轮盘赌。帧耗时不等于一次求根的耗时。</p>
+<details><summary>怎样启用？缓存有什么风险？</summary><div>
+<p>在 LatticeGPISPass 的 .gpis 单层模式下，将 <code>latticeKnotSubdivisions</code> 设为 1 或 2。0 保留原始逐面卷积。双层模式、相关长度沿多轴变化、插值步幅过大或长度变化过陡时回退。CoffeeMug 的三维相关长度纹理触发回退，表里不记加速。</p>
+<p>记单位振幅噪声为 W(t,ℓ)。缓存两端 W、偏导 Wₜ 和 W<sub>ℓ</sub>。在区间中令 Ŵ = P(u) + (ℓ−ℓ<sub>R</sub>)D(u)，D 线性插值两个长度偏导，P 为三次式。选取 P 的两端值与斜率使 Ŵ 匹配两个格点。用 μ + σŴ 以及它的总导数拼出最终分段三次式。命中后仍计算原卷积的参数响应和横向梯度方差。此缓存引入插值误差，步幅门限属于经验保护。</p>
+<p>设体素边长 h、射线单位方向 d、插值细分数 s。在无跳跃的长射线中，忽略重合断点，原单层每单位长度约需 1/Δ + ‖d‖₁/h 次卷积，缓存约需 s/Δ 次。若 Δ 跨多个体素，缓存可以大量减少重复计算。反过来，当体素很大时，半步模式可能增加工作量。这个估计没有计入纹理读取、八叉树跳跃、命中点和寄存器开销。</p>
+</div></details>
+<details><summary>缓存对同一次噪声求值改变了多少？</summary><div>
+<p>令 ℓ<sub>min</sub> = 1，Δ = 0.5。在一个完整格距上按等距取 4097 个位置，比较原卷积的权重向量 w 与缓存向量 ŵ。独立标准正态系数下，单点噪声的均方根差恰为 ‖w−ŵ‖₂。均值为零时，符号不同的概率为两向量夹角除以 π。导数同样比较两行权重。下表列出离散扫描中各栏的最大值。</p>
+<div id="cacheTable" class="scroller"></div>
+<p class="hint">三组相关长度为常数 1、线性增长 1+0.5t、先增后减 1+0.5 min(t,Δ−t)。单位振幅，一维核支撑半径 3ℓ，无起点约束。数值仅针对指定剖面的局部插值，不能作为整条射线的漏交概率上界。</p>
+</div></details>
+</section>
+<section id="occlusion">
+<h2>阴影射线能否省掉求根？</h2>
+<p>对不透明 GPIS 的方向光阴影，只要确认存在一次下穿就可以结束。在三次多项式的导数根之间检查符号，检测到下穿后略过 16 次二分、梯度补采样和余下物体。此处两种方式使用同一组随机源与同一种曲线，比较同一种 Lattice 设置下逐像素的差异。</p>
+<div class="control"><label>照明<select id="anyStage"><option value="direct">仅直射光</option><option value="beauty">完整路径追踪</option></select></label></div>
+<div class="scroller" id="anyTable"></div><p class="hint" id="anyNote"></p>
+</section>
+<section id="kernel">
+<span class="tag">07　 /　 非平稳性</span>
+<h2>相关长度快速变化时，目标核也很重要</h2>
+<p>在 μ = 0 的窄带内令 ℓ 沿射线线性增长。L 表示带宽相对于最短 ℓ 的倍数，R = ℓ<sub>max</sub>/ℓ<sub>min</sub>。归一化高斯核卷积在射线上产生</p>
+<div class="math">K<sub>D</sub>(s,t) = [2ℓ<sub>s</sub>ℓ<sub>t</sub> / (ℓ<sub>s</sub>² + ℓ<sub>t</sub>²)]<sup>D/2</sup> exp[−(s−t)² / (ℓ<sub>s</sub>² + ℓ<sub>t</sub>²)]</div>
+<p>现有单层一维卷积对应 D = 1。以三维各向同性卷积为目标时取 D = 3。两者在 ℓ 恒定时重合。局部导数标准差满足 ν<sub>D</sub>² = [1 + D(∂ℓ/∂s)²/2]/ℓ²。标为“修正”的曲线仅在解析消光模型中加入这个偏导项。</p>
+<div class="control"><label>宽度 L<select id="width"><option>0.25</option><option>1</option><option>3</option></select></label></div>
+<div id="scalePlot" class="plot"></div><div class="scroller" id="scaleTable"></div>
+<p class="hint">当前 Macrofacet Pass 用局部 ℓ，忽略长度变化对导数方差的贡献。先修正局部统计可以解释这组差异中的相当一部分。强相关的层叠测试中 ℓ 恒定，局部导数修正不起作用。</p>
+<h3>保留一维求交，补足三维卷积核的因子</h3>
+<p>缺少的因子是 sech(log ℓₛ − log ℓₜ)。CPU 数值实验用 Nyström 特征向量 h(ℓ) 混合多条独立的一维噪声，再在端点合并值与导数。每段依然只需要一个三次方程。下表固定 R = 16，误差采自网格分段端点和中点。</p>
+<div id="rankTable" class="scroller"></div>
+<p class="hint">秩增加代表更多独立噪声通道，会增加卷积工作量。这里只检验单条射线上的协方差与透射率，尚未接入 GPU。</p>
+</section>
+<section id="next">
+<span class="tag">08　 /　 条件积分</span>
+<h2>如果只关心可见性，可以少抽一个随机量</h2>
+<p>把沿线格点系数投影到对多个谷底都有贡献的单位方向 b。设 Z = bᵀξ，ξ 是标准高斯向量，则其余正交分量与 Z 独立。给定其余分量后，原三次式变成 F(t) = B(t) + A(t)Z。如果整段 A &gt; 0，可以直接算出条件透射率。</p>
+<div class="math">P(全段 F &gt; 0 | ξ − bZ) = Φ(min<sub>t</sub> B(t)/A(t))</div>
+<p>用 Bernstein 控制点的比值给出上下界，必要时二分。下表在 a = 0.5、16 层下比较二值采样与条件积分。二者复用同一批高斯系数。</p>
+<div class="scroller" id="condTable"></div>
+<p class="hint">该原型只估计一条射线的可见性。条件积分可能需要遍历更多区间，表中的方差比不能当作运行时间加速比。一般物体需另选投影方向并处理 A 的过零，返回首碰位置则还需条件采样。</p>
+</section>
+<section id="scope">
+<h2>如何解读这些结果</h2>
+<p>最有判别力的输入是同一个场内有一连串间距短、单独看有较高通过概率的局部极小值。原场中已经丢失的孔壁顺序、对齐方式或负可见性相关性，无法仅靠求交器自动恢复。这里的受控对照保持了每个谷底的几何信息。</p>
+<p>选择求交方案时，优先在实际视角检查 μ/σ 沿射线的局部极小值，比较相邻谷底的距离与 ℓ。若需要保留多次穿越之间的相关性，可先试单层格点缓存，再把双层结果与相同目标核的参考比较。若各层几乎独立，可在相同图像误差预算下评估 Macrofacet Delta Tracking。</p>
+<p>局部消光的理论背景见 <a href="https://arxiv.org/abs/2603.00280">Huang 等的 Macrofacet 工作</a> 与 <a href="https://arxiv.org/abs/2609.14695">基于穿越统计的体渲染</a>。渲染随机实现还可参考 <a href="https://research.nvidia.com/labs/rtr/publication/xu25practical/xu25practical.pdf">稀疏卷积</a>、<a href="https://111116.github.io/fast-gpis-site/">自适应步进</a>和<a href="https://cchen-77.github.io/projects/bounded-gpis/">分层 Bernoulli 脉冲界</a>。这里的 GPU 时间只对应本项目中的实现。</p>
+<button id="download">下载本报告的数值数据 JSON</button>
+</section>
+<footer>Falcor　 /　 Scene/CorrelatedLayers　　　所有图表与数据均内嵌，可离线查看。</footer>
+</main>
+<script>
+const data=__RESULTS__;
+const images=__IMAGES__;
+
+const $=id=>document.getElementById(id);
+const put=(id,html)=>$(id).innerHTML=html;
+const val=id=>$(id).value;
+const num=(x,k=2)=>x==null?'—':Number(x).toFixed(k);
+const pct=(x,k=2)=>num(100*x,k)+'%';
+const pp=(x,k=2)=>num(x*100,k)+' 个百分点';
+const names={lattice:'原单层',fast:'格点缓存',precise:'半步缓存',two:'双层格点',macro:'Macrofacet 积分','macro-delta':'Macrofacet δ',fine:'Δ = 0.25ℓ','lattice-full':'原单层 · 无树','macro-full':'Macrofacet · 无树','fast-full':'格点缓存 · 无树'};
+const colors=['#243b51','#00a185','#e16b30','#6d67b3','#ad3062'];
+const keys=['lattice','fast','precise','two','macro','macro-delta'];
+function events(ids,fn){
+  ids.split(' ').forEach(id=>$(id).addEventListener('input',fn));
+  fn();
+}
+function choices(id,options,want){
+  put(id,options.map(k=>'<option value="'+k+'">'+(names[k]||k)+'</option>').join(''));
+  $(id).value=options.includes(want)?want:options[0];
+}
+function table(id,labels,rows){
+  put(id,'<table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+
+    rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>');
+}
+function cards(id,rows){
+  put(id,rows.map((r,i)=>'<div class="'+(i===1?'orange':'')+'"><small>'+r[0]+'</small><b>'+r[1]+'</b></div>').join(''));
+}
+function img(key,title,sub=''){
+  if(!images[key]) throw new Error("Missing "+key);
+  return '<figure><p>'+title+'</p><img alt="'+title+'" src="'+images[key]+'"><figcaption>'+sub+'</figcaption></figure>';
+}
+function plot(id,rows,key,series,xLabel,lo=0,hi=1,numeric=false){
+  const x=i=>68+830*i/(rows.length-1), y=v=>24+254*(hi-v)/(hi-lo);
+  const text=(xx,yy,t,align='middle')=>'<text text-anchor="'+align+'" x="'+xx+'" y="'+yy+'" fill="#536670" font-size="14">'+t+'</text>';
+  let body='<svg role="img" aria-label="'+xLabel+'" viewBox="0 0 960 344" xmlns="http://www.w3.org/2000/svg">';
+  for(let i=0;i<=5;++i){
+    const t=lo+(hi-lo)*i/5;
+    body+='<path d="M68 '+y(t)+' H898" stroke="#dfe6e5"/>'+text(54,y(t)+5,numeric?num(t,1):pct(t,0),'end');
+  }
+  rows.forEach((r,i)=>{if(rows.length<=10||i%Math.ceil((rows.length-1)/8)===0)body+=text(x(i),303,r[key]);});
+  body+=text(483,335,xLabel);
+  series.forEach(([k,label],j)=>{
+    let coords=rows.map((r,i)=>x(i)+','+y(r[k])).join(' ');
+    body+='<polyline fill="none" stroke="'+colors[j]+'" stroke-width="'+(j===0?4:2.6)+'" stroke-linejoin="round" stroke-dasharray="'+([0,0,'7 4','3 5','10 5'][j])+'" points="'+coords+'"/>';
+    rows.forEach((r,i)=>{
+      if(rows.length>64&&i%8!==0)return;
+      body+='<circle r="'+([6,4.2,4.2,2.8,2.5][j])+'" cx="'+x(i)+'" cy="'+y(r[k])+'" stroke="'+colors[j]+'" stroke-width="2" fill="'+(j===0?'white':colors[j])+'"><title>'+label+' · '+r[key]+'　'+(numeric?num(r[k],3):pct(r[k],4))+'</title></circle>';
+    });
+  });
+  put(id,'<div class="legend">'+series.map((s,i)=>'<span style="--c:'+colors[i]+'">'+s[1]+'</span>').join('')+'</div>'+body+'</svg>');
+}
+function mask(){
+  const st=data.stencil;
+  if(!st['length-lattice']){$('maskMode').value='gap';$('maskMode').disabled=true;}
+  const length=val('maskMode')==='length';
+  const prefix=length?'length-':'';
+  choices('maskA',length?['lattice','two']:['lattice','fast','lattice-full','fast-full'],val('maskA'));
+  choices('maskB',length?['macro','macro-delta']:['macro','macro-delta','macro-full'],val('maskB'));
+  const a=prefix+val('maskA'),b=prefix+val('maskB');
+  put('maskTitle',length?'龙形仅存在于相关长度纹理里':'龙形仅由层间距编码');
+  put('maskIntro',length?'轮廓取自 DragonGPIS 的确定性均值投影。合成场的每一列均值完全相同，沿深度重复 8 次从 8σ 降到 0.5σ 再回到 8σ 的窄谷。振幅不变，层间距 d = 2，只有相关长度 ℓ 从外部的 1 变到内部的 16。各处单层透光率都约为 69.15%。':'这个合成场只有一个三线性网格。内部的 8 个谷底相隔 0.125ℓ，外部相隔 4ℓ。每个谷底都具有相同的高度、斜率、振幅和相关长度，谷底之间以 +8σ 连接。各处单层透光率都约为 69.15%。');
+  put('maskPics',[a,b].map(k=>img('stencil/'+k,names[k.slice(prefix.length)]+'　'+st[k].width+' × '+st[k].height+' · '+st[k].samples+' spp',
+    '龙形内 '+pct(st[k].inside.T)+'　 /　外部 '+pct(st[k].outside.T)+(st[k].median?'　 /　'+num(st[k].median)+' ms':''))).join(''));
+  const v=key=>num(100*(st[key].inside.T-st[key].outside.T),3)+' pp';
+  cards('maskRead',[['左图 · 内外透射率差',v(a)],['右图 · 内外透射率差',v(b)],['龙形内 · 两种方法差异',num(100*(st[a].inside.T-st[b].inside.T),3)+' pp']]);
+  const ref=q=>data.stack.find(r=>r.n===8&&r.a===.5&&r.q===q).target;
+  put('maskNote','pp 表示百分点。独立连续 GP 参考在龙形内的透射率为 '+pct(ref(.125),3)+'，外部为 '+pct(ref(length?2:4),3)+'。'+(length?'单层噪声源的全局格距 Δ = 0.5ℓ_min，在内部等于 ℓ/32。耗时为 16 帧 GPIS Pass 中位数。':'轮廓位置的三线性插值改变了局部均值剖面，产生亮边。'));
+}
+function iris(){
+  const s=data.iris, mode=val('irisMode');
+  $('irisPics').className=mode==='primary'?'triplet':'cols';
+  let html=mode==='primary'?img('iris/reference','独立 GP 参考','平均 T = '+pct(s.transmittance,3)):'';
+  for(const k of ['lattice','macro']){
+    const row=s[k];
+    html+=img('iris/'+(mode==='error'?'error-':mode+'-0.125-')+k,names[k],mode==='beauty'?'平均线性亮度 '+num(row.luma,5):'平均 T = '+pct(row.T,3)+'，像素 MAE '+pct(row.mae,3));
+  }
+  put('irisPics',html);
+  cards('irisRead',[['原单层 · 平均 T',pct(s.lattice.T,3)],['Macrofacet · 平均 T',pct(s.macro.T,3)],['独立参考 · 平均 T',pct(s.transmittance,3)]]);
+  put('irisNote','两种方法有 <strong>'+pct(s.diff10)+'</strong> 的像素相差超过 10 个透射率百分点。原单层相对参考的像素平均绝对误差为 '+pp(s.lattice.mae,3)+'，Macrofacet 为 '+pp(s.macro.mae,3)+'。误差含有限样本噪声。');
+}
+function stack(){
+  let n=Number(val('N')), a=Number(val('a')), m=val('extra');
+  put('nText',n);
+  let rows=data.stack.filter(r=>r.a===a&&r.n===n).sort((a,b)=>a.q-b.q);
+  let worst=rows.slice().sort((a,b)=>Math.abs(b.lattice-b.macro)-Math.abs(a.lattice-a.macro))[0];
+  plot('stackPlot',rows,'q',[['target','独立 GP 参考'],['lattice','原单层'],['macro','Macrofacet 积分'],[m,names[m]]],'层间距 d / ℓ　（对数间隔）');
+  cards('stackRead',[['差异最大时 d / ℓ',worst.q],['原单层与 Macrofacet 之差',pct(Math.abs(worst.lattice-worst.macro),3)],['此时独立参考 T',pct(worst.target,3)]]);
+  table('stackTable',['d / ℓ','GP 参考','原单层','Macrofacet 积分',names[m],'局部理论值','原单层绝对误差'],
+    rows.map(r=>[r.q,...['target','lattice','macro',m,'local_model'].map(k=>pct(r[k],3)),pp(Math.abs(r.lattice-r.target),3)]));
+  let err=Math.max(...rows.map(r=>r.grid_bound));
+  put('stackNote','每个条件包含 '+data.refSamples.toLocaleString()+' 条独立参考路径，GPU 每种方法 '+data.stackStats.lattice.samples.toLocaleString()+' 条，δ 追踪 '+data.stackStats['macro-delta'].samples.toLocaleString()+' 条。此组连续路径漏检概率上界最大为 '+err.toExponential(2)+'。不同 N 共用首碰样本。图表没有插值生成的测量值。');
+}
+function coffee(){
+  const m=data.assets.CoffeeMug;
+  if(!m||!data.coffee.length){$('vacuum').hidden=true;return;}
+  if(data.legacy){
+    put('coffeePics',img('assets/CoffeeMug/primary-lattice','原单层')+img('before-guard/assets/CoffeeMug/primary-macro','修正前的 Macrofacet')+img('assets/CoffeeMug/primary-macro','修正后的 Macrofacet'));
+    put('coffeeNote','相对原单层，Macrofacet 的透射率 RMS 差异由 '+pp(data.legacy.primary.macro.rms,3)+' 降至 '+pp(m.primary.macro.rms,3)+'。512 spp 图中透射率差异超过 30 个百分点的像素由 '+data.legacy.outliers[0]+' 个降至 '+data.legacy.outliers[1]+' 个。');
+  }
+  table('coffeeTable',['像素','体素角点最小 μ/σ','旧切线最小值','原估计 T','仅 6σ 检查 T','再限幅 T','细分 64 次 T'],
+        data.coffee.map(x=>[x.x+', '+x.y,num(x.node_min),num(x.linear_min),num(x.T,5),num(x.T1,5),num(x.Tbounded,5),num(x.T64,5)]));
+}
+function shadows(){
+  if(!data.shadow.length){$('light').hidden=true;return;}
+  const rows=data.shadow.filter(r=>r.theta===+val('theta')).sort((a,b)=>a.q-b.q);
+  const a=val('renewalMethod'),b=val('localMethod');
+  plot('angPlot',rows,'q',[['renewal_plus','Renewal+ 参考'],[a,names[a]],['local','局部参考'],[b,names[b]]],
+       '前层到背板的距离 d / ℓ　（对数间隔）',.70,1.);
+  const error=(k,ref)=>Math.max(...rows.map(r=>Math.abs(r[k]-r[ref])));
+  cards('angRead',[['两种渲染结果最大差异',num(error(a,b),5)],['Lattice 对 Renewal+ 最大绝对误差',num(error(a,'renewal_plus'),5)],['Macrofacet 对局部模型最大绝对误差',num(error(b,'local'),5)]]);
+  table('angTable',['d / ℓ','Renewal+ 参考',names[a]+' ± 1 SE','局部参考',names[b]+' ± 1 SE','两种渲染结果之差'],
+    rows.map(r=>[r.q,num(r.renewal_plus,5),num(r[a],5)+' ± '+num(r[a+'_se'],5),num(r.local,5),num(r[b],5)+' ± '+num(r[b+'_se'],5),num(r[a]-r[b],5)]));
+  put('renewalNote','每个角度和间距使用 '+rows[0].gpu_samples.toLocaleString()+' 条 GPU 路径。CPU 用 '+rows[0].repeats+' 批独立打乱的 Sobol 序列，共 '+rows[0].samples.toLocaleString()+' 个样本。各项误差包含采样噪声。');
+  table('shadowTime',['d / ℓ','θ',...keys.map(k=>names[k])],data.shadow.filter(r=>r.lattice_ms).map(r=>[r.q,r.theta+'°',...keys.map(k=>num(r[k+'_ms'],3))]));
+  table('renewalCheckTable',['Δ / ℓ','格点相位','条件均值最大绝对差','条件协方差最大绝对差'],
+    data.renewal_checks.map(r=>[r.step,r.phase,num(r.mean_max,7),num(r.covariance_max,7)]));
+}
+function assets(){
+  let s=val('scene'), stage=val('assetStage');
+  if(!data.assets[s])return;
+  let row=data.assets[s][stage],opts=Object.keys(row).filter(m=>m!=='lattice');
+  choices('assetMethod',opts,val('assetMethod')||'macro-delta');
+  const k=val('assetMethod'), h=row.lattice;
+  put('assetPics',['lattice',k].map(m=>img('assets/'+s+'/'+stage+'-'+m,names[m]+'　'+h.width+' × '+h.height+' · '+h.spp+' spp')).join(''));
+  let primary=stage==='primary';
+  table('assetTable',['方法',primary?'平均 T':'平均亮度','均值变化 ± 1 SE',primary?'透射率 RMS':'亮度相对 RMS','未校正的 RMS'],
+    Object.keys(row).map(m=>{
+      const d=row[m];
+      return [names[m],primary?pct(d.mean,3):num(d.mean,5), m==='lattice'?'—':num(d.bias,6)+' ± '+num(d.bias_se,6),
+              m==='lattice'?'—':d.mse>2*d.mse_se?pct(primary?d.rms:d.rel_rms,3):'未分辨',m==='lattice'?'—':num(d.raw_rms,5)];
+    }));
+  put('assetNote',h.blocks+' 批次，每批 '+(h.spp/h.blocks)+' spp。原单层作为相对参照。未校正的 RMS 仍含采样噪声。'+(s==='CoffeeMug'?'此资产的 ℓ 为三维纹理，缓存回退到原单层。':''));
+  const tiles=data.patches.filter(r=>r.scene===s);
+  $('patches').hidden=!tiles.length;
+  if(!tiles.length)return;
+  put('patchPics',img('patches/'+s+'-location',s+' · 区域位置')+img('patches/'+s+'-lattice','原单层 · 透射率')+img('patches/'+s+'-macro','Macrofacet · 透射率'));
+  table('patchTable',['边长','左上角','选择时差值','独立测量差值 ± 1 SE','Lattice','Macrofacet','Macrofacet δ'],tiles.map(r=>[
+     r.size+' px',r.x+', '+r.y,pp(r.selection,2),num(r.validation*100,2)+' ± '+num(r.validation_se*100,2)+' 个百分点',...['lattice','macro','macro-delta'].map(k=>pct(r[k],2))]));
+}
+function probes(){
+  const rows=Object.values(data.probes);
+  $('probeBlock').hidden=!rows.length;
+  if(!rows.length)return;
+  table('probeTable',['资产','GPU 单层','CPU GP ± 1 SE','GPU Macrofacet','CPU 局部积分 ± 1 SE','加密探测点的变化'],rows.map(r=>[
+      r.scene,pct(r.lattice,3),pct(r.d1,3)+' ± '+pct(r.d1_se,3),pct(r.macro,3),pct(r.local,3)+' ± '+pct(r.local_se,3),pp(r.refinement,5)]));
+  table('entranceTable',['资产','平均入口空隙率','GP 全正或全负','GP 全正','局部积分','计入入口空隙率'],rows.map(r=>[r.scene,...['entry_positive','d1','positive','local','entry_local'].map(k=>pct(r[k],3))]));
+  const r=rows[0];
+  const {DragonGPIS:dragon,ChessSet:chess,Statue:statue}=data.probes;
+  if(dragon&&chess&&statue){
+    put('probeInterpretation','Dragon 和 ChessSet 的 CPU 跨点估计分别高出局部积分 '+num(100*(dragon.d1-dragon.local),2)+' 和 '+num(100*(chess.d1-chess.local),2)+' 个百分点。Statue 的差异主要受起点影响。若按真空入口计算，局部积分从 '+pct(statue.local,2)+' 降到 '+pct(statue.entry_local,2)+'，接近全程为正的 GP 估计 '+pct(statue.positive,2)+'。');
+  }
+  put('probeNote','每个区域 '+r.directions.toLocaleString()+' 条射线，每条射线使用 '+r.samples+' 个条件样本，按 '+r.repeats+' 次独立打乱估计标准误。加密列为同一实现上粗减细的空隙率，只衡量这两组探测点之间的差异。两种 CPU 估计均有离散化误差。');
+  const obj=data.probes[val('probeScene')],e=obj&&obj.example;
+  $('profileBlock').hidden=!e;
+  if(!e)return;
+  const samples=e.t.map((t,i)=>({t:num(t,3),z:e.z[i],survival:e.survival[i],local:e.local[i]}));
+  const valleys=e.minima.map(r=>'t = '+num(r.t,4)+' 时 μ/σ = '+num(r.z,3)+'，ℓ = '+num(r.ell,4)).join('。');
+  let correlation='';
+  if(e.minima.length>=2){
+    const [a,b]=e.minima, ell2=.5*(a.ell*a.ell+b.ell*b.ell);
+    const ratio=(b.t-a.t)/Math.sqrt(ell2),rho=Math.sqrt(a.ell*b.ell/ell2)*Math.exp(-.5*ratio*ratio);
+    correlation='前两个谷底的间距为两处 ℓ 均方根的 '+num(ratio,3)+' 倍。按一维非平稳核计算，场值相关系数为 '+num(rho,3)+'。';
+  }
+  put('rayNote','像素 ('+e.x+', '+e.y+')。'+valleys+'。'+correlation+'整条中心射线的 GP 与局部透射率为 '+pct(e.survival.at(-1),2)+' 和 '+pct(e.local.at(-1),2)+'。');
+  plot('meanPlot',samples,'t',[['z','μ / σ']],'距离 t',Math.floor(Math.min(...e.z)),Math.ceil(Math.max(...e.z)),true);
+  plot('survivePlot',samples,'t',[['survival','连续 GP 数值参考'],['local','局部积分']],'距离 t');
+}
+function bench(){
+  const stage=val('stage'),metric=val('stat'), scenes=Object.keys(data.bench).filter(s=>data.bench[s][stage]);
+  if(!scenes.length)return;
+  const fallback=(s,m)=>s==='CoffeeMug'&&(m==='fast'||m==='precise');
+  table('timeTable',['场景',...keys.map(k=>names[k])],scenes.map(s=>{
+    let z=data.bench[s][stage], ref=z.lattice;
+    return [s+' · '+ref.width+' × '+ref.height,...keys.map(m=>fallback(s,m)?'回退':metric==='ms'?num(z[m].median):num(z[m].speedup)+'×')];
+  }));
+  put('timeNote',stage==='primary'?'数值包含主射线的命中判定与输出。两种 Macrofacet 算法采样局部消光，双层格点近似原协方差，比较时需同时参考精度。':'完整路径的工作量随碰撞分布而改变。GPU 频率、内存压力和少数长路径会影响尾部耗时。');
+  let s=val('perfScene');
+  if(!scenes.includes(s))s=scenes[0];
+  const rows=data.bench[s][stage], p=stage==='primary';
+  table('methodTable',['方法','中位耗时 ms','四分位区间 ms','两轮中位数 ms','相对速度',p?'同种子命中分歧率':'线性亮度变化',p?'共同命中深度 MAE':'亮度变化标准误'],
+    keys.map(m=>{
+      const r=rows[m];
+      if(fallback(s,m))return [names[m],'回退','—','—','—','—','—'];
+      return [names[m],num(r.median),num(r.q25)+' – '+num(r.q75),num(r.forward)+' / '+num(r.reverse),num(r.speedup)+'×',
+              m==='lattice'?'—':p?pct(r.mask_diff,5):num(r.delta_y,6),
+              m==='lattice'?'—':p?r.depth_mae.toExponential(3):num(r.delta_se,6)];
+    }));
+  put('methodTable',$('methodTable').innerHTML+'<p class="hint">另取 '+rows.lattice.paired_samples+' 帧同种子图像核对。只有两种缓存与原单层直接复用同一组随机源。双层及 Macrofacet 的命中分歧受随机序列映射影响，不能直接解读为画面误差。</p>');
+}
+function scale(){
+  const L=+val('width'),rows=data.scale.filter(r=>r.length===L);
+  plot('scalePlot',rows,'ratio',[['d1','一维 GP'],['lattice','原单层'],['macro','Macrofacet 积分'],['corrected1','修正局部率 D = 1'],['d3','三维核限制到射线']],'相关长度比 R　（对数间隔）',0,.55);
+  table('scaleTable',['R','一维参考','原单层','双层格点','Macrofacet','修正 D = 1','三维参考','修正 D = 3'],
+        rows.map(r=>[r.ratio,...['d1','lattice','two','macro','corrected1','d3','corrected3'].map(k=>pct(r[k],3))]));
+  const ranks=data.width.rows.filter(r=>r.length===L&&r.ratio===16);
+  table('rankTable',['通道数','估计 T','三维参考 T','绝对误差','协方差最大绝对误差','协方差 RMSE'],
+        ranks.map(r=>[r.rank,pct(r.T,3),pct(r.reference,3),pp(r.abs_error,3),num(r.cov_max,6),num(r.cov_rmse,6)]));
+}
+function occlusion(){
+  const rows=data.occlusion.filter(r=>r.stage===val('anyStage'));
+  if(!data.occlusion.length){$('occlusion').hidden=true;return;}
+  table('anyTable',['场景','噪声求值','求最近根 ms','只判遮挡 ms','相对速度','输出不同的像素样本','最大绝对差'],
+        rows.map(r=>[r.scene,names[r.method],num(r.full,3),num(r.any,3),num(r.speedup,3)+'×',
+                     r.changed.toLocaleString()+' / '+r.compared.toLocaleString(),num(r.max_abs,7)]));
+  const all=data.occlusion,total=all.reduce((n,r)=>n+r.compared,0),changed=all.reduce((n,r)=>n+r.changed,0);
+  put('anyNote','合计 '+all.length+' 组配置，有 '+all.filter(r=>r.speedup<1).length+' 组耗时增加。共比较 '+total.toLocaleString()+' 个像素样本，输出不同的有 '+changed.toLocaleString()+' 个。通过 sdfShadowAnyHit 切换。顺序交错计时，数值为包含相机射线和阴影在内的 GPIS Pass 中位数。只有实际找到遮挡的阴影射线能提前结束。');
+}
+choices('scene',Object.keys(data.assets),'DragonGPIS');
+choices('perfScene',Object.keys(data.bench),'DragonGPIS');
+events('maskMode maskA maskB',mask);
+events('irisMode',iris);
+events('N a extra',stack);
+if(data.signed.cases){
+  const methods={legacy:'旧格式',zero:'零权重',same:'同号',opposite:'异号'};
+  table('signedTable',['VDB 设置','前层权重','后层权重','双点极限','Lattice','Macrofacet 积分'],
+      Object.entries(data.signed.cases).map(([m,r])=>[methods[m],r.a,r.b,pct(r.two_point_limit,3),pct(r.lattice,3),pct(r.macro,3)]));
+}else $('signed').hidden=true;
+events('theta renewalMethod localMethod',shadows);
+coffee();
+events('scene assetStage assetMethod',assets);
+events('probeScene',probes);
+events('stage stat perfScene',bench);
+events('anyStage',occlusion);
+events('width',scale);
+table('cacheTable',['相关长度','插值','场值 RMS 最大值','沿线导数 RMS 最大值','零均值符号分歧率最大值'],
+   data.cacheError.map(r=>[({constant:'常量',ramp:'线性增长',bend:'先增后减'})[r.profile],
+     r.subdivisions===1?'格点':'半步',num(r.value_rms_max,7),num(r.derivative_rms_max,7),pct(r.zero_mean_sign_max,5)]));
+$('single').onclick=()=>{$('N').value=1;stack()};
+$('extreme').onclick=()=>{
+  let worst=data.stack.slice().sort((a,b)=>Math.abs(b.lattice-b.macro)-Math.abs(a.lattice-a.macro))[0];
+  $('N').value=worst.n;$('a').value=worst.a;stack();
+};
+table('condTable',['d / ℓ','二值 T','条件积分 T','每样本方差比','成对差的标准误'],
+ data.conditional.map(r=>[r.q,pct(r.binary,4),pct(r.conditional,4),num(r.variance_ratio)+'×',num(r.paired_se,6)]));
+$('download').onclick=()=>{
+  const a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  a.href=url;a.download='correlated-layers.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+</script>
+</body>
+</html>

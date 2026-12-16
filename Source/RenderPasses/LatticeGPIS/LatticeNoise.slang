@@ -189,6 +189,9 @@ struct VaryingLatticeSample
 // compact birth support keep their prior samples.
 struct VaryingBirth
 {
+#ifdef GPIS_ADAPTIVE_NODES
+    float correctionNorm;
+#endif
     LatticeProfile profile;
     float2 gains;
     bool active;
@@ -261,6 +264,12 @@ VaryingBirth varyBirth(LatticeProfile profile, float spacing, float radiusInEll,
     else if (gram.z > 0.f)
         birth.gains.y = residual.y / gram.z;
     birth.active = any(birth.gains != 0.f);
+#ifdef GPIS_ADAPTIVE_NODES
+    // The conditioned coefficients are z + A^T gains. Bound the norm of
+    // the actual correction by the two observation row norms. This also
+    // covers a centered slope and nearly dependent constraints.
+    birth.correctionNorm = 1.0001f * dot(abs(birth.gains), sqrt(gram.xz));
+#endif
     return birth;
 }
 

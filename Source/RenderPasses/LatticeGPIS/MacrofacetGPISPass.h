@@ -40,6 +40,7 @@ private:
         uint32_t vdbStepsPerCell = 16;
         bool shaderballReference = false;
         bool tabulatedOctree = true;
+        uint32_t tabulatedOctreeLeafSize = 4;
         float tabulatedOctreeSigma = 3.f;
         bool sdfSunEnabled = false;
         float3 sdfSunDirection = float3(-.90f, .36f, .24f);
@@ -71,6 +72,7 @@ private:
             ar("vdbStepsPerCell", vdbStepsPerCell);
             ar("shaderballReference", shaderballReference);
             ar("tabulatedOctree", tabulatedOctree);
+            ar("tabulatedOctreeLeafSize", tabulatedOctreeLeafSize);
             ar("tabulatedOctreeSigma", tabulatedOctreeSigma);
             ar("sdfSunEnabled", sdfSunEnabled);
             ar("sdfSunDirection", sdfSunDirection);

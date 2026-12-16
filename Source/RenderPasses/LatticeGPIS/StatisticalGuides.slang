@@ -27,10 +27,10 @@ struct StatisticalRay
     }
 
     [mutating]
-    void integrate(UnifiedFieldSample p, float voxel, float width, float t, float roughness)
+    void integrate(UnifiedFieldSample p, float voxel, float width, float t, float roughness, float positiveFloor)
     {
         MacroSegment segment;
-        if (!macroSegment(p, view, voxel, width, segment)) return;
+        if (!macroSegment(p, view, voxel, width, positiveFloor, segment)) return;
         float3 m = segment.m;
         float u = segment.u, cdf = segment.cdf, area = segment.area, tau = segment.tau;
         float after = transmission * exp(-clamp(tau, 0.f, 80.f));
@@ -86,7 +86,9 @@ struct StatisticalRay
                 UnifiedFieldCell cell = loadUnifiedCell(grid);
                 float mid = .5f * (t + end);
                 float3 f = saturate(grid.p - float3(grid.cell) + mid*grid.indexDir);
-                integrate(cell.evaluate(f), grid.voxelWidth, end - t, span.x + mid, gField.objectColor[id].w);
+                float positiveFloor = macroCellFloor(cell);
+                if (positiveFloor <= 6.f)
+                    integrate(cell.evaluate(f), grid.voxelWidth, end - t, span.x + mid, gField.objectColor[id].w, positiveFloor);
                 t = end;
             }
             if (t >= limit) break;

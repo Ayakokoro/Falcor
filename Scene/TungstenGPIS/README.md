@@ -30,6 +30,22 @@ python -B Scene/TungstenGPIS/Validate.py
 
 输出位于 `build/TungstenGPIS`。PNG 使用 Filmic，NumPy 文件保留线性 RGBA。添加 `--primary` 可以查看首碰颜色，Alpha 是覆盖率。验证脚本检查首碰覆盖率、黑白棋子的颜色、蒸汽和两座雕像的命中情况。
 
+## 真实场景的固定上界对照
+
+与单层 Lattice 比较时默认使用 `tracking="fixed"` 的纯 Delta Tracking。运行 [CompareFixedDelta.py](CompareFixedDelta.py) 可同时获得首碰和完整光照结果。比较入口只运行这两种方法。日常渲染入口的默认设置保持不变。
+
+```powershell
+python -B Scene/TungstenGPIS/PrepareDragonScale.py
+python -B Scene/TungstenGPIS/CompareFixedDelta.py --cases DragonGPIS Dragon-s16 Dragon-s32 Dragon-s64 Statue ChessSet
+python -B Scene/TungstenGPIS/TestMacrofacet.py --fixed-only
+```
+
+从仓库根目录使用前述 Release Python 环境。只测单个原始场景可直接运行 `python -B Scene/TungstenGPIS/CompareFixedDelta.py --cases DragonGPIS`。结果在 `build/TungstenGPIS/fixed-delta/`，包括可切换视图的 `report.html`、`results.csv`、计时样本、线性分批结果和 PNG。用 `FixedDeltaReport.py --cases ...` 可从已有记录重新生成报告。每个后端独立运行，便于在有限显存内测试原始网格。
+
+三份 Dragon 变体只将标准差网格分别除以 16、32、64。生成脚本检查其余数据逐字节一致，已有文件先复核再复用。用 `--verify-only` 可单独核验。设体素宽度为 $h$，在均值异号的体素中心按 $\sigma/(h\|\nabla\mu\|)$ 估计法向一倍标准差对应的体素数。该量是局部线性化的扰动尺度。原始 Dragon 的均值梯度模长中位数接近 100，直接取 $\sigma/h$ 会高估位移。
+
+两边使用相同场景相机、GGX 材质、环境光、方向光、地面、1³ 叶节点和 3σ 八叉树。Delta 在正侧跳空，Lattice 使用双侧符号裁剪。Lattice 使用 $\Delta=0.5\ell_{\min}$、3ℓ 核支撑半径、6σ 跨节点跳跃，关闭体素内多步预测。首碰阶段关闭地面和方向光，返回首碰反照率与距离。完整光照开启俄罗斯轮盘赌。运行时只对预热后的 GPIS 通道计时。CSV 里 `fixed_div_lattice` 大于 1 表示 Lattice 较快。跨批次 MSE 去除了对角项，有限样本的估计值可能略小于零。两种模型都没有作为独立真值。
+
 ## 解析统计体渲染
 
 [MacrofacetGPISPass](../../Source/RenderPasses/LatticeGPIS/MacrofacetGPISPass.cpp) 是一个独立的 RenderPass，随 LatticeGPISPass 插件编译和注册。它读取同一份三线性 `.gpis` 以及场景相机和 HDR 环境。默认入口仍然使用 Lattice 求交。使用下面的命令切换到新 pass。
@@ -49,9 +65,10 @@ python -B Scene/DragonGPIS/RenderGPIS.py --renderer macrofacet --phase ggx --tra
 | `--phase ggx` | 从解析可见法线分布抽一个法线，复用原有 GGX 金属度与粗糙度 BSDF 估计直接光和后续散射。适合对照原材质或渲染含漫反射的 Statue。 |
 | `--tracking integral` | 默认。逐体素累加光学厚度，阴影用确定性透射率。 |
 | `--tracking delta` | 自由程用 Delta Tracking，太阳阴影用 Ratio Tracking。在 Mogwai 的 Tracking 菜单中也可以切换。 |
+| `--tracking fixed` | 纯 Delta Tracking。每个 4³ 体素砖块预计算一个与方向无关的消光上界。所有射线按候选位置的消光率接受，阴影返回二值可见性。支持标准差全程大于 1.001e−12 的三线性 .gpis 场。 |
 | `--max-bounces` | 默认最多 20 次路径延续。第 3 次起使用俄罗斯轮盘赌。设为 0 时只保留首段的直接光或未命中的背景。 |
 | `--direct-only`、`--primary` | 分别用于只看首碰直接光、只看首碰材质与覆盖率。 |
-| `--octree-sigma`、`--no-octree` | 默认用 3σ 八叉树跳过正侧远区。负侧内部仍可能衰减光线。关闭八叉树可检查该截断的影响。 |
+| `--octree-sigma`、`--octree-leaf-size`、`--no-octree` | Macrofacet 默认用 3σ、4³ 叶块跳过正侧远区，可用 `--octree-leaf-size 1` 细分至单体素。负侧内部仍可能衰减光线。关闭八叉树可检查截断的影响。 |
 
 输运采用 [Macrofacet Theory §4.2](https://arxiv.org/abs/2603.00280) 的局部独立性近似。方向消光由 [共享统计函数](../../Source/RenderPasses/LatticeGPIS/Macrofacet.slang) 计算，符号和量纲见下方统计引导章节。[体路径追踪器](../../Source/RenderPasses/LatticeGPIS/MacrofacetGPIS.cs.slang) 沿射线对每个相交体素做分段积分，在段内将标准化均值线性化，累积光学厚度至随机阈值 $-\log U$，反演得到散射位置。阴影射线向光源积分，权重为 $\exp(-\tau)$。每次散射后独立采样下一段自由程，不需要构造 GP 噪声格点或求三次多项式的根。
 
@@ -66,7 +83,7 @@ python -B Scene/TungstenGPIS/ValidateMacrofacet.py
 
 ### 比较积分和 Delta Tracking
 
-两个模式共享同一组 GPIS 参数、八叉树裁剪、体素内线性化、材质和散射逻辑。首次启用 Delta 时，GPU 从解码后的三线性网格[构建上界](../../Source/RenderPasses/LatticeGPIS/MacrofacetMajorants.cs.slang)。每块覆盖 $4^3$ 个体素，存一个 32 位浮点数，与最小八叉树叶块对齐。每个体素用角点的 $\mu/\sigma$ 范围、边差分以及最小 $\sigma,\ell$ 约束方向消光率。上界缓存在显存中，换相机、随机种子或切回积分时可以复用，重新载入资产时失效。
+两个模式共享同一组 GPIS 参数、八叉树裁剪、体素内线性化、材质和散射逻辑。首次启用 Delta 时，GPU 从解码后的三线性网格[构建上界](../../Source/RenderPasses/LatticeGPIS/MacrofacetMajorants.cs.slang)。每块固定覆盖 $4^3$ 个体素，存一个 32 位浮点数。使用单体素八叉树时，跟踪区间还会在下一个八叉树区域边界处截断。每个体素用角点的 $\mu/\sigma$ 范围、边差分以及最小 $\sigma,\ell$ 约束方向消光率。上界缓存在显存中，换相机、随机种子或切回积分时可以复用，重新载入资产时失效。
 
 [Delta 路径](../../Source/RenderPasses/LatticeGPIS/MacrofacetDelta.slang) 沿块上界 $M$ 采样泊松候选点。设候选所在体素的整段长度为 $d$，原积分器算出的光学厚度为 $\tau$。接受概率为 $p=\tau/(Md)$，阴影射线将透射率乘以 $1-p$。接受后将候选点在段内的相对位置 $u$ 换成局部光学厚度 $u\tau$，用原有逆函数还原位置，保留段内变化的首碰分布。没有候选点的块可直接跳过。振幅接近零、数值极端或上界乘体素宽度超过 4 的块回退到逐格积分。两条路径都保留原有 3σ 截断和局部独立性近似。
 
@@ -222,27 +239,161 @@ python -B Scene/TungstenGPIS/ValidatePairCache.py --scene ChessSet --width 320 -
 
 ## 稀疏八叉树
 
-四个场景默认启用 `tabulatedOctree`。每个物体使用独立的静态八叉树。首次启用时，GPU 从现有均值和振幅纹理读取每个 4 × 4 × 4 体素块的全部 5 × 5 × 5 个节点，包含共享边界。CPU 读取压缩后的符号分类，合并相同的叶节点并生成每 16 × 16 × 16 个体素的查询入口。切换视角和累积帧会复用树，改变带宽会重建树。已有 `.gpis` 文件无需重新烘焙。
+四个场景默认启用 `tabulatedOctree`。Lattice 的 `tabulatedOctreeLeafSize` 默认是 1，即最小叶节点覆盖一个三线性插值体素，设为 4 可恢复原来的 4³ 叶块。Macrofacet 的默认值仍为 4。两者都支持 1 和 4。每个物体独立建树，直接读取已有 `.gpis`，无需重新烘焙。这里的分辨率指原始参数网格中的体素数，与射线上的噪声格距 $\Delta$ 无关。
 
-默认 `tabulatedOctreeSigma=3`。只有块内所有节点都满足 μ > 3σ，或全部满足 μ < −3σ，才会跳过整块。σ 是该节点的局部标准差。这个条件保证插值均值在统计带外，但高斯扰动仍可能产生穿越。减小带宽会增加漏交风险。遇到未判定块或处于条件采样的影响范围时，求交器继续逐格处理。首碰、反弹和阴影射线都使用该逻辑，沿射线的格距、随机序列和三次 Hermite 求交保持原有设置。
+首次启用时，GPU 对每个 4³ 体素块的 5³ 个角点分类。CPU 每 8³ 个体素只读回一个 32 位字，合并同类节点并生成 16³ 的查询入口。单体素模式下，仅当块内角点的分类不一致时，再由 GPU 检查各体素的八个角点。2³ 子块内分类完全相同时可一次处理八个体素。两种精度的树均按需建立，各自只保留最近使用的带宽。切换视角、累积帧或切回同一带宽和精度时无需重建。
 
-八叉树只在内存中构建，磁盘上的 `.gpis` 保留原有的均值、标准差和相关长度网格。GPU 常驻两份 `uint32` 数组。每个物体独立建树，合用两份数组，按物体的入口偏移和三轴尺寸索引。
+Lattice 默认 `tabulatedOctreeSigma=3`。只有区域内所有角点都满足 μ > 3σ，或全部满足 μ < −3σ，才跳过整个区域。σ 是该角点的局部标准差。两个通道使用相同的非负三线性权重，故插值后的均值也在统计带外，但随机实现仍可能穿越零点。更小的叶块能跳过更多带外体素，也可能丢掉 4³ 模式保留的少量交点。
+
+相机、反弹和阴影射线共用同一棵符号树。带 Renewal+ 条件的射线先在起点体素用上一跳的未归一化梯度约束场值和出射方向导数，从下一体素起即可使用这棵树，无需等到 `birthEnd`。未判定区域的详细求交仍使用条件修正。树按先验均值和标准差分类，条件化可能改变带外区域的穿越概率，因此 ±3σ 裁剪可能漏交，不能保证条件透射率保持不变。
+
+每种精度的符号树使用两份 `uint32` 数组。不同物体共用这两份数组，按物体的入口偏移和三轴尺寸索引。可选的[跨体素统计上界](#八叉树节点统计上界与跨体素求交)直接复用这些入口。
 
 | 数组 | 每项含义 |
 |---|---|
-| `octreeNodes` | 0 表示需逐格求交，1 和 2 分别表示可跳过的正区和负区。值 ≥ 3 时，减 3 得到连续八个子节点的首地址。 |
-| `octreeEntries` | 每个 16³ 体素区域一个入口。低 5 位存所指节点边长的以 2 为底的对数，高 27 位存节点编码。最多再向下查两层到 4³ 体素块。 |
+| `octreeNodes` | 0 为未判定，1 和 2 分别为正区和负区。值 ≥ 3 时减 3 得到子节点首地址。大于 4³ 的节点有连续八个子节点。混合 4³ 块指向四个字，按 Morton 顺序每个体素存两位，一次读取可判断所选 2³ 子块及其内的单个体素。 |
+| `octreeEntries` | 每 16³ 个体素一个入口。低 5 位存节点边长的以 2 为底的对数，高 27 位存节点编码。向下最多两次读取到 4³ 块，遇到混合块再读一次。 |
 
-可以在 Mogwai 的 `Sparse octree` 和 `Octree band (sigma)` 控件中调整，也可以在命令行对照。
+可以在 Mogwai 的 `Sparse octree`、`Minimum leaf` 和 `Octree band (sigma)` 控件中调整，也可以在命令行对照。
 
 ```powershell
 python -B Scene/DragonGPIS/RenderGPIS.py --width 128 --samples 6 --no-octree --output build/TungstenGPIS/dragon-full.png
 python -B Scene/DragonGPIS/RenderGPIS.py --width 128 --samples 6 --octree-sigma 3 --output build/TungstenGPIS/dragon-tree.png
+python -B Scene/DragonGPIS/RenderGPIS.py --width 128 --samples 6 --octree-leaf-size 4 --output build/TungstenGPIS/dragon-brick.png
 python -B Scene/TungstenGPIS/ValidateOctree.py --width 128 --samples 6 --frames 9
 python -B Scene/TungstenGPIS/ValidateOctree.py --scene DragonGPIS --width 128 --samples 6 --frames 9 --lattice-mode 2
 ```
 
 `ValidateOctree.py` 在指定的格点模式内切换八叉树，对相同相机和随机种子逐帧比较命中遮罩、首碰距离、反照率和光照 RGB。它正序和反序各测一轮，报告 GPIS 通道的 GPU 耗时中位数，排除加载、建树、着色器编译和读回。结果在 `build/TungstenGPIS/octree/*.json`。双层报告同样带有 `-lattice1` 或 `-lattice2` 后缀。
+
+## 体素内自适应求交
+
+在 Mogwai 选择单层 Lattice 和 `Every voxel face`，用 `Adaptive intersection` 设置最大候选区间长度。命令行使用 `--adaptive-steps`，渲染通道属性是 `latticeAdaptiveSteps`。八叉树先决定哪些体素需要进入求交，随后才检查体素内部的完整格点区间。两项可独立开关。
+
+| 取值 | 求交策略 |
+|---|---|
+| 0（默认） | 沿用每个细段的三次 Hermite 求交。 |
+| 2 | 尝试跳过 $2\Delta$。利用实际 Box–Muller 系数幅度的保守上限 6.2 和预测残差的 1 范数估计余量。 |
+| 4 | 先尝试 $4\Delta$，使用预测残差标准差的 4.25 倍作为余量。有疑问时按从左到右的顺序细分到 $2\Delta$、$\Delta$。 |
+
+两种模式均保持 $\Delta=0.5\ell_{\min}$ 的默认噪声格距、随机种子、相位和起点条件。候选区间完全位于一个体素内，要求八角点相关长度相同且匹配物体记录的最小或最大值，振幅均为正。均值和振幅可以在体素内变化。对跨体素面、非恒定相关长度、起点条件影响范围及不足两个完整格距的区间，仍按细段求交。双层 Lattice 和格点插值缓存各自沿用原有逻辑。若整个物体的体素对角线短于两个格距，或一维相关长度剖面处处变化，就不会为该物体构建预测表。
+
+设 $W$ 为沿射线的单位振幅噪声，$z$ 为这条射线使用的格点系数。将候选区间左右端点的 $W,\Delta W'$ 写成 $Y=Az$，内部某格点的同一对量写成 $Bz$。由实际有限支撑卷积核及其导数[预计算](../../Source/RenderPasses/LatticeGPIS/AdaptiveLattice.cpp)
+
+$$
+P=BA^\mathsf{T}(AA^\mathsf{T})^{-1},\qquad R=B-PA.
+$$
+
+命中测试只用 $PY$ 估计内部格点，用 $R$ 给出安全余量。对每个细段检查其三次 Bézier 控制值 $F_i,\ F_i+\Delta F'_i/3,\ F_{i+1}-\Delta F'_{i+1}/3,\ F_{i+1}$。仅当[全部控制值在计入余量后仍同号](../../Source/RenderPasses/LatticeGPIS/AdaptiveLattice.slang)才跳过。其余区间复用已求出的真实端点并继续细分。最终交点、距离和法线始终由原来的细段求出。
+
+4 步模式带统计风险。理想独立高斯系数和精确算术下，固定候选的三个内部格点各有三个待检查量，单侧并集界 $9\Phi(-4.25)\approx9.62\times 10^{-5}$。此数值只描述固定候选的筛选，不能当成自适应整条射线或 3σ 裁剪的误差保证。2 步模式采用有界系数估计，浮点实现仍有舍入误差。
+
+```powershell
+python -B Scene/CoffeeMug/RenderGPIS.py --width 384 --samples 64 --octree-leaf-size 1 --adaptive-steps 4
+python -B Scene/TungstenGPIS/TestAdaptive.py
+python -B Scene/TungstenGPIS/ValidateAdaptive.py --scene CoffeeMug --width 384 --samples 16 --rounds 6 --frames 12
+python -B Scene/TungstenGPIS/ValidateAdaptive.py --scene CoffeeMug --width 384 --samples 16 --counts --save-mean
+python -B Scene/TungstenGPIS/ValidateAdaptive.py --scene CoffeeMug --width 192 --samples 8 --stages primary --modes brick uncut four --rounds 0 --output build/TungstenGPIS/adaptive/uncut
+```
+
+`TestAdaptive.py` 在临时合成场上检查正负两侧、边界残块、两物体、变振幅、切换带宽、格点缓存和双层模式回退，不依赖场景资产。`ValidateAdaptive.py` 用相同种子逐样本比较首碰法线、距离和完整光照。参考 `fine` 为 1³ 固定步长，`brick` 为 4³ 固定步长，`uncut` 关闭统计八叉树，`two` 和 `four` 在 1³ 上启用自适应。正反交替测量预热后的 GPIS GPU 时间，排除场景导入、建树、编译和图像读回。
+
+加 `--counts` 会单独启用 `GPIS.traversalStats` 输出，四个通道分别记录细查的体素数、`sampleProfile` 卷积求值次数、成功跳过的 2 步区间数和 4 步区间数，包含反弹和阴影。此时不计时。结果默认写入 `build/TungstenGPIS/adaptive/<场景>.json` 和 `<场景>-counts.json`。加入 `--save-mean` 会额外保存逐像素平均 RGBA 或四通道工作量的 NumPy 文件。
+
+## 八叉树节点统计上界与跨体素求交
+
+在 Mogwai 选单层 Lattice、`Every voxel face` 和 `Sparse octree`，勾选 `Cross-voxel node jumps`。`Node margin (sigma)` 对应属性 `latticeNodeSigma` 和命令行 `--node-sigma`。默认 0 关闭，勾选后从 6 开始。对静态三线性 `.gpis`，可与体素内的 `--adaptive-steps` 合用。动态统一 GPIS clipmap 通过 `fieldBandSigma` 开启符号树，同样支持节点跳跃。双层 Lattice、格点插值缓存、原始密度先插值再解码和 Macrofacet 沿用各自的求交逻辑。
+
+- `--octree-sigma 3` 按 $\mu\pm3\sigma$ 静态分类，适用于所有随机实现共用的八叉树。
+- `--node-sigma 6` 依据本条射线已经采到的场值，给**场的增量**留出 6 倍标准差的余量。余量越大，跳跃越保守。该选项不会扩大 3σ 壳，也不会改变噪声格距、相位或随机数。
+
+### 存储和构建
+
+[TabulatedGPIS](../../Source/RenderPasses/LatticeGPIS/TabulatedGPIS.cpp) 复用原树的 `octreeEntries` 索引。每个 $16^3$ 入口有一个 [20 字节记录](../../Source/RenderPasses/LatticeGPIS/OctreeBounds.slang) 和一个 4 字节的子节点偏移。未判定或混合入口额外保存八个 $8^3$ 子记录，顺序为 $x+2y+4z$。更细的叶节点沿用包含它的上界，符号仍可细分到 $1^3$。已分类入口只保留父记录。若入口数为 $N$，其中 $A$ 个入口细分，额外显存为 $24N+160A$ 字节。
+
+[GPU 构建程序](../../Source/RenderPasses/LatticeGPIS/BuildOctreeBounds.cs.slang) 对每个 $8^3$ 区域读取 $9^3$ 个角点，包括边界。对 $q\in\{\mu,\sigma,\ell\}$，令 $L_q$ 为三个轴向最大绝对边差分组成的向量的二范数除以体素宽度。三线性插值的每个偏导是该方向四条边差分的凸组合，故对单位射线 $|q'|\le L_q$。记录的五个量为 $\mu_{\min},\mu_{\max},\sigma_{\max},L_\mu,\sqrt M$。父节点对各子节点的下界取最小，对上界取最大。
+
+静态场在首次启用时构建。更改场、八叉树带宽、噪声格距或核支撑半径时更新对应缓存。两种叶块精度各自缓存。调整节点余量、移动相机、换种子或切换累积帧均可复用。关闭节点跳跃后，已分配的缓存保留到相应树失效或释放。
+
+[动态 clipmap](../../Source/RenderPasses/LatticeGPIS/MeshClipmap.cpp) 在每一级的世界对齐 $8^3$ 节点存五个相同的量，每个节点覆盖原八叉树的八个 $4^3$ 查询块。边缘按真实活动窗口截断，使用环形缓存地址及求交器的 `clipTransitionNode` 父层插值。设每轴采样点数为 $r$、层数为 $L$，缓存占 $20L(1+(r-1)/8)^3$ 字节，含覆盖未对齐窗口的额外一行。启动预览有独立缓存。只有已发布层可以参与跳跃。窗口变化会重新归约受影响的层和依赖其边界的细层，参数未变的静止帧复用已有记录。格距或核支撑变化时所有层的记录失效。GPU 归约在发布时执行，原来的 CPU 分帧烘焙预算只控制采点。动态跳跃限制在本级 $8^3$ 节点内，LOD 过渡处保留逐格推进。
+
+### 非平稳离散核的导数上界
+
+沿射线写 $G(t)=w(t)^\top z$，$z$ 为单位高斯系数向量，$w_i=\sigma W_i$。用 [varyingWeight](../../Source/RenderPasses/LatticeGPIS/LatticeNoise.slang) 中带平滑截断窗 $H$ 的权重，$W_i=(2/\pi)^{1/4}\sqrt{\Delta/\ell}\exp(-x_i^2)H(x_i)$，$x_i=(t-t_i)/\ell$，$t_i$ 为带相位的格点。对固定的格距 $\Delta$，
+
+$$
+w_i'=\sigma' W_i+\frac{\sigma}{\ell}
+\left[W_{i,x}+\ell'\left(-\tfrac12 W_i-x_iW_{i,x}\right)\right],
+\quad
+\|w'\|_2\le \sqrt M=L_\sigma A_0+
+\frac{\sigma_{\max}}{\ell_{\min}}(A_1+L_\ell A_2).
+$$
+
+这里 $A_0,A_1,A_2$ 依次约束 $W,W_x,-W/2-xW_x$ 的二范数。设 $s=\Delta/\ell_{\min}$，核支撑半径为 $R$ 倍相关长度，$\tau=\min(0.5,R/2)$。每个非负单峰函数的格点和乘以格距至多为积分加格距乘峰值。对无窗项的平方按单峰区间累加，再对窗导数的两个宽度为 $\tau$ 的区间使用 $|H'|\le 1.5/\tau$，可取
+
+$$
+E=0.894\,\frac{1.5}{\tau}\exp[-(R-\tau)^2]\sqrt{2(\tau+s)},\qquad
+A_0=\sqrt{1+0.799s},\quad
+A_1=\sqrt{1+1.175s}+E,\quad
+A_2=\sqrt{0.5+0.725s}+RE .
+$$
+
+因此三维变化的 $\sigma$ 和 $\ell$ 均参与上界，节点内无需假设平稳。$\sqrt M$ 的单位为场值除以世界空间距离，$M$ 约束未加条件的噪声沿线导数方差。
+
+### 从当前场值决定跳跃
+
+静态场的[跨体素测试](../../Source/RenderPasses/LatticeGPIS/AdaptiveNodes.slang) 先检查包含起点的 $16^3$ 节点。若候选距离小于四个体素宽，再尝试对应 $8^3$ 子节点，保留可走得更远的结果。每次测试都受对应节点出口约束。设起点的实际场值为 $v$、均值为 $\mu_0$，取
+
+$$
+a=\begin{cases}
+\mu_0-\mu_{\min}, & v>0,\\
+\mu_{\max}-\mu_0, & v<0.
+\end{cases}
+\qquad
+B(d)=d+\tfrac13\min(d,h_{\max}).
+$$
+
+$h_{\max}$ 是一个原始细段的长度上界，取格距与体素对角线中较小者并留浮点余量。三次 Hermite 段的 Bézier 控制值来自端点值以及端点值加减段长乘导数的三分之一。三线性均值沿直线限制后，其控制值是角点均值的凸组合。故均值向零点的最大变化可用 $\min(a,L_\mu B(d))$ 约束。对噪声，端点权重差的二范数至多为 $\sqrt M d$，控制柄再贡献至多 $\sqrt M\min(d,h_{\max})/3$。
+
+令 $k$ 为节点余量。Renewal+ 起点条件使系数变为 $z+\delta z$。在其影响范围内，以 $c=\sum_j|\alpha_j|\|r_j\|_2$ 约束 $\|\delta z\|_2$，其中 $r_j$ 是起点场值和方向导数的观测行，$\alpha_j$ 是已求出的修正系数。其余位置取 $c=0$。求解满足下式的距离 $d$，并保留数值余量。
+
+$$
+|v|>\min(a,L_\mu B(d))+(k+c)\sqrt M\, B(d).
+$$
+
+测试成功时，落点向前一侧对齐到原始 DDA 体素面，并在可能命中的区域前保留一个完整体素，由原求交器生成下一段共享的端点值和导数。没有足够距离时继续原细段求交。全程使用同一条射线的系数，跨过的体素不会被合成一段三次多项式。
+
+**误差范围**　对预先固定的起点和单个控制值，理想独立高斯系数下，未加条件的增量超过双侧 $k$ 倍标准差的概率至多为 $2\Phi(-k)$。实际区间依据已观测的场值自适应选择，沿途还会测试多个控制值、多个节点。这个尾概率不能直接作为整条射线的漏交上界。原有 ±3σ 裁剪本身的误差也不在此比较内。
+
+### 运行和复核
+
+```powershell
+python -B Scene/DragonGPIS/RenderGPIS.py --width 384 --samples 16 --node-sigma 6
+python -B Scene/TungstenGPIS/TestOctreeBounds.py
+python -B Scene/TungstenGPIS/TestAdaptive.py
+python -B Scene/MountainCloud/TestClipmapBounds.py
+python -B Scene/TungstenGPIS/ValidateAdaptive.py --scene DragonGPIS --width 384 --samples 16 --modes nodes --node-sigma 6 --frames 8 --rounds 4 --save-mean --output build/TungstenGPIS/adaptive/nodes
+python -B Scene/TungstenGPIS/ValidateAdaptive.py --scene DragonGPIS --width 384 --samples 16 --modes nodes --node-sigma 6 --counts --save-mean --output build/TungstenGPIS/adaptive/nodes
+```
+
+`fine` 与 `nodes` 共用 $1^3$ 叶节点和 ±3σ 带宽。`nodes4` 额外开启体素内四步测试。`--counts` 下，`GPIS.nodeStats` 的四个分量依次为节点测试次数、成功跳跃次数、跨过的轴向平面总数和条件影响范围内的跳跃次数。多轴同时过面时分别计数。`node_setup_sync_ms` 测量首次启用节点的同步墙钟时间，含属性更新、构建程序准备、缓冲区构建和一次颜色读回。常规计时在预热后独立测量 GPIS 通道，不含统计输出。
+
+`TestClipmapBounds.py` 使用随仓库提供的 Ridge 和 CloudBand 资产。该测试选取较长的相关长度，检查移动窗口、预览、回到原视角、随机相位及原始密度模式的回退。已有日出资产时，可用 `python -B Scene/MountainCloud/RenderSunrise.py --band 3 --node-sigma 6 --linear` 测试日出场景。
+
+### 节点余量 6 的实测结果
+
+在 RTX 4060 Laptop GPU 上用 D3D12 Release 测量完整光照。下表两列时间均为 1 spp 的 GPIS 通道中位数。每种模式预热后交错测量 32 帧。ChessSet 的首轮波动较大，表中列出每种模式 200 帧的复测。卷积次数包含相机、反弹和阴影射线，按全图像素和样本数平均。
+
+| 场景 | 图像尺寸 | 逐格 ms | 节点跳跃 ms | 卷积次数变化 | 额外显存 MiB |
+|---|---|---:|---:|---:|---:|
+| DragonGPIS | 384 × 192 | 395.75 | 105.04 | 429.54 → 94.75 | 17.12 |
+| Statue | 256 × 128 | 31.96 | 14.39 | 191.22 → 65.30 | 5.71 |
+| ChessSet | 320 × 160 | 34.38 | 39.36 | 101.62 → 71.09 | 0.44 |
+| CoffeeMug | 192 × 256 | 15.77 | 15.35 | 32.55 → 32.55 | 0.13 |
+
+四场景分别用 16、8、10、8 spp 比较。首碰和完整光照各 2,347,008 组配对样本，命中、深度、法线和线性 RGB 均未观察到变化。单独对 Dragon 用 256 × 128、16 spp 扫描节点余量，降至 2 时出现 4 次漏交，降至 1 时出现 323 次。这里固定了原树的 3σ 裁剪，所有比较仅反映新增跳跃的影响。
+
+建议先比较逐格耗时和节点跳跃耗时。ChessSet 的卷积减少了约 30%，但耗时增加了约 14%。CoffeeMug 约 177 万次节点测试只触发了 26 次跳跃，单独使用体素内 `--adaptive-steps 4` 的耗时为 12.45 ms。这两种情况都适合保留默认关闭设置。
 
 ## 从已有 GPIS 生成和验证粗层
 

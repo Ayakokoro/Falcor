@@ -1,0 +1,11 @@
+# The sensor spans 512 x 256 world units, with < 0.13 cell lateral
+# displacement through the entire block even at the image boundary.
+camera = Camera()
+camera.position = float3(0., 0., 1048576.)
+camera.target = float3(0., 0., 0.)
+camera.up = float3(0., 1., 0.)
+camera.frameWidth = 36.
+camera.frameHeight = 18.
+camera.aspectRatio = 2.
+camera.focalLength = 73728.
+sceneBuilder.addCamera(camera)

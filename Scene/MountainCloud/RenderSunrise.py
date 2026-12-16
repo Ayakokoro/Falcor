@@ -14,7 +14,7 @@ CLOUD = ASSETS / "SunriseClouds.vdb"
 
 def sunrise_graph(mesh=MESH, cloud=CLOUD, resolution=129, levels=3, budget=2.0, extinction=13.0, graph=None,
                   random_phase=False, reference=False, seed=20261024, coarse_pt=False, density_first=False, band=3.0,
-                  refine_roots=False, opacity_only=False, denoise="off", denoise_options=None):
+                  refine_roots=False, opacity_only=False, denoise="off", denoise_options=None, node_sigma=0.0):
     make_graph = run_path(str(ROOT / "scripts/LatticeGPIS.py"))["render_graph_LatticeGPIS"]
     settings = dict(
         denoise=denoise, denoise_options=denoise_options,
@@ -43,7 +43,7 @@ def sunrise_graph(mesh=MESH, cloud=CLOUD, resolution=129, levels=3, budget=2.0, 
         if refine_roots:
             settings["refineDensityRoots"] = True
     return make_graph(
-        graph=graph, **settings, kernelMode="spatial", randomLatticePhase=random_phase,
+        graph=graph, **settings, kernelMode="spatial", randomLatticePhase=random_phase, latticeNodeSigma=node_sigma,
         clipmapLevels=levels, clipmapUpdateBudgetMs=budget, fieldBlendWidth=0.035, fieldBandSigma=0.0 if density_first else band,
         correlationLength=0.04, cloudEnabled=extinction > 0, cloudAmplitude=0.085, cloudCorrelationLength=0.052,
         useRussianRoulette=True, sdfSunEnabled=True, sunriseSky=True,
@@ -86,12 +86,17 @@ def render():
     modes.add_argument("--density-first", action="store_true", help="Interpolate density before decoding GPIS parameters.")
     parser.add_argument("--refine-roots", action="store_true", help="With --density-first, check and refine inconsistent cubic roots.")
     parser.add_argument("--band", type=float, default=3.0, help="GPIS octree band. Use zero for matched interpolation tests.")
+    parser.add_argument("--node-sigma", type=float, default=0., help="Cross-cell GPIS increment margin. Try 6, or 0 to disable.")
     modes.add_argument("--random-phase", action="store_true", help="Shift the 1D GPIS lattice once per ray flight.")
     parser.add_argument("--seed", type=int, default=20261024)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--half", action="store_true", help="Save the first half's linear average for paired error estimates.")
     parser.add_argument("--linear", action="store_true", help="Also save linear RGB as a NumPy array.")
     args = parser.parse_args()
+    if not 0 <= args.node_sigma < float("inf"):
+        parser.error("--node-sigma must be finite and nonnegative.")
+    if args.node_sigma and (args.reference or args.coarse_pt or args.density_first or args.band <= 0):
+        parser.error("--node-sigma needs the GPIS clipmap with a positive --band and precomputed GP parameters.")
     if args.denoise != "off" and (args.reference or args.coarse_pt):
         parser.error("--denoise requires the GPIS renderer. The path tracer has no GPIS guide outputs.")
     if args.refine_roots and not args.density_first:
@@ -104,6 +109,8 @@ def render():
             name = "coarse-pt" if args.coarse_pt else "density-first"
         if args.refine_roots:
             name += "-refined"
+        if args.node_sigma:
+            name += f"-node{args.node_sigma:g}"
         if args.denoise != "off":
             name += f"-denoise-{args.denoise}"
         args.output = ASSETS / (name + ".png")
@@ -117,7 +124,7 @@ def render():
                           graph=app.create_render_graph("Sunrise"), random_phase=args.random_phase,
                           reference=args.reference, seed=args.seed, coarse_pt=args.coarse_pt,
                           density_first=args.density_first, band=args.band, refine_roots=args.refine_roots,
-                          denoise=args.denoise)
+                          denoise=args.denoise, node_sigma=args.node_sigma)
     hdr_output = "Accumulate.output" if args.denoise == "off" else "Denoise.output"
     graph.mark_output(hdr_output)
     if args.denoise != "off" and (args.linear or args.half):

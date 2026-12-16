@@ -67,6 +67,7 @@
 /Scene/WeatheredStatue/Statue_1.png
 !/Scene/TungstenGPIS/
 !/Scene/ShaderballGPIS/
+!/Scene/CorrelatedLayers/
 # Regenerate the large, local grid payloads with Scene/TungstenGPIS/Bake.py.
 /Scene/ChessSet/ChessSet.gpis
 /Scene/CoffeeMug/CoffeeMug.gpis

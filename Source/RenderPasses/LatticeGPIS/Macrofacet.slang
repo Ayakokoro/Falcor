@@ -28,6 +28,17 @@ float2 statTailMoments(float e)
     return float2(first, first*r2*r3);
 }
 
+// Share the same inverse Mills ratio between the bound builder and the
+// pointwise tracker. Avoid underflow of both densities deep inside a solid.
+float statHazard(float q)
+{
+    if (q >= -4.f) return statPdf(q) / statCdf(q);
+    float r = 0.f;
+    [unroll] for (int j = 8; j >= 1; --j) r = float(j) / (r - q);
+    return r - q;
+}
+
+#ifndef MACRO_RATES_ONLY
 // D(h) = integral r^3 p_gradient(r h) dr, r >= 0, in units of the
 // local gradient standard deviation. D/(4 A) is the ideal conductor
 // directional response. Callers apply Fresnel and visibility separately.
@@ -81,14 +92,14 @@ struct MacroSegment
 #if GPIS_SIGNED_PHASE
     float4 phase;
 #endif
-    float z, u, dz, cdf, area, tau;
+    float z, u, dz, cdf, area, tau, logCdfPerTau;
 
     // Invert the same piecewise optical depth used for shadow transmission.
     float eventFraction(float target)
     {
         if (abs(dz) <= .02f) return saturate(target / tau);
         float left = z + .5f*dz;
-        float goal = statLogCdf(left) - target * (u / area);
+        float goal = statLogCdf(left) - target * logCdfPerTau;
         float lo = 0.f, hi = 1.f;
         [loop] for (int i = 0; i < 12; ++i)
         {
@@ -100,9 +111,23 @@ struct MacroSegment
     }
 };
 
-bool macroSegment(UnifiedFieldSample p, float3 view, float voxel, float width, out MacroSegment s)
+#if GPIS_TABULATED
+// Trilinear weights are nonnegative. For positive means the entire
+// cell satisfies mu/max(sigma,eps) >= min(mu)/max(max(sigma),eps).
+// Use the bound for culling and to limit extrapolation near vacuum.
+float macroCellFloor(UnifiedFieldCell cell)
+{
+    float4 lo, hi;
+    cell.channelRange(lo, hi);
+    float lower = max(0.f, lo.x) / max(hi.y, 1.e-12f);
+    return hi.y > lo.y || lower > 6.f ? lower : 0.f;
+}
+#endif
+
+bool macroSegment(UnifiedFieldSample p, float3 view, float voxel, float width, float positiveFloor, out MacroSegment s)
 {
     s = {};
+    if (positiveFloor > 6.f) return false;
     // Locally stationary isotropic kernel. Condition on F=0, retaining
     // the amplitude derivative. m is in units s = sigma / ell, so
     // chi = phi(z)/Phi(z) * E[(v.G)+] / ell for G ~ N(m,I).
@@ -126,6 +151,7 @@ bool macroSegment(UnifiedFieldSample p, float3 view, float voxel, float width, o
 #else
     float u = dot(m, view);
 #endif
+    float hazardSlope = u;
 #ifdef MACRO_VDB
     // mu/sigma has a pole next to vacuum. A linear extrapolation from a
     // cell midpoint can invent a zero there. Integrate the local hazard
@@ -133,6 +159,14 @@ bool macroSegment(UnifiedFieldSample p, float3 view, float voxel, float width, o
     float dz = 0.f;
 #else
     float dz = u * (width / ell);
+    // A midpoint tangent of mu/sigma can cross zero as sigma tends to
+    // zero. Limit its slope about the midpoint to the conservative cell
+    // bound. The projected area and normal distribution still use u.
+    if (positiveFloor > 0.f && z - .5f * abs(dz) < positiveFloor)
+    {
+        dz = sign(dz) * (2.f * max(0.f, z - positiveFloor));
+        hazardSlope = dz * (ell / max(width, 1.e-30f));
+    }
 #endif
     if (u < -5.f || z - .5f * abs(dz) > 6.f) return false;
     // Integrate the hazard over the locally linear z(t). Midpoint
@@ -141,13 +175,14 @@ bool macroSegment(UnifiedFieldSample p, float3 view, float voxel, float width, o
     float area = u < -2.5f ? statTailMoments(u).x : u*cdf + statPdf(u);
     float tau;
     if (abs(dz) > .02f)
-        tau = (area / u) * (statLogCdf(z + .5f*dz) - statLogCdf(z - .5f*dz));
+        tau = (area / hazardSlope) * (statLogCdf(z + .5f*dz) - statLogCdf(z - .5f*dz));
     else
         tau = (width / ell) * area * (z < -5.f ? -z - rcp(z) : statPdf(z) / statCdf(z));
     s.m = m;
     s.z = z;
     s.u = u;
     s.dz = dz;
+    s.logCdfPerTau = hazardSlope / area;
     s.cdf = cdf;
     s.area = area;
 #if GPIS_SIGNED_PHASE
@@ -168,3 +203,4 @@ float2 statSpan(int id, float3 origin, float3 dir, float limit)
     return span;
 }
 #endif
+#endif // MACRO_RATES_ONLY

@@ -237,6 +237,10 @@ bool sunVisible(float3 hit, float3 gradient, uint flightSeed, UnifiedPath path, 
 #if GPIS_BAKED_MATERIAL
     SdfMaterialHit ignoredMaterial;
 #endif
+#ifdef GPIS_SHADOW_ANY_HIT
+    path.anyHit = true;
+#endif
+    // Sample a fresh segment given only the hit and its unnormalized gradient.
     return !unifiedGPISIntersect(hit, toLight, span.x, span.y, latticeHash(flightSeed ^ 0x94d049bbu),
                                 spacing, CB.gKernelRadiusInEll, CB.gFieldBandSigma, conditioned, gradient, path,
                                 distance, ignoredGradient, cloudWeight
@@ -250,11 +254,8 @@ bool sunVisible(float3 hit, float3 gradient, uint flightSeed, UnifiedPath path, 
 #if GPIS_UNIFIED_FIELD && GPIS_VISUALIZE_CLIPMAP
 #include "ClipmapVoxelView.slang"
 #else
-[numthreads(kGPISGroupWidth, kGPISGroupWidth, 1)]
-void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+void tracePixel(uint2 pixel, uint groupIndex)
 {
-    uint2 pixel = threadID.xy;
-    if (any(pixel >= CB.gFrameDim)) return;
 #ifdef GPIS_VISIBILITY_PAIR
     gVisibilityPair[pixel] = 0.f;
     gCosinePair[pixel] = 0.f;
@@ -585,5 +586,25 @@ void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 #endif
     }
     gOutput[pixel] = float4(radiance, 1.f);
+}
+
+[numthreads(kGPISGroupWidth, kGPISGroupWidth, 1)]
+void main(uint3 threadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    uint2 pixel = threadID.xy;
+    if (any(pixel >= CB.gFrameDim)) return;
+#ifdef GPIS_TRAVERSAL_STATS
+    traversalWork = 0u;
+#endif
+#ifdef GPIS_NODE_STATS
+    nodeWork = 0u;
+#endif
+    tracePixel(pixel, groupIndex);
+#ifdef GPIS_NODE_STATS
+    gNodeStats[pixel] = nodeWork;
+#endif
+#ifdef GPIS_TRAVERSAL_STATS
+    gTraversalStats[pixel] = traversalWork;
+#endif
 }
 #endif

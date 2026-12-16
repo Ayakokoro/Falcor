@@ -45,11 +45,14 @@ void MacrofacetGPISPass::applyOptions(Options options, bool reload)
     FALCOR_CHECK(options.sdfRoughness >= 0.f && options.sdfRoughness <= 1.f &&
                  options.sdfMetallic >= 0.f && options.sdfMetallic <= 1.f,
                  "Expected sdfRoughness and sdfMetallic in [0, 1].");
-    FALCOR_CHECK(options.tracking == "integral" || options.tracking == "delta", "Expected tracking 'integral' or 'delta'.");
+    FALCOR_CHECK(options.tracking == "integral" || options.tracking == "delta" || options.tracking == "fixed",
+                 "Expected tracking 'integral', 'delta' or 'fixed'.");
     FALCOR_CHECK(!vdb || options.tracking == "integral", "Delta tracking requires tabulated majorants. Use integral for VDB.");
     FALCOR_CHECK(options.vdbStepsPerCell >= 1 && options.vdbStepsPerCell <= 128, "Expected vdbStepsPerCell in [1, 128].");
     FALCOR_CHECK(std::isfinite(options.tabulatedOctreeSigma) && options.tabulatedOctreeSigma > 0.f,
                  "Octree band must be finite and positive.");
+    FALCOR_CHECK(options.tabulatedOctreeLeafSize == 1 || options.tabulatedOctreeLeafSize == 4,
+                 "tabulatedOctreeLeafSize must be 1 or 4.");
     FALCOR_CHECK(std::isfinite(length(options.sdfSunDirection)) && length(options.sdfSunDirection) > 1.e-6f,
                  "sdfSunDirection must be finite and nonzero.");
     FALCOR_CHECK(all(isfinite(options.sdfSunIrradiance)) && all(options.sdfSunIrradiance >= 0.f) &&
@@ -75,12 +78,14 @@ void MacrofacetGPISPass::applyOptions(Options options, bool reload)
         }
     }
     auto& field = replacement ? *replacement : *mpField;
-    if (options.tabulatedOctree && field.tabulated()) field.tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma);
+    if (options.tabulatedOctree && field.tabulated())
+        field.tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma, options.tabulatedOctreeLeafSize);
     // The bounds depend only on the decoded grids, not the camera or octree band.
-    if (options.tracking == "delta" && (replacement || !mpMajorants))
-        mpMajorants = field.tabulated()->buildMacroMajorants(mpDevice);
-    else if (replacement)
+    if (options.tracking != "integral" && (replacement || !mpMajorants || mOptions.tracking != options.tracking))
+        mpMajorants = field.tabulated()->buildMacroMajorants(mpDevice, options.tracking == "fixed");
+    else if (replacement || options.tracking == "integral")
         mpMajorants.reset();
+    if (mOptions.tracking != options.tracking) mpTrace.reset();
     if (replacement)
     {
         // VDB files can switch between scalar and signed local statistics.
@@ -142,7 +147,7 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
         return;
     }
     const bool useEnv = !mOptions.shaderballReference && mOptions.sdfUseSceneEnvMap && mpScene->getEnvMap();
-    const bool delta = mOptions.tracking == "delta";
+    const bool delta = mOptions.tracking != "integral";
     if (!mpTrace || mUseEnvMap != useEnv || mWriteCoverage != bool(coverage) || mWriteFirstHit != bool(firstHit) ||
         mWriteVisibilityPair != bool(visibilityPair) || delta != mDelta)
     {
@@ -155,6 +160,7 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
         if (!mpField->tabulated() && mpField->level(mpDevice, true)->hasSignedPhase())
             defines.add("GPIS_SIGNED_PHASE", "1");
         if (delta) defines.add("MACRO_DELTA", "1");
+        if (mOptions.tracking == "fixed") defines.add("MACRO_FIXED_DELTA", "1");
         if (mOptions.shaderballReference) defines.add("GPIS_SHADERBALL_REFERENCE", "1");
         mpTrace = ComputePass::create(mpDevice, "RenderPasses/LatticeGPIS/MacrofacetGPIS.cs.slang", "main", defines);
         mUseEnvMap = useEnv;
@@ -245,11 +251,11 @@ void MacrofacetGPISPass::renderUI(Gui::Widgets& w)
     if (fixedAlbedo) changed |= w.rgbColor("Fixed albedo", o.sdfFixedAlbedo);
     if (mpField->tabulated())
     {
-        static const Gui::DropdownList trackers = {{0, "Optical depth integral"}, {1, "Delta / ratio tracking"}};
-        uint32_t tracking = uint32_t(o.tracking == "delta");
+        static const Gui::DropdownList trackers = {{0, "Optical depth integral"}, {1, "Delta / ratio tracking"}, {2, "Pure delta (fixed 4x4x4)"}};
+        uint32_t tracking = o.tracking == "fixed" ? 2u : uint32_t(o.tracking == "delta");
         changed |= w.dropdown("Tracking", trackers, tracking);
-        o.tracking = tracking ? "delta" : "integral";
-        w.tooltip("Delta tracking for free flights and ratio tracking for sunlight. Uses cached 4x4x4 extinction bounds.");
+        o.tracking = tracking == 2 ? "fixed" : (tracking ? "delta" : "integral");
+        w.tooltip("Pure delta uses fixed 4x4x4 extinction bounds and pointwise rejection on all rays including shadows. Requires positive amplitudes.");
     }
     else changed |= w.var("VDB integration steps per cell", o.vdbStepsPerCell, 1u, 128u);
     changed |= w.var("Max bounces", o.maxBounces, 0u, 128u);
@@ -258,6 +264,8 @@ void MacrofacetGPISPass::renderUI(Gui::Widgets& w)
     if (mpField->tabulated()) changed |= w.checkbox("Sparse octree", o.tabulatedOctree);
     if (mpField->tabulated() && o.tabulatedOctree)
     {
+        static const Gui::DropdownList leaves = {{1, "1 x 1 x 1"}, {4, "4 x 4 x 4"}};
+        changed |= w.dropdown("Minimum leaf", leaves, o.tabulatedOctreeLeafSize);
         changed |= w.var("Octree band (sigma)", o.tabulatedOctreeSigma, 1.f, 32.f, .5f);
         w.tooltip("Changing the cutoff rebuilds the octree. Smaller values can discard more optical depth.");
     }

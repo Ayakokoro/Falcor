@@ -102,10 +102,15 @@ private:
         uint32_t latticeMode = 0; // Tabulated fields: 0 varying, 1 two-level, 2 gradient-matched two-level.
         float2 latticeBaseEll = float2(0.f); // Per object, zero selects the field's minimum length.
         uint32_t latticePairCapacity = 16; // Gaussian pairs per ray in the unified field shader.
+        uint32_t latticeKnotSubdivisions = 0; // 1 or 2 reuses noise jets across voxels, 0 evaluates every face.
+        uint32_t latticeAdaptiveSteps = 0; // Maximum number of whole fine intervals tested together (0, 2 or 4).
+        float latticeNodeSigma = 0.f; // Cross-cell increment margin in standard deviations. Zero disables node jumps.
+        bool sdfShadowAnyHit = false; // Stop at the first certified occlusion on a directional-light ray.
         float kernelRadiusInEll = 3.f;
         float fieldBlendWidth = 0.04f;
         float fieldBandSigma = 0.f;
         bool tabulatedOctree = true;
+        uint32_t tabulatedOctreeLeafSize = 1;
         float tabulatedOctreeSigma = 3.f;
         bool randomLatticePhase = false; // Shift the one-dimensional lattice once per spatial clipmap flight.
         bool densityFirst = false;
@@ -130,6 +135,11 @@ private:
         bool useRussianRoulette = false;
         uint32_t russianRouletteStartBounce = 3;
         uint32_t seed = 0;
+        bool usesTabulatedNodeBounds() const { return tabulatedOctree && latticeNodeSigma > 0.f && !latticeMode && !latticeKnotSubdivisions; }
+        bool usesClipNodeBounds() const
+        {
+            return latticeNodeSigma > 0.f && usesUnifiedField() && !usesFixedVolume() && !showsClipmapVoxels() && activeBandSigma() > 0.f;
+        }
         bool usesBakedMountain() const { return !mountainGPISFile.empty(); }
         bool usesBakedCloud() const { return !cloudLODFile.empty(); }
         bool usesFixedVolume() const { return usesBakedMountain() || usesBakedCloud(); }
@@ -170,9 +180,11 @@ private:
     float3 mStatEye = {}, mStatU = {}, mStatV = {}, mStatW = {};
     bool mUsingSceneEnvMap = false;
     ref<Buffer> mpStationaryWeights;
+    ref<Buffer> mpAdaptiveKernels;
     ref<Buffer> mpTransverseLookup, mpTransverseAxes;
     ref<Buffer> mpLocalLookup, mpLocalRates;
     uint32_t mLocalChannels = 0;
+    uint32_t mActiveKnotSubdivisions = 0;
     ref<Buffer> mpDensityMeanTable;
     float mStationarySpacingInEll = 0.f;
     int32_t mStationaryRadius = 0;

@@ -61,7 +61,8 @@ public:
     }
 
     template<typename T>
-    ref<Texture> readGrid(std::ifstream& input, const ObjectHeader& header, int channel)
+    ref<Texture> readGrid(std::ifstream& input, const ObjectHeader& header, int channel,
+                          float* maxEllSlope = nullptr, bool* mayHaveConstantEll = nullptr, bool* positiveSigma = nullptr)
     {
         const uint32_t* size = header.size[channel];
         const size_t slice = size_t(size[0]) * size[1];
@@ -74,6 +75,14 @@ public:
         context->submit();
 
         std::vector<T> samples(slab);
+        float previous = 0.f;
+        const int axes = int(size[0] > 1) + int(size[1] > 1) + int(size[2] > 1);
+        if (mayHaveConstantEll) *mayHaveConstantEll = axes != 1;
+        if (maxEllSlope && axes > 1)
+        {
+            *maxEllSlope = std::numeric_limits<float>::infinity();
+            maxEllSlope = nullptr;
+        }
         for (uint32_t z = 0; z < size[2]; z += kSlabDepth)
         {
             const uint32_t depth = std::min(kSlabDepth, size[2] - z);
@@ -97,6 +106,21 @@ public:
             };
             FALCOR_CHECK(std::all_of(samples.data(), samples.data() + count, valid),
                          "Invalid tabulated GPIS samples in grid {} at z={}.", channel, z);
+            if (positiveSigma && *positiveSigma)
+                *positiveSigma = std::all_of(samples.data(), samples.data() + count, [](T x) { return x > 1.001e-12f; });
+            if (maxEllSlope)
+            {
+                if (!z) previous = float(samples[0]);
+                for (size_t k = 0; k < count; ++k)
+                {
+                    float ell = float(samples[k]);
+                    // With one varying axis, every cell spans two adjacent
+                    // values. A strictly varying profile cannot use a plateau.
+                    if ((z || k) && ell == previous && mayHaveConstantEll) *mayHaveConstantEll = true;
+                    *maxEllSlope = std::max(*maxEllSlope, std::abs(ell - previous) / header.voxelWidth);
+                    previous = ell;
+                }
+            }
             upload(texture.get(), samples.data(), size, z, depth, sizeof(T));
         }
         return texture;
@@ -147,11 +171,17 @@ TabulatedGPIS::TabulatedGPIS(ref<Device> device, const std::filesystem::path& pa
         auto& h = object.header;
         readExact(input, &h, sizeof(h));
         validateObject(h, maxDim);
+        for (int c = 1; c <= 2; ++c)
+        {
+            const auto* size = h.size[c];
+            int axes = int(size[0] > 1) + int(size[1] > 1) + int(size[2] > 1);
+            mLinearProfiles &= axes <= 1;
+        }
         for (int a = 0; a < 3; ++a) object.validCells[a] = float(h.size[0][a] - 1);
         mMaxEll = std::max(mMaxEll, h.maxEll);
         object.mean = uploader.readGrid<uint16_t>(input, h, 0);
-        object.sigma = uploader.readGrid<float>(input, h, 1);
-        object.ell = uploader.readGrid<float>(input, h, 2);
+        object.sigma = uploader.readGrid<float>(input, h, 1, nullptr, nullptr, &mPositiveSigma);
+        object.ell = uploader.readGrid<float>(input, h, 2, &mMaxEllSlope, &object.mayHaveConstantEll);
     }
     if (input.peek() != std::char_traits<char>::eof())
     {
@@ -180,8 +210,9 @@ TabulatedGPIS::TabulatedGPIS(ref<Device> device, const std::filesystem::path& pa
     }
 }
 
-void TabulatedGPIS::validateLattice(float spacingInEll, float radiusInEll, bool twoLevel, float2 baseEll) const
+void TabulatedGPIS::validateLattice(float spacingInEll, float radiusInEll, bool twoLevel, float2 baseEll, uint32_t subdivisions) const
 {
+    FALCOR_CHECK(subdivisions == 1 || subdivisions == 2, "Invalid tabulated interpolation subdivision count.");
     FALCOR_CHECK(spacingInEll > 0.f && radiusInEll > spacingInEll, "Invalid tabulated field noise spacing or support.");
     if (twoLevel)
         FALCOR_CHECK(std::ceil(radiusInEll / spacingInEll) <= 32768.f, "Two-level stationary stencil exceeds 32768 intervals.");
@@ -192,7 +223,8 @@ void TabulatedGPIS::validateLattice(float spacingInEll, float radiusInEll, bool 
         const double reach = std::hypot(double(n[0]-1), double(n[1]-1), double(n[2]-1)) * h.voxelWidth +
                              double(radiusInEll) * h.maxEll;
         // The lower stationary level can be up to 2.5 times finer than the requested length.
-        const float spacing = spacingInEll * h.minEll / (twoLevel ? 2.5f : 1.f);
+        // Check the finest interpolation index as well as the source index.
+        const float spacing = spacingInEll * h.minEll / (twoLevel ? 2.5f : float(subdivisions));
         if (twoLevel)
         {
             const float base = baseEll[i] > 0.f ? baseEll[i] : h.minEll;
@@ -205,15 +237,33 @@ void TabulatedGPIS::validateLattice(float spacingInEll, float radiusInEll, bool 
     }
 }
 
-void TabulatedGPIS::prepareOctree(ref<Device> device, float band)
+void TabulatedGPIS::prepareOctree(ref<Device> device, float band, uint32_t leafSize)
 {
-    if (band == mOctreeBand) return;
+    FALCOR_CHECK(leafSize == 1 || leafSize == 4, "Tabulated octree leaves must be 1 or 4 cells wide.");
+    const uint32_t slot = leafSize == 1 ? 0 : 1;
+    auto& tree = mOctrees[slot];
+    if (tree.nodes && tree.band == band)
+    {
+        mActiveOctree = slot;
+        return;
+    }
     // Reduce the resident, quantized textures first. Even for Dragon only
     // one uint per 8^3 cells needs to be read back for sparse packing.
-    auto pass = ComputePass::create(device, "RenderPasses/LatticeGPIS/ClassifyTabulatedGPIS.cs.slang");
+    constexpr const char* shader = "RenderPasses/LatticeGPIS/ClassifyTabulatedGPIS.cs.slang";
+    auto pass = ComputePass::create(device, shader);
     auto context = device->getRenderContext();
     std::vector<uint32_t> nodes, entries;
+    std::vector<uint4> mixed[2];
     int4 tiles[2] = {};
+    auto bindObject = [&](const ShaderVar& vars, const Object& object)
+    {
+        const auto* n = object.header.size[0];
+        vars["gMean"] = object.mean;
+        vars["gSigma"] = object.sigma;
+        vars["gSigmaMask"] = axisMask(object.header.size[1]);
+        vars["gCells"] = uint3(n[0], n[1], n[2]) - 1u;
+        vars["gBand"] = band;
+    };
     for (uint32_t i = 0; i < mHeader.objectCount; ++i)
     {
         const auto& object = mObjects[i];
@@ -223,34 +273,126 @@ void TabulatedGPIS::prepareOctree(ref<Device> device, float band)
         auto signs = device->createStructuredBuffer(sizeof(uint32_t), blocks.x * blocks.y * blocks.z,
                                                     ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource);
         auto vars = pass->getRootVar();
-        vars["gMean"] = object.mean;
-        vars["gSigma"] = object.sigma;
-        vars["gSigmaMask"] = axisMask(object.header.size[1]);
-        vars["gCells"] = cells;
+        bindObject(vars, object);
         vars["gBlockCount"] = blocks;
-        vars["gBand"] = band;
+        vars["gLeafSize"] = leafSize;
         vars["gSigns"] = signs;
         pass->execute(context, blocks * 5u);
-        tiles[i] = GPISOctree::appendGrid(int3(cells), signs->getElements<uint32_t>(), nodes, entries);
+        tiles[i] = GPISOctree::appendGrid(int3(cells), signs->getElements<uint32_t>(), nodes, entries, mixed[i]);
     }
-    auto upload = [&](const std::vector<uint32_t>& data)
+    // Complete mixed 4^3 nodes on the GPU. The per-cell signs never need
+    // a dense grid allocation or a round trip through the host.
+    auto newNodes = device->createStructuredBuffer(sizeof(uint32_t), uint32_t(nodes.size()),
+        ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nodes.data());
+    auto newEntries = device->createStructuredBuffer(sizeof(uint32_t), uint32_t(entries.size()),
+        ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, entries.data());
+    ref<ComputePass> refine;
+    for (uint32_t i = 0; i < mHeader.objectCount; ++i)
     {
-        return device->createStructuredBuffer(sizeof(uint32_t), uint32_t(data.size()), ResourceBindFlags::ShaderResource,
-                                              MemoryType::DeviceLocal, data.data());
-    };
-    auto newNodes = upload(nodes);
-    auto newEntries = upload(entries);
-    mpNodes = std::move(newNodes);
-    mpEntries = std::move(newEntries);
-    std::copy_n(tiles, mHeader.objectCount, mTiles);
-    mOctreeBand = band;
-    logInfo("Tabulated GPIS octree: {} objects, {} nodes, {} entries, {} sigma.", mHeader.objectCount, nodes.size(), entries.size(), band);
+        if (mixed[i].empty()) continue;
+        if (!refine) refine = ComputePass::create(device, shader, "classifyCells");
+        const uint32_t count = uint32_t(mixed[i].size());
+        const uint32_t width = std::min(count, 65535u);
+        auto vars = refine->getRootVar();
+        bindObject(vars, mObjects[i]);
+        vars["gMixedBricks"] = device->createStructuredBuffer(sizeof(uint4), count, ResourceBindFlags::ShaderResource,
+                                                              MemoryType::DeviceLocal, mixed[i].data());
+        vars["gSigns"] = newNodes;
+        vars["gRowWidth"] = width;
+        vars["gBrickCount"] = count;
+        refine->execute(context, uint3(width, (count + width - 1) / width, 1) * 4u);
+    }
+    std::vector<uint32_t> activeEntries;
+    for (uint32_t i = 0; i < entries.size(); ++i)
+    {
+        uint32_t word = entries[i] >> 5;
+        if (word != 1u && word != 2u) activeEntries.push_back(i);
+    }
+    tree = {};
+    tree.activeEntries = std::move(activeEntries);
+    tree.nodes = std::move(newNodes);
+    tree.entries = std::move(newEntries);
+    std::copy_n(tiles, mHeader.objectCount, tree.tiles);
+    tree.band = band;
+    mActiveOctree = slot;
+    logInfo("Tabulated GPIS octree: {} objects, {} words, {} entries, {} refined bricks, {}^3 leaves, {} sigma.",
+            mHeader.objectCount, nodes.size(), entries.size(), mixed[0].size() + mixed[1].size(), leafSize, band);
 }
 
-ref<Buffer> TabulatedGPIS::buildMacroMajorants(ref<Device> device) const
+void TabulatedGPIS::prepareNodeBounds(ref<Device> device, float spacingInEll, float radiusInEll)
 {
-    // One world-space rate per 4^3 cells, aligned with the smallest tabulated
-    // octree leaves. Keep this data on the GPU, including for clipped edge tiles.
+    auto& tree = mOctrees[mActiveOctree];
+    FALCOR_CHECK(tree.entries, "Build the GPIS octree before its statistical bounds.");
+    if (tree.bounds && tree.spacingInEll == spacingInEll && tree.radiusInEll == radiusInEll) return;
+
+    constexpr const char* shader = "RenderPasses/LatticeGPIS/BuildOctreeBounds.cs.slang";
+    constexpr uint32_t stride = GPISOctree::kBoundsStride;
+    const uint32_t count = tree.entries->getElementCount();
+    const uint32_t active = uint32_t(tree.activeEntries.size());
+    FALCOR_CHECK(active <= (UINT32_MAX - count) / 8u, "Too many GPIS octree bounds.");
+    const uint32_t numRecords = count + 8u * active;
+    auto bounds = device->createStructuredBuffer(stride, numRecords, ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess);
+    // Every 16^3 entry has a parent bound. Only active tiles need 8^3 children.
+    std::vector<uint32_t> map(count, UINT32_MAX);
+    for (uint32_t i = 0; i < active; ++i) map[tree.activeEntries[i]] = count + 8u * i;
+    auto index = device->createStructuredBuffer(sizeof(uint32_t), uint32_t(map.size()), ResourceBindFlags::ShaderResource,
+                                                 MemoryType::DeviceLocal, map.data());
+    auto context = device->getRenderContext();
+    auto build = ComputePass::create(device, shader);
+    for (uint32_t i = 0; i < mHeader.objectCount; ++i)
+    {
+        const auto& o = mObjects[i];
+        const auto* n = o.header.size[0];
+        const auto& tiles = tree.tiles[i];
+        const uint32_t tileCount = tiles.x * tiles.y * tiles.z;
+        const uint32_t width = std::min(tileCount, 65535u);
+        auto vars = build->getRootVar();
+        vars["gMean"] = o.mean;
+        vars["gSigma"] = o.sigma;
+        vars["gEll"] = o.ell;
+        vars["gSigmaMask"] = axisMask(o.header.size[1]);
+        vars["gEllMask"] = axisMask(o.header.size[2]);
+        vars["gCells"] = uint3(n[0], n[1], n[2]) - 1u;
+        vars["gVoxel"] = o.header.voxelWidth;
+        vars["gSpacing"] = spacingInEll * o.header.minEll;
+        vars["gRadius"] = radiusInEll;
+        vars["gTiles"] = uint4(tiles);
+        vars["gChildMap"] = index;
+        vars["gBounds"] = bounds;
+        vars["gCount"] = tileCount;
+        vars["gRowWidth"] = width;
+        build->execute(context, uint3(width * 256u, (tileCount + width - 1) / width, 8));
+    }
+    if (active)
+    {
+        auto reduce = ComputePass::create(device, shader, "reduceParents");
+        auto vars = reduce->getRootVar();
+        vars["gBounds"] = bounds;
+        vars["gChildMap"] = index;
+        vars["gCount"] = count;
+        constexpr uint32_t row = 65535u * 128u;
+        vars["gRowWidth"] = row;
+        reduce->execute(context, uint3(std::min(count, row), (count + row - 1u) / row, 1));
+    }
+    tree.boundMap = std::move(index);
+    tree.bounds = std::move(bounds);
+    tree.spacingInEll = spacingInEll;
+    tree.radiusInEll = radiusInEll;
+    logInfo("GPIS node bounds: {} 16^3 entries, {} 8^3 nodes, {:.2f} MiB.",
+            count, 8u * active, (double(numRecords) * stride + map.size() * sizeof(uint32_t)) / 1048576.);
+}
+
+void TabulatedGPIS::bindNodeBounds(const ShaderVar& root) const
+{
+    const auto& tree = mOctrees[mActiveOctree];
+    root["gOctreeBoundMap"] = tree.boundMap;
+    root["gOctreeBounds"] = tree.bounds;
+}
+
+ref<Buffer> TabulatedGPIS::buildMacroMajorants(ref<Device> device, bool pointwise) const
+{
+    FALCOR_CHECK(!pointwise || mPositiveSigma, "Fixed delta tracking requires sigma > 1.001e-12 throughout the tabulated grid.");
+    // One world-space rate per 4^3 cells, independent of the octree leaf size.
     uint3 cells[2], bricks[2];
     uint64_t count = 0;
     for (uint32_t i = 0; i < mHeader.objectCount; ++i)
@@ -263,7 +405,9 @@ ref<Buffer> TabulatedGPIS::buildMacroMajorants(ref<Device> device) const
     FALCOR_CHECK(count <= UINT32_MAX, "Too many macrofacet majorant bricks.");
     auto bounds = device->createStructuredBuffer(sizeof(float), uint32_t(count),
                                                  ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource);
-    auto build = ComputePass::create(device, "RenderPasses/LatticeGPIS/MacrofacetMajorants.cs.slang");
+    DefineList defines;
+    if (pointwise) defines.add("MACRO_FIXED_DELTA", "1");
+    auto build = ComputePass::create(device, "RenderPasses/LatticeGPIS/MacrofacetMajorants.cs.slang", "main", defines);
     uint32_t offset = 0;
     for (uint32_t i = 0; i < mHeader.objectCount; ++i)
     {
@@ -297,8 +441,9 @@ void TabulatedGPIS::bind(const ShaderVar& field) const
     field["clipFirstLevel"] = 0;
     field["clipResolution"] = 0;
     field["octreeNodeCount"] = octreeNodeCount();
-    field["octreeNodes"] = mpNodes;
-    field["octreeEntries"] = mpEntries;
+    const auto& tree = mOctrees[mActiveOctree];
+    field["octreeNodes"] = tree.nodes;
+    field["octreeEntries"] = tree.entries;
     for (uint32_t i = 0; i < 2; ++i)
     {
         const auto& object = mObjects[i < mHeader.objectCount ? i : 0];
@@ -307,7 +452,7 @@ void TabulatedGPIS::bind(const ShaderVar& field) const
         field["clipLevels"][i] = float4(h.origin[0], h.origin[1], h.origin[2], h.voxelWidth);
         field["objectCells"][i] = int4(int(n[0]) - 1, int(n[1]) - 1, int(n[2]) - 1, int(h.material));
         field["validCells"][i] = float3(object.validCells[0], object.validCells[1], object.validCells[2]);
-        field["objectTiles"][i] = mTiles[i];
+        field["objectTiles"][i] = tree.tiles[i];
         field["sigmaMask"][i] = axisMask(h.size[1]);
         field["ellMask"][i] = axisMask(h.size[2]);
         field["objectColor"][i] = float4(h.color[0], h.color[1], h.color[2], h.roughness);
