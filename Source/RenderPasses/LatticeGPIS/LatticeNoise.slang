@@ -181,6 +181,9 @@ struct VaryingLatticeSample
 #if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
     float splitResponse; // derivative w.r.t. lane w (ACF split, second length, or mixing angle)
 #endif
+#if GPIS_FIXED_CLOUD_PAIR
+    float transverseVariance; // Each independent component has its own inverse length.
+#endif
     float variance;
 };
 

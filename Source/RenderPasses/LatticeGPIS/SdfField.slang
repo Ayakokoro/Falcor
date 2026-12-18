@@ -13,6 +13,15 @@
 #ifndef GPIS_BAKED_CLOUD
 #define GPIS_BAKED_CLOUD 0
 #endif
+#ifndef GPIS_FIXED_CLOUD_PAIR
+#define GPIS_FIXED_CLOUD_PAIR 0
+#endif
+#ifndef GPIS_CLOUD_PAIR_SPACING
+#define GPIS_CLOUD_PAIR_SPACING 0
+#endif
+#ifndef GPIS_FIXED_CLOUD_GRID
+#define GPIS_FIXED_CLOUD_GRID GPIS_FIXED_CLOUD_PAIR
+#endif
 #ifndef GPIS_BAKED_MATERIAL
 #define GPIS_BAKED_MATERIAL 0
 #endif
@@ -96,6 +105,9 @@ struct SdfField
 #endif
     int3 mountainCells;
     Texture3D<float> mountainMean, mountainSigma, mountainEll;
+#if GPIS_FIXED_CLOUD_PAIR
+    Texture3D<float> cloudAngle; // asin(sqrt(long variance share)), in radians
+#endif
 #if GPIS_SIGNED_PHASE
     Texture3D<float> signedPhase;
 #endif
@@ -267,7 +279,9 @@ ClipNodeValue clipNode(int level, int3 node, bool secondComponent = false)
     else if (mean >= 5.f * parameters.x)
         parameters.x = 0.f;
 #endif
-#if GPIS_SIGNED_PHASE
+#if GPIS_FIXED_CLOUD_PAIR
+    return float4(mean, parameters, gField.cloudAngle.Load(int4(node, 0)));
+#elif GPIS_SIGNED_PHASE
     return float4(mean, parameters, gField.signedPhase.Load(int4(node, 0)));
 #else
     return float4(mean, parameters, float(GPIS_BAKED_CLOUD));

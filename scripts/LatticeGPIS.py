@@ -237,7 +237,11 @@ with default spacing 0.5 L and support radius 3 L per level. See
 Scene/TungstenGPIS/README.md for object order and validation commands.
 
 Live kernels default to latticeSpacingInEll=0.5 and kernelRadiusInEll=3.0.
-Native LOD assets default to a common spacing of 0.5 times the minimum
+For fixed two-scale .cloudpair grids, cloudPairSpacing=2 (default) uses
+latticeSpacingInEll times each length and caches the long unit process at
+its own knots. Set 1 to evaluate both convolutions at short endpoints, or
+0 to restore the common short spacing. See Scene/MountainCloud/SpatialSpacing.md.
+Other native LOD assets default to a common spacing of 0.5 times the minimum
 correlation length across levels and axes. For cloudLODFile only, adjust
 latticeSpacingInEll to change this ratio at render time. The asset's mean,
 kernel and previously fitted transmission correction are held fixed.

@@ -12,7 +12,7 @@ RWTexture2D<uint4> gTraversalStats;
 // Decoded channels are mean, amplitude, correlation length (all world units), and cloud weight.
 // A multiscale mesh has no cloud and uses the fourth lane for the fitted
 // split or the second kernel's projected correlation length. A signed field
-// uses this lane for the mixing angle in radians, independent of lattice jitter.
+// or a fixed two-scale cloud uses this lane for the mixing angle in radians.
 struct UnifiedFieldSample
 {
     float4 value, dx, dy, dz;
@@ -777,9 +777,12 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     initial.phase = (float(latticeHash(seed ^ 0xb5297a4du) >> 9) + 0.5f) / 8388608.f;
 #endif
 #if GPIS_MULTISCALE_ACF
-    MultiscaleFlight flight;
+    MultiscaleFlight flight = {};
     flight.fast = initial;
     flight.slow = initial;
+#if GPIS_CLOUD_PAIR_SPACING > 0
+    flight.slow.spacing = CB.gLatticeSpacingInEll * gField.octreeMaxLength;
+#endif
     flight.slow.groupIndex += kUnifiedGroupSize;
     // Separate coefficient keys even across octree jumps and cell boundaries.
     flight.slow.seed ^= 0x50000000u;
@@ -864,7 +867,19 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
         traversalWork.x++;
 #endif
         UnifiedFieldCell cell = loadUnifiedCell(grid, path.secondComponent);
-#if GPIS_LATTICE_MODE
+#if GPIS_FIXED_CLOUD_GRID
+        // Compare the single and two-scale grids using the same prior band.
+        // Rotation of the two unit priors preserves the total amplitude.
+        // Initialize Renewal+ before taking any statistical shortcut.
+        float side = 0.f;
+        if (fieldBandSigma > 0.f && (!conditioned || t > 0.f))
+        {
+            float4 lo, hi;
+            cell.channelRange(lo, hi);
+            float band = fieldBandSigma * hi.y;
+            side = lo.x > band ? 1.f : (hi.x < -band ? -1.f : 0.f);
+        }
+#elif GPIS_LATTICE_MODE
         // The varying-kernel bound does not apply to a mixture. Outside the
         // octree only skip provably deterministic, same-sign cells.
         float4 lo, hi;
@@ -941,6 +956,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                 }
                 else
                 {
+#if GPIS_CLOUD_PAIR_SPACING == 2
+                    flight.prepareLong(t);
+#endif
                     VaryingLatticeSample startNoise = flight.noiseAt(t, p, grid.indexDir);
                     left = float2(p.value.x + startNoise.value, p.rayDerivative(grid.indexDir).x + startNoise.slope);
 #ifdef GPIS_ADAPTIVE_STEPS
@@ -1051,6 +1069,12 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                 float knotEnd = flight.knotTime(nextKnot);
 #endif
                 float end = min(knotEnd, cellEnd);
+#if GPIS_CLOUD_PAIR_SPACING == 2
+                // Also support nonintegral length ratios. Stop at the next
+                // long knot without advancing the short knot counter there.
+                flight.prepareLong(t);
+                end = min(end, flight.longTimes.y);
+#endif
 #ifdef GPIS_REFINE_DENSITY_ROOTS
                 end = min(end, subEnd);
                 subEnd = cellEnd;
@@ -1157,6 +1181,8 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
 #endif
 #if GPIS_LATTICE_MODE
                         raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, flight.transverseSD(at, h.value.y, hb), seed);
+#elif GPIS_FIXED_CLOUD_PAIR
+                        raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.transverseVariance), seed);
 #else
                         raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.variance) / h.value.z, seed);
 #endif
@@ -1173,7 +1199,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
 #endif
 #endif
                     hitDistance = tNear + at;
-#if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
+#if GPIS_FIXED_CLOUD_PAIR
+                    cloudWeight = 1.f;
+#elif GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
                     cloudWeight = 0.f;
 #else
                     cloudWeight = saturate(h.value.w);

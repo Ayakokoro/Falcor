@@ -3,6 +3,7 @@
 #include "MeshDistanceField.h"
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -21,11 +22,37 @@ bool UnifiedGPISParameters::operator==(const UnifiedGPISParameters& rhs) const
            cloudAmplitude == rhs.cloudAmplitude && cloudLength == rhs.cloudLength &&
            extinctionScale == rhs.extinctionScale && densityWorldScale == rhs.densityWorldScale &&
            all(densityTranslation == rhs.densityTranslation) && blendWidth == rhs.blendWidth &&
-           surfaceEnabled == rhs.surfaceEnabled && cloudEnabled == rhs.cloudEnabled && densityFirst == rhs.densityFirst;
+           surfaceEnabled == rhs.surfaceEnabled && cloudEnabled == rhs.cloudEnabled && densityFirst == rhs.densityFirst &&
+           cloudStationaryLUT == rhs.cloudStationaryLUT;
 }
 
 namespace
 {
+#include "StationaryCloudLUT.inl"
+
+// target = sqrt(2*pi) * extinction * ell. Index the fitted curve by the
+// monotone Rice mean so the original dilute tail and vacuum stay unchanged.
+float cloudNormalizedMean(double target, bool stationary)
+{
+    const float u = GPISDensity::normalizedMean(target);
+    if (!stationary) return u;
+
+    constexpr size_t last = std::size(kCloudLutValues) - 1;
+    constexpr float maxU = kCloudLutMinU + float(last) * kCloudLutStep;
+    static_assert(last > 0 && kCloudLutValues[last] == maxU);
+    if (u >= maxU) return u;
+    if (u <= kCloudLutMinU)
+    {
+        // Fade the fitted offset over two more standard deviations. This
+        // also joins the unmodified large-target asymptote in DensityFirst.
+        const float t = std::max(0.f, 1.f + .5f * (u - kCloudLutMinU));
+        return u + t * t * (3.f - 2.f * t) * (kCloudLutValues[0] - kCloudLutMinU);
+    }
+    const float x = (u - kCloudLutMinU) / kCloudLutStep;
+    const size_t i = std::min(size_t(x), last - 1);
+    return kCloudLutValues[i] + (x - float(i)) * (kCloudLutValues[i + 1] - kCloudLutValues[i]);
+}
+
 // phi(5)/Phi(5). Below this extinction the cloud lies at least five standard deviations
 // above zero. Keep exact vacuum values, including immediately outside the VDB's support.
 constexpr double kVacuumTarget = 1.4867199409049055e-6;
@@ -37,7 +64,7 @@ float4 fieldNode(float distance, double target, const UnifiedGPISParameters& p)
                                                : float4(vacuumMean, 0.f, p.cloudLength, 1.f);
     if (target <= kVacuumTarget) return background;
 
-    const float u = GPISDensity::normalizedMean(target);
+    const float u = cloudNormalizedMean(target, p.cloudStationaryLUT);
     // Fade out the extremely dilute tail between three and five standard deviations.
     const double t = std::clamp((5.0 - u) * 0.5, 0.0, 1.0);
     const double coverage = t * t * (3.0 - 2.0 * t);
@@ -56,13 +83,13 @@ float4 fieldNode(float distance, double target, const UnifiedGPISParameters& p)
 }
 }
 
-ref<Buffer> UnifiedGPISField::createMeanTable(ref<Device> device)
+ref<Buffer> UnifiedGPISField::createMeanTable(ref<Device> device, bool cloudStationaryLUT)
 {
     // Uniform samples in log2(target), from -20 (below the vacuum threshold) to +5.
-    // Use the same inverse Mills ratio as the CPU node bake. See DensityFirst.slang.
+    // Compose the same conversion as the CPU node bake once, before dispatch.
     std::vector<float> values(25 * 256 + 1);
     for (size_t i = 0; i < values.size(); ++i)
-        values[i] = GPISDensity::normalizedMean(std::exp2(double(i) / 256.0 - 20.0));
+        values[i] = cloudNormalizedMean(std::exp2(double(i) / 256.0 - 20.0), cloudStationaryLUT);
     return device->createStructuredBuffer(sizeof(float), uint32_t(values.size()), ResourceBindFlags::ShaderResource,
                                           MemoryType::DeviceLocal, values.data());
 }

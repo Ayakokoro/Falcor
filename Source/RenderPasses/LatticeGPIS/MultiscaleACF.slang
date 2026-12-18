@@ -1,8 +1,25 @@
-// Each lobe uses the existing nonstationary convolution and the same physical
-// knot times. Only the sum of the two endpoint jets is interpolated.
+// The two lobes use independent Gaussian coefficients. The fixed cloud
+// can also use independent spacings. Only one final cubic is intersected.
 // In the ACF model the two precisions are q * (1 + 2.5 b) and q * (1 - b).
 // For a kernel pair the two independent tensors project to separate lengths.
-#if GPIS_KERNEL_PAIR
+#if GPIS_FIXED_CLOUD_PAIR
+// Interpolate the angle rather than sqrt(w) to keep both amplitude
+// derivatives finite when one component vanishes. d is the ray derivative
+// of the trilinear parameters, optionally centered for the birth constraint.
+float2 cloudPairProfiles(UnifiedFieldSample p, float4 d, out LatticeProfile a, out LatticeProfile b)
+{
+    float sn, cs;
+    sincos(p.value.w, sn, cs);
+    cs = max(0.f, cs); // The FP32 representation of pi/2 lies just above pi/2.
+    a.sigma = p.value.y * cs;
+    b.sigma = p.value.y * sn;
+    a.ell = p.value.z;
+    b.ell = gField.octreeMaxLength;
+    a.gradientY = float2(cs * d.y - b.sigma * d.w, d.z);
+    b.gradientY = float2(sn * d.y + a.sigma * d.w, 0.f);
+    return float2(cs, sn);
+}
+#elif GPIS_KERNEL_PAIR
 static const float kPairAmplitude = 0.7071067811865475f;
 
 LatticeProfile pairProfile(UnifiedFieldSample p, float3 indexDir, bool second)
@@ -47,11 +64,86 @@ struct MultiscaleFlight
     float knotTime(int knot) { return fast.knotTime(knot); }
     int firstKnotAfter(float t) { return fast.firstKnotAfter(t); }
 
+#if GPIS_CLOUD_PAIR_SPACING == 2
+    // The long length is fixed across the whole box. Cache only the
+    // conditioned unit process, never the spatially modulated amplitude.
+    float2 longTimes, longLeft, longRight;
+
+    [mutating] float2 longUnitJet(float t)
+    {
+        LatticeProfile unit = {};
+        unit.sigma = 1.f;
+        unit.ell = gField.octreeMaxLength;
+        VaryingLatticeSample sample = slow.sampleProfile(t, unit);
+        return float2(sample.value, sample.fixedSlope);
+    }
+
+    [mutating] void prepareLong(float t)
+    {
+        if (t < longTimes.y && t >= longTimes.x) return;
+        // A skipped voxel can span several knots. Recompute the integer
+        // interval from physical distance, retaining a shared endpoint.
+        int next = slow.firstKnotAfter(t);
+        float lo = slow.knotTime(next - 1);
+        float hi = slow.knotTime(next);
+        if (lo == longTimes.y && longTimes.y > longTimes.x) longLeft = longRight;
+        else longLeft = longUnitJet(lo);
+        longRight = longUnitJet(hi);
+        longTimes = float2(lo, hi);
+    }
+
+    float2 interpolatedLongJet(float t)
+    {
+        if (t == longTimes.y) return longRight;
+        float width = longTimes.y - longTimes.x;
+        float2 scale = float2(1.f, width);
+        float4 poly = latticeHermite(longLeft * scale, longRight * scale);
+        return latticePolynomialJet(poly, saturate((t - longTimes.x) / width)) / scale;
+    }
+
+    // Only needed at a hit. The variance of the interpolant is the squared
+    // norm of its interpolated weight row, including cross terms between
+    // the two endpoints, which share almost all their coefficients.
+    float longUnitVariance(float t)
+    {
+        float u = saturate((t - longTimes.x) / (longTimes.y - longTimes.x));
+        float v = 1.f - u;
+        float4 h = float4((1.f + 2.f*u)*v*v, u*v*v*slow.spacing,
+                          (1.f + 2.f*v)*u*u, -v*u*u*slow.spacing);
+        LatticeProfile unit = {};
+        unit.sigma = 1.f;
+        unit.ell = gField.octreeMaxLength;
+        int radius = int(ceil(slow.radiusInEll * unit.ell / slow.spacing));
+        float variance = 0.f;
+        float2 right = 0.f;
+        [loop] for (int j = 1-radius; j <= radius; ++j)
+        {
+            float2 left = right;
+            right = varyingWeight(float(j)*slow.spacing, slow.spacing, slow.radiusInEll, unit).xy;
+            float w = dot(h, float4(left, right));
+            variance += w*w;
+        }
+        return variance;
+    }
+#endif
+
     // A reflected flight constrains the *sum*, including the derivative of
     // both local profiles. Both independent coefficient vectors use the same
     // two multipliers from the joint observation Gram matrix.
     [mutating] float condition(UnifiedFieldSample p, float3 indexDir, float2 target)
     {
+#if GPIS_FIXED_CLOUD_PAIR
+        // Center only the common amplitude. Angular drift rotates the two
+        // independent rows and must remain in both the Gram and correction.
+        float4 d = p.rayDerivative(indexDir);
+        if (p.value.y > 0.f)
+        {
+            target.y -= (d.y / p.value.y) * target.x;
+            d.y = 0.f;
+        }
+        LatticeProfile a, b;
+        cloudPairProfiles(p, d, a, b);
+#else
 #if GPIS_KERNEL_PAIR
         LatticeProfile a = pairProfile(p, indexDir, false);
         LatticeProfile b = pairProfile(p, indexDir, true);
@@ -65,6 +157,7 @@ struct MultiscaleFlight
             target.y -= (p.rayDerivative(indexDir).y / p.value.y) * target.x;
             a.gradientY.x = b.gradientY.x = 0.f;
         }
+#endif
         float2 za, zb;
         float3 ga, gb;
         varyingBirthMoments(a, fast.spacing, fast.radiusInEll, a.gradientY, fast.seed, fast.phase, false, za, ga);
@@ -84,9 +177,10 @@ struct MultiscaleFlight
         slow.birth.profile = b;
         fast.birth.gains = slow.birth.gains = gains;
         fast.birth.active = slow.birth.active = any(gains != 0.f);
-        return fast.radiusInEll * (max(a.ell, b.ell) + gField.octreeMaxLength) + fast.spacing;
+        return fast.radiusInEll * (max(a.ell, b.ell) + gField.octreeMaxLength) + max(fast.spacing, slow.spacing);
     }
 
+#if !GPIS_FIXED_CLOUD_PAIR
     float cellSign(UnifiedFieldCell cell, float t, float cellEnd)
     {
         float4 lo, hi;
@@ -120,10 +214,27 @@ struct MultiscaleFlight
         float margin = 1.e-5f * max(abs(lo.x), abs(hi.x));
         return lo.x > bound + margin ? 1.f : (hi.x < -bound - margin ? -1.f : 0.f);
     }
+#endif
 
     [mutating] VaryingLatticeSample noiseAt(float t, UnifiedFieldSample p, float3 indexDir)
     {
-#if GPIS_KERNEL_PAIR
+#if GPIS_FIXED_CLOUD_PAIR
+        LatticeProfile a, b;
+        float2 scales = cloudPairProfiles(p, p.rayDerivative(indexDir), a, b);
+        VaryingLatticeSample x = fast.sampleProfile(t, a);
+#if GPIS_CLOUD_PAIR_SPACING == 2
+        float2 jet = interpolatedLongJet(t);
+        VaryingLatticeSample y = {};
+        y.value = b.sigma * jet.x;
+        y.fixedSlope = b.sigma * jet.y;
+        y.dY = b.gradientY.x * jet.x;
+        y.slope = y.fixedSlope + y.dY;
+        y.parameterResponse = float2(jet.x, 0.f);
+        y.variance = b.sigma * b.sigma * longUnitVariance(t);
+#else
+        VaryingLatticeSample y = slow.sampleProfile(t, b);
+#endif
+#elif GPIS_KERNEL_PAIR
         VaryingLatticeSample x = fast.sampleProfile(t, pairProfile(p, indexDir, false));
         VaryingLatticeSample y = slow.sampleProfile(t, pairProfile(p, indexDir, true));
 #else
@@ -137,7 +248,14 @@ struct MultiscaleFlight
         n.slope = x.slope + y.slope;
         n.fixedSlope = x.fixedSlope + y.fixedSlope;
         n.dY = x.dY + y.dY;
-#if GPIS_KERNEL_PAIR
+#if GPIS_FIXED_CLOUD_PAIR
+        // Use the unscaled responses even at zero amplitude, so a one-sided
+        // derivative at a voxel face may activate the other component.
+        float2 unit = float2(x.parameterResponse.x, y.parameterResponse.x);
+        n.parameterResponse = float2(dot(scales, unit), x.parameterResponse.y);
+        n.splitResponse = a.sigma * unit.y - b.sigma * unit.x;
+        n.transverseVariance = x.variance / (a.ell * a.ell) + y.variance / (b.ell * b.ell);
+#elif GPIS_KERNEL_PAIR
         // Chain derivatives in (sigma, ell1, ell2) also feed the one-sided
         // face cache and the full spatial derivative at the first crossing.
         n.parameterResponse = float2(kPairAmplitude * (x.parameterResponse.x + y.parameterResponse.x),

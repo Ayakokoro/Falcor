@@ -30,6 +30,8 @@ public:
     float maxEll() const { return mMaxEll; }
     float kernelRadiusInEll() const { return mKernelRadiusInEll; }
     bool hasSpatialFit() const { return bool(mpSpatialPrecision); }
+    bool isFixedCloudGrid() const { return mFixedCloudGrid; }
+    bool hasCloudPair() const { return bool(mpCloudAngle); }
     bool hasSignedPhase() const { return bool(mpPhase); }
     bool hasGradientMoments() const { return mGradientMoments; }
     bool hasMixture() const { return mMixtureWeight.has_value(); }
@@ -40,6 +42,9 @@ public:
 private:
     MountainGPISVolume(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path, Format format,
                        const char* meanName, bool filtered, bool directional);
+    void loadCloudGrid(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path);
+    bool mFixedCloudGrid = false;
+    Falcor::ref<Falcor::Texture> mpCloudAngle;
     Falcor::ref<Falcor::Texture> mpMean, mpSigma, mpEll, mpPhase;
     Falcor::ref<Falcor::Texture> mpSecondMean, mpSecondSigma;
     Falcor::ref<Falcor::Buffer> mpSpatialPrecision, mpSecondPrecision;

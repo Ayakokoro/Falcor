@@ -129,3 +129,64 @@ python -B Scene/MountainCloud/AnalyzeSunriseSpacing.py --folder build/sunrise/sp
 结果位于 `build/sunrise/spacing` 和其 `large` 子目录中的 `metrics.csv`、`metrics.json`。每组以 $q=0.25$ 为数值参考，以原配置 `latticeSpacingInEll=0.5` 为测速基线。首碰法线和距离、完整光照分别计时。遍历统计和读回在计时之外运行。
 
 每组先用独立的 64 帧选择至少一次命中的云区，再对先导命中率在 5% 至 95% 的半透明像素单独统计。`T_pp` 和 `partial_pp` 为两种区域的透射率差，单位为百分点。`cdfMax_pp` 是在先导命中距离的九个十分位点上，首碰累计概率与参考的最大绝对差，未命中算作无限远。`Y_pct` 是云区平均线性亮度的相对变化。置信区间由逐帧配对差估计，跨格距的同种子样本不对应同一个空间实现。区块均方误差扣除了抽样方差，负估计值表示在这批样本中尚未分辨出偏差。
+
+## 平稳首碰分布 LUT
+
+如果要测量合并 16³ 个细格后损失的前后段透射率相关性，见[双尺度 GPIS 降采样实验](TwoScaleCloud.md)。该实验使用独立的离线拟合流程。
+
+在 Mogwai 中勾选 `Stationary cloud LUT`，或在 [RenderSunrise.py](RenderSunrise.py) 中使用 `--stationary-lut`。对应的 Pass 属性是 `cloudStationaryLUT`，默认关闭。开关作用于统一的山云 Clipmap，支持常规节点预解码和 `--density-first`。它不修改独立的云 LOD 资产、原始 VDB 或参考 PT。
+
+### 拟合目标
+
+设密度为 $\rho$，目标消光为 $\lambda=13\rho$，相关长度为 $\ell$，振幅为 $\sigma$。把距离除以 $\ell$，均值除以 $\sigma$，在局部均匀介质中得到无量纲参数 $a=\lambda\ell$ 和 $u=\mu/\sigma$。用零均值、单位方差、协方差 $k(s,t)=\exp(-(s-t)^2/2)$ 的一维平稳过程 $Z$ 建表。Rice 映射通过单位正区间长度的平均下穿次数确定 $u_R$，其中 $\Phi$ 为标准正态分布函数。
+
+$$
+a=\frac{\exp(-u_R^2/2)}{2\pi\Phi(u_R)}.
+$$
+
+给定起点位于正侧，定义长度 $s$ 内没有下穿的概率 $S_u(s)$。用光学厚度 $\tau=\lambda t$ 对各距离加权，拟合首碰分布的生存函数。
+
+$$
+S_u(s)=P\left(\min_{0\leq r\leq s}(u+Z(r))>0\mid u+Z(0)>0\right),\qquad
+u_*(a)=\arg\min_{u_R\leq u\leq 3}\int_0^4\left[S_u(\tau/a)-e^{-\tau}\right]^2\,d\tau.
+$$
+
+[离线脚本](FitStationaryCloud.py) 以 $\ell/16$ 的间距生成周期轨迹。若连续正段的样本数是 $L_i$，滞后 $k$ 的生存率估计为 $\sum_i\max(L_i-k,0)/\sum_i L_i$。训练时用理论平均正段长度校准时间轴，独立验证直接用原始段长。每批轨迹有 $2^{20}$ 个采样点，训练 64 批，验证 48 批。
+
+按 $u_R$ 在 $[-2,3]$ 每隔 $1/16$ 存一个拟合值，共 81 项。拟合约束只允许提高归一化均值，平滑偏移量后在稀薄端 $[2.25,3]$ 渐变回 Rice，浓密端在 $[-4,-2]$ 衰减修正，区间外沿用 Rice。运行时线性查表得到 $\mu=\sigma u_*$。常规路径在节点烘焙时完成映射，密度先插值路径预先把映射合到 GPU 对数表中，并以该表的分段线性斜率计算均值导数。
+
+局部映射只调整云的均值。空间变化的密度、场的混合和一维三次求交都保留。LUT 没有拟合密度梯度、特定 Lattice 格距或 Renewal+ 条件起点。实际云海首碰分布需要单独验证。
+
+### 复现
+
+已提供 [生成好的表](../../Source/RenderPasses/LatticeGPIS/StationaryCloudLUT.inl)。只做渲染可跳过第一行。使用前述 Release Python 环境，从仓库根目录运行。
+
+```powershell
+python -B Scene/MountainCloud/FitStationaryCloud.py
+cmake --build build/windows-vs2022 --config Release --target LatticeGPISPass VolumeReferencePass
+python -B Scene/MountainCloud/RenderSunrise.py --stationary-lut --node-sigma 6
+foreach ($mode in @("pt", "regular", "predecoded", "raw", "density")) {
+    python -B Scene/MountainCloud/ValidateStationaryCloud.py $mode
+}
+python -B Scene/MountainCloud/AnalyzeStationaryCloud.py
+```
+
+打开 `build/sunrise/stationary-lut/report.html`。纯云实验固定 Sunrise 相机和 3 层 129³ 密度网格，格距为 $0.5\min(0.04,\ell)$。同密度 Clipmap 的 PT 给出参考首碰距离，独立的 64 帧选定云区。以逐像素的首碰累计概率曲线为准，在参考距离区间上积分平方误差、扣除抽样方差后取均方根。另统计半透明区的最终透射率，避免把首碰位置和最终逃逸概率混为一谈。完整光照只比较同一路径下的两种 GPIS 映射。
+
+下表给出此机位 192×108 的逐像素首碰 CDF RMSE，单位为百分点。PT 参考为 1024 spp，常规路径为 512 spp，其余为 256 spp。
+
+| 路径 | $\ell=0.052$，Rice → LUT | $\ell=0.0065$，Rice → LUT |
+| --- | ---: | ---: |
+| `regular` 节点预解码，3σ 树和 6σ 跳跃 | 3.934 → 3.820 | 5.748 → 5.849 |
+| `predecoded` 节点预解码，无树 | 3.938 → 3.831 | 5.763 → 5.865 |
+| `raw` 密度先插值，无树，无求根复核 | 6.819 → 6.346 | 0.517 → 0.504 |
+| `density` 密度先插值，无树，求根复核 | 2.884 → 1.703 | 0.507 → 0.494 |
+
+预解码路径在云边会混合真空和云的 GP 参数。密度先插值路径保留了插值密度，但解码后的均值沿射线变化可能很快，三次求根需要单独检查。此机位下，$\ell=0.052$ 时配合求根复核的 LUT 使半透明区的透射率偏差从 −2.221 缩至 −0.390 个百分点。$\ell=0.0065$ 时同一指标从 +1.354 增至 +1.675 个百分点。保留 Rice 作为默认选项。
+
+在报告中加入山云混合预览时，先运行以下两条命令，然后重新运行分析脚本。
+
+```powershell
+python -B Scene/MountainCloud/RenderSunrise.py --width 512 --height 288 --samples 256 --node-sigma 6 --linear --output build/sunrise/stationary-lut/sunrise-rice.png
+python -B Scene/MountainCloud/RenderSunrise.py --width 512 --height 288 --samples 256 --node-sigma 6 --linear --stationary-lut --output build/sunrise/stationary-lut/sunrise-lut.png
+```

@@ -216,6 +216,7 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("mountainPrimaryNormals", options.mountainPrimaryNormals);
     props.getTo("cloudLODFile", options.cloudLODFile);
     props.getTo("cloudLOD", options.cloudLOD);
+    props.getTo("cloudPairSpacing", options.cloudPairSpacing);
     props.getTo("cloudDensityFile", options.cloudDensityFile);
     props.getTo("clipmapResolution", options.clipmapResolution);
     props.getTo("clipmapLevels", options.clipmapLevels);
@@ -265,6 +266,7 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("tabulatedOctreeSigma", options.tabulatedOctreeSigma);
     props.getTo("randomLatticePhase", options.randomLatticePhase);
     props.getTo("densityFirst", options.densityFirst);
+    props.getTo("cloudStationaryLUT", options.cloudStationaryLUT);
     props.getTo("refineDensityRoots", options.refineDensityRoots);
     props.getTo("visualizeClipmap", options.visualizeClipmap);
     props.getTo("surfaceEnabled", options.surfaceEnabled);
@@ -374,6 +376,7 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     const bool tabulated = field && field->tabulated();
     if (!tabulated && !props.has("latticeMode")) options.latticeMode = 0;
     FALCOR_CHECK(options.latticeKnotSubdivisions <= 2, "latticeKnotSubdivisions must be 0, 1 or 2.");
+    FALCOR_CHECK(options.cloudPairSpacing <= 2, "cloudPairSpacing must be 0 (shared), 1 (separate) or 2 (cached).");
     FALCOR_CHECK(options.latticeAdaptiveSteps == 0 || options.latticeAdaptiveSteps == 2 || options.latticeAdaptiveSteps == 4,
                  "latticeAdaptiveSteps must be 0, 2 or 4.");
     uint32_t knotSubdivisions = options.latticeKnotSubdivisions;
@@ -451,6 +454,15 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         const auto e = volume.bounds().extent();
         const double reach = std::hypot(double(e.x), double(e.y), double(e.z)) + double(volume.kernelRadiusInEll()) * volume.maxEll();
         FALCOR_CHECK(reach / spacing < 8388608., "Cloud lattice spacing exceeds float index precision.");
+        if (volume.isFixedCloudGrid())
+        {
+            FALCOR_CHECK(std::isfinite(options.fieldBandSigma) && options.fieldBandSigma >= 0.f,
+                         "Cloud band width in sigma must be finite and nonnegative.");
+            const float longSpacing = options.cloudPairSpacing ? options.latticeSpacingInEll * volume.maxEll() : spacing;
+            FALCOR_CHECK(std::isfinite(longSpacing) && longSpacing > 0.f &&
+                         double(volume.kernelRadiusInEll()) * volume.maxEll() / longSpacing <= 32768.,
+                         "The fixed cloud kernel support radius must span at most 32768 lattice intervals.");
+        }
     }
     if (tabulated && options.tabulatedOctree)
     {
@@ -475,11 +487,14 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
                                 (sdfLevel && sdfLevel->hasMultiscaleACF() && options.sdfDirectionalKernel && options.multiscaleACF) !=
                                 (mpSdfLevel && mpSdfLevel->hasMultiscaleACF() && mOptions.sdfDirectionalKernel && mOptions.multiscaleACF) ||
                                 (sdfLevel && sdfLevel->hasGradientMoments()) != (mpSdfLevel && mpSdfLevel->hasGradientMoments()) ||
-                                (newVolume && mpFixedVolume && newVolume->hasSpatialFit() != mpFixedVolume->hasSpatialFit());
+                                (newVolume && mpFixedVolume && (newVolume->hasSpatialFit() != mpFixedVolume->hasSpatialFit() ||
+                                  newVolume->isFixedCloudGrid() != mpFixedVolume->isFixedCloudGrid() ||
+                                  newVolume->hasCloudPair() != mpFixedVolume->hasCloudPair()));
     if (modeChanged || spatialChanged || tabulated != bool(mpField && mpField->tabulated()) ||
         options.sdfTransverseMode != mOptions.sdfTransverseMode ||
         localChannels != mLocalChannels ||
         options.latticeMode != mOptions.latticeMode || options.latticePairCapacity != mOptions.latticePairCapacity ||
+        options.cloudPairSpacing != mOptions.cloudPairSpacing ||
         knotSubdivisions != mActiveKnotSubdivisions || (knotSubdivisions && newField) ||
         options.latticeAdaptiveSteps != mOptions.latticeAdaptiveSteps || bool(adaptiveKernels) != bool(mpAdaptiveKernels) ||
         options.usesTabulatedNodeBounds() != mOptions.usesTabulatedNodeBounds() ||
@@ -494,6 +509,11 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         options.usesDualFieldShader() != mOptions.usesDualFieldShader() ||
         options.usesDensityShader() != mOptions.usesDensityShader() || bool(texture) != bool(mpBaseColor))
         mpTrace = nullptr;
+    if (options.cloudStationaryLUT != mOptions.cloudStationaryLUT)
+    {
+        mpDensityMeanTable.reset();
+        if (options.decodesDensity()) mpTrace = nullptr;
+    }
     mActiveKnotSubdivisions = knotSubdivisions;
     mpAdaptiveKernels = std::move(adaptiveKernels);
     mOptions = std::move(options);
@@ -542,6 +562,8 @@ UnifiedGPISParameters LatticeGPISPass::Options::unifiedParameters() const
     p.surfaceEnabled = surfaceEnabled;
     p.cloudEnabled = cloudEnabled;
     p.densityFirst = decodesDensity();
+    // Raw density nodes are independent of the conversion chosen at shading time.
+    p.cloudStationaryLUT = cloudStationaryLUT && !p.densityFirst;
     return p;
 }
 
@@ -740,6 +762,7 @@ Properties LatticeGPISPass::getProperties() const
     props["mountainPrimaryNormals"] = mOptions.mountainPrimaryNormals;
     props["cloudLODFile"] = mOptions.cloudLODFile;
     props["cloudLOD"] = mOptions.cloudLOD;
+    props["cloudPairSpacing"] = mOptions.cloudPairSpacing;
     props["baseColorTexture"] = mOptions.baseColorTexture;
     props["clipmapResolution"] = mOptions.clipmapResolution;
     props["clipmapLevels"] = mOptions.clipmapLevels;
@@ -767,6 +790,7 @@ Properties LatticeGPISPass::getProperties() const
     props["tabulatedOctreeSigma"] = mOptions.tabulatedOctreeSigma;
     props["randomLatticePhase"] = mOptions.randomLatticePhase;
     props["densityFirst"] = mOptions.densityFirst;
+    props["cloudStationaryLUT"] = mOptions.cloudStationaryLUT;
     props["refineDensityRoots"] = mOptions.refineDensityRoots;
     props["visualizeClipmap"] = mOptions.visualizeClipmap;
     props["surfaceEnabled"] = mOptions.surfaceEnabled;
@@ -988,13 +1012,24 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         }
         if (mOptions.usesBakedMountain()) defines.add("GPIS_BAKED_MOUNTAIN", "1");
         if (bakedCloud) defines.add("GPIS_BAKED_CLOUD", "1");
+        if (bakedCloud && native->isFixedCloudGrid())
+        {
+            defines.add("GPIS_FIXED_CLOUD_GRID", "1");
+            if (native->hasCloudPair())
+            {
+                defines.add("GPIS_FIXED_CLOUD_PAIR", "1");
+                defines.add("GPIS_CLOUD_PAIR_SPACING", std::to_string(mOptions.cloudPairSpacing));
+                defines.add("GPIS_MULTISCALE_ACF", "1");
+            }
+        }
         if (mpSdfLevel || tabulated) defines.add("GPIS_SDF_LOD", "1");
         if (shaderball) defines.add("GPIS_SHADERBALL_REFERENCE", "1");
         else if (useSun) defines.add("GPIS_SDF_SUN", "1");
         else if ((mpSdfLevel || tabulated) && mOptions.sdfSkyLighting) defines.add("GPIS_SDF_SKY", "1");
         if (useGround) defines.add("GPIS_SDF_GROUND", "1");
         if (useSceneEnvMap) defines.add("GPIS_SDF_SCENE_ENV", "1");
-        if (useSun && unifiedTerrain && mOptions.sunriseSky) defines.add("GPIS_SUNRISE_SKY", "1");
+        if (useSun && (unifiedTerrain || (bakedCloud && native->isFixedCloudGrid())) && mOptions.sunriseSky)
+            defines.add("GPIS_SUNRISE_SKY", "1");
         if (native && native->hasSpatialFit()) defines.add("GPIS_SPATIAL_FIT", "1");
         if (native && native->hasSignedPhase()) defines.add("GPIS_SIGNED_PHASE", "1");
         if (native && native->hasGradientMoments()) defines.add("GPIS_GRADIENT_MOMENTS", "1");
@@ -1015,6 +1050,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         if (mpClipmap && mOptions.usesUnifiedField() && mOptions.randomLatticePhase)
             defines.add("GPIS_RANDOM_LATTICE_PHASE", "1");
         if (mOptions.decodesDensity()) defines.add("GPIS_DENSITY_FIRST", "1");
+        if (mOptions.decodesDensity() && mOptions.cloudStationaryLUT) defines.add("GPIS_CLOUD_STATIONARY_LUT", "1");
         if (mOptions.decodesDensity() && mOptions.refineDensityRoots) defines.add("GPIS_REFINE_DENSITY_ROOTS", "1");
         if (mOptions.showsClipmapVoxels()) defines.add("GPIS_VISUALIZE_CLIPMAP", "1");
         else if (mpBaseColor) defines.add("GPIS_TEXTURED_MESH", "1");
@@ -1140,7 +1176,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     else if (mOptions.usesUnifiedField() || mpSdfLevel) cb["gFieldBandSigma"] = mpSdfLevel ? 0.f : mOptions.activeBandSigma();
     if (mOptions.decodesDensity())
     {
-        if (!mpDensityMeanTable) mpDensityMeanTable = UnifiedGPISField::createMeanTable(mpDevice);
+        if (!mpDensityMeanTable) mpDensityMeanTable = UnifiedGPISField::createMeanTable(mpDevice, mOptions.cloudStationaryLUT);
         root["gDensityMeanTable"] = mpDensityMeanTable;
         root["gTerrainProfile"] = float4(mOptions.amplitude, mOptions.correlationLength, mOptions.fieldBlendWidth,
                                          mOptions.surfaceEnabled ? 1.f : 0.f);
@@ -1249,9 +1285,23 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         if (options.usesBakedCloud())
         {
             widget.text(options.cloudLODFile.filename().string());
-            changed |= widget.dropdown("Cloud LOD", options.cloudLOD);
-            changed |= widget.var("Noise spacing / min ell", options.latticeSpacingInEll, .1f, 2.5f, .05f);
-            widget.tooltip("Relative to the asset-wide shortest correlation length. Changing this does not refit transmission.");
+            if (mpFixedVolume->isFixedCloudGrid())
+            {
+                widget.text(mpFixedVolume->hasCloudPair() ? "Fixed two-scale cloud" : "Fixed single-scale cloud");
+                if (mpFixedVolume->hasCloudPair())
+                {
+                    static const Gui::DropdownList spacingModes = {
+                        {0, "Shared spacing"}, {1, "Separate spacing"}, {2, "Separate + long knot cache"}};
+                    changed |= widget.dropdown("Cloud lattices", spacingModes, options.cloudPairSpacing);
+                    widget.tooltip("Separate scales the spacing by each length. The cache interpolates unit long noise before applying the local mixing angle.");
+                }
+                changed |= widget.var("Cloud band (sigma)", options.fieldBandSigma, 0.f, 8.f, .25f);
+            }
+            else changed |= widget.dropdown("Cloud LOD", options.cloudLOD);
+            bool separate = mpFixedVolume->hasCloudPair() && options.cloudPairSpacing != 0;
+            changed |= widget.var(separate ? "Noise spacing / each ell" : "Noise spacing / min ell",
+                                  options.latticeSpacingInEll, .1f, 2.5f, .05f);
+            widget.tooltip("Changing the lattice does not refit transmission.");
             changed |= widget.rgbColor("Albedo", options.cloudColor);
             changed |= editSun(options);
             changed |= widget.checkbox("Primary albedo and depth", options.sdfPrimaryDistance);
@@ -1272,6 +1322,9 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         }
         const float spacing = mOptions.usesBakedCloud() ? mOptions.latticeSpacingInEll * mpFixedVolume->minEll() : mpFixedVolume->latticeSpacing();
         widget.text(fmt::format("Voxel width: {:.5g}, noise spacing: {:.5g}", mpFixedVolume->voxelSize(), spacing));
+        if (mpFixedVolume->hasCloudPair())
+            widget.text(fmt::format("Long spacing: {:.5g}", mOptions.cloudPairSpacing ?
+                mOptions.latticeSpacingInEll * mpFixedVolume->maxEll() : spacing));
         if (!mError.empty()) widget.textWrapped(mError);
         return;
     }
@@ -1517,6 +1570,11 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         {
             changed |= widget.var("Clipmap update budget (ms)", options.clipmapUpdateBudgetMs, 0.f, std::numeric_limits<float>::max(), 0.1f);
             widget.tooltip("Target CPU time per frame for sampling the shared clipmap. Use 0 to finish all pending updates in one frame.");
+            if (!options.usesFixedVolume())
+            {
+                changed |= widget.checkbox("Stationary cloud LUT", options.cloudStationaryLUT);
+                widget.tooltip("Fit the local cloud mean to the survival curve of a homogeneous exponential medium.");
+            }
             changed |= widget.checkbox("Interpolate density first", options.densityFirst);
             widget.tooltip("Interpolate terrain distance and density before GPIS conversion. Voxel inspection shows the original node parameters.");
             if (options.decodesDensity())

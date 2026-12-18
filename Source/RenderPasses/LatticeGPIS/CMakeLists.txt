@@ -32,6 +32,7 @@ add_library(GPISDensityStorage STATIC
     MountainGPISVolume.cpp
     UnifiedGPISField.cpp
     UnifiedGPISField.h
+    StationaryCloudLUT.inl
     SdfField.slang
     GPISCameraRay.slang
     MeshSurfaceUV.slang

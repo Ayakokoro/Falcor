@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>三叶结实验 · 双尺度 GPIS 的可见性</title>
+<style>
+*{box-sizing:border-box}body{font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;margin:0;color:#1b3543;background:#f5f6f3}
+main{max-width:1430px;margin:auto;padding:38px clamp(14px,4vw,62px) 64px}header{border-bottom:1px solid #b5c6c9;padding-bottom:1.3rem}
+h1,h2,h3,p{margin:0 0 .55rem}h1{font-size:clamp(28px,3.3vw,45px);line-height:1.25;letter-spacing:-.035em}h2{font-size:1.4rem;margin:1.7rem 0 .75rem}h3{font-size:1rem}
+.mark{font:600 .78rem/1.8 ui-monospace,monospace;letter-spacing:.17em;color:#24786c;margin-bottom:12px}
+p{max-width:78ch}small,.muted,figcaption{color:#506675;font-size:.87rem}
+nav{display:flex;flex-wrap:wrap;margin:1.1rem 0;align-items:center;gap:.8rem}
+fieldset{display:flex;flex-wrap:wrap;background:#e4ebe9;gap:2px;border:none;padding:4px;border-radius:9px;margin:0}
+button,select{font:inherit;font-size:.9rem;color:#304c5b;background:none;border:none;padding:.38rem .96rem;cursor:pointer;border-radius:6px}
+button[aria-pressed=true]{background:#163e44;color:white}button:not([aria-pressed=true]):hover{background:#fff}select{border:1px solid #acc2c4;padding:.5rem .8rem}
+#images{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}figure{margin:0;min-width:0}
+img{width:100%;display:block;aspect-ratio:1;object-fit:contain;cursor:zoom-in;border-radius:7px}
+figcaption{padding:.56rem .1rem .2rem}figcaption b{font-size:1.05rem;display:block}
+figcaption strong{font-size:1.22rem;color:#142e3b;font-weight:550}
+.panel{background:white;padding:1.25rem 1.4rem;border-radius:10px;border:1px solid #dbe6e3}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start;margin-top:20px}
+#curve{width:100%;display:block;font-family:system-ui,sans-serif;font-size:13px;fill:#526978}
+.control{display:flex;align-items:center;gap:1.3rem}.control img{width:39%;max-width:208px}
+#legend{display:flex;gap:12px;flex-wrap:wrap;font-size:13px}#legend b:before{content:'━ ';font-size:15px}
+#note{font-size:.95rem;color:#294e58;margin-top:.45rem;max-width:95ch}
+.scroll{overflow-x:auto;border-radius:9px}table{border-collapse:collapse;width:100%;white-space:nowrap;background:white;font-size:.92rem}
+th,td{text-align:right;padding:.56rem .96rem;border-bottom:1px solid #e2ebea}th{background:#dce8e6;font-weight:600;font-size:.82rem}
+td:first-child,th:first-child{text-align:left}tr:first-child td{background:#edf2f2}tr:hover td{background:#dff4ed}
+details{margin-top:1.3rem}summary{cursor:pointer;font-weight:600}details p{font-size:.93rem;margin:.7rem 0}
+.formula{font:1.04rem/1.9 Georgia,serif;color:#144848;overflow-x:auto}
+dialog{border:0;border-radius:12px;padding:18px;max-width:95vw;background:white;color:inherit}dialog::backdrop{background:#0d1b27c9}dialog img{width:min(74vh,81vw,740px);cursor:zoom-out}dialog button{float:right}
+@media(max-width:840px){#images{grid-template-columns:1fr 1fr}.pair{grid-template-columns:1fr}.panel{padding:14px}button{padding:.34rem .65rem}}
+</style></head>
+<body><main>
+<header>
+<div class="mark">FALCOR　/　LATTICE GPIS　　 01　·　02</div>
+<h1>只换协方差核，三叶结会有多透明？</h1>
+<p>六组核共用一个形状和相机。在同类均值场内，保持场值方差和理论梯度方差一致。每次只追踪一条射线上的随机过程。默认视图在材质与光照计算之前读取首碰。</p>
+</header>
+<nav>
+<fieldset id="shape" aria-label="均值场"><button value="medium">半透明体</button><button value="surface">实体表面</button></fieldset>
+<fieldset id="sweep" aria-label="参数"><button value="weight">改变方差占比</button><button value="length">改变长核长度</button></fieldset>
+<select id="view" aria-label="观察量">
+<option value="hit">首碰概率</option><option value="range">首碰距离 · 伪彩</option><option value="normal">法线 · 灰度</option>
+<option value="difference">与局部模型的差</option><option value="light">固定漫反射 · 完整光照</option></select>
+</nav>
+<section id="images"></section><p id="note"></p>
+<div class="pair">
+<section class="panel"><h3>沿射线的理论相关性 ρ(r)</h3><div id="legend"></div>
+<svg id="curve" viewBox="0 0 520 201" role="img" aria-label="理论核随世界距离的衰减曲线"></svg>
+<small>横轴为世界距离 r。各核在原点的曲率相同，长距离的相关性可相差很大。</small></section>
+<section class="panel"><h3>相同局部统计量下的 Macrofacet 对照</h3>
+<div class="control"><img id="reference" alt="Macrofacet 的首碰概率"><div><b id="macro"></b>
+<p class="muted">固定上界 Delta Tracking 的首碰图。局部消光模型只需要一份对照，点击任一图片可放大。</p></div></div>
+<p class="muted" id="mask"></p></section></div>
+<h2>同一区域的测量结果</h2>
+<div class="scroll"><table><thead><tr><th>方案</th><th>长核方差占比</th><th>短核 ℓ<sub>S</sub></th><th>长核 ℓ<sub>L</sub></th>
+<th>区域首碰率</th><th>区域透射率</th><th>全帧首碰率</th><th>条件命中均距</th></tr></thead><tbody id="results"></tbody></table></div>
+<p class="muted">每个像素的透射率等于逃逸频率。全帧包含背景。条件命中均距只统计有交点的射线，单位为世界距离。</p>
+<h2>如何隔离核的影响</h2>
+<div class="pair" style="margin-top:0"><section class="panel">
+<h3>相同均值与梯度方差</h3>
+<p>令 u = μ / σ。给定一类均值场后固定 u(x) 和 σ = 0.085。用两路独立单位高斯过程构造随机场，长核占比 w 在本次渲染中为空间常数。</p>
+<div class="formula">F = σ [u + √(1 − w) G<sub>S</sub> + √w G<sub>L</sub>]<br>
+(1 − w) / ℓ<sub>S</sub>² + w / ℓ<sub>L</sub>² = 1 / 0.04²</div>
+<p>改变 w 或 ℓ<sub>L</sub> 时同步调整 ℓ<sub>S</sub>。约束针对连续平方指数核。短核格距为 0.5ℓ<sub>S</sub>，长核格距为 0.5ℓ<sub>L</sub>，使用长核单位噪声缓存，每个短段仍解一条三次曲线。</p>
+</section><section class="panel">
+<h3>同样的三叶结，两种不同的均值场</h3>
+<p>令 d 为到中心线的距离减去管半径 0.205。半透明体取 u = 0.95 + max(d, 0) / 0.033，管内保持正均值，依靠随机波动产生交点。实体表面取 u = d / 0.047，均值在管壁上穿过零。</p>
+<p>两组都将 u 限制在 [−5, 5]。当长核占比增大，沿一条射线的相邻位置更容易一起偏高或一起偏低，短距离内反复穿越可能集中在少数路径上。局部平均穿越率相同仍然允许整段逃逸率不同。</p>
+<p>这些图展示合成先验各自的行为，没有真实资产作为精度参考，也没有在不同射线之间共享三维随机场。</p>
+</section></div>
+<details class="panel" open><summary>排查逐格裁剪与有限格距的影响</summary>
+<p id="checktext"></p><div class="scroll"><table><thead><tr><th>均值场</th><th>逐格裁剪</th><th>格距 / ℓ</th><th>单核</th><th>长核 90%</th><th>长核 97.5%</th></tr></thead>
+<tbody id="checks"></tbody></table></div></details>
+</main>
+<dialog id="zoom"><button id="close">关闭 ×</button><h3 id="caption"></h3><img id="large" alt="放大查看"></dialog>
+<script>
+const D=__KERNEL_DATA__;
+const $=id=>document.getElementById(id), pct=x=>(100*x).toFixed(2)+'%', src=x=>'data:image/png;base64,'+x;
+let shape='medium', sweep='weight';
+function draw(){
+ const rows=D.rows.filter(x=>x.kind===shape), byKey=Object.fromEntries(rows.map(r=>[r.tag,r]));
+ const names=D[sweep], pics=D.images[shape], first=byKey.one, ctl=byKey.macro;
+ for(const name of ['sweep','shape']){
+   for(const b of $(name).children)b.setAttribute('aria-pressed',b.value===(name==='sweep'?sweep:shape));
+ }
+ const disabled=!names.every(tag=>pics[tag].light);
+ $('view').querySelector('[value=light]').disabled=disabled;
+ if(disabled&&$('view').value==='light')$('view').value='hit';
+ const ch=$('view').value;
+ const label=t=>(t==='w90'&&sweep==='length')?'长核长度 0.60':D.labels[t];
+ const detail={hit:'灰度直接对应首碰概率。白色表示必定命中，黑色表示全部逃逸。',
+   range:'色彩表示命中的平均距离，蓝色较远，黄色较近。亮度按首碰概率加权，颜色只用于读数。',
+   normal:'以同一左上方向对首碰单位法线作线性灰度映射。未命中时贡献为零，不使用材质和阴影。',
+   difference:'首碰率减去局部消光积分预测。蓝色偏低，红色偏高，白色接近零。两端分别截在 −50 和 +50 个百分点。',
+   light:'补充光照实验。反照率固定为 0.65，使用同一白色方向光、黑色环境和 Renewal+ 多次反弹，统一曝光。'};
+ const hdr=ch==='light'?first.lit_width+' × '+first.lit_width+' · '+first.lit_spp:first.width+' × '+first.width+' · '+first.spp;
+ $('note').textContent=hdr+' spp。'+detail[ch]+' '+(sweep==='weight'?'双核长相关长度固定为 0.60。':'双核长核方差占比固定为 90%。');
+ $('images').innerHTML=names.map(t=>'<figure><img alt="'+label(t)+'" src="'+src(pics[t][ch])+'"><figcaption><b style="color:'+D.colors[t]+'">'+label(t)+'</b><strong>'+pct(byKey[t].hit)+'</strong> 区域首碰率<br>ℓₛ = '+D.models[t].short.toFixed(5)+'</figcaption></figure>').join('');
+ $('macro').textContent=pct(ctl.hit)+' 区域首碰率';
+ $('reference').src=src(pics.macro.hit);
+ $('mask').textContent='区域由独立的局部消光积分预测确定，取首碰率高于 50% 的 '+first.pixels.toLocaleString()+' 个像素，同一均值场固定不变。积分预测的区域均值为 '+pct(first.local)+'。';
+ $('results').innerHTML=rows.map(r=>'<tr>'+[D.labels[r.tag],r.share===null?'—':+(100*r.share).toFixed(1)+'%',r.short?.toFixed(5)??'—',r.long?.toFixed(3)??'—',pct(r.hit),pct(r.transmission),pct(r.frame),r.depth?.toFixed(4)??'—'].map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('');
+ let svg='';
+ for(let i=0;i<=4;i++){
+  const y=171-39*i;
+  svg+='<path d="M40 '+y+'H502" stroke="#d5e0e2"/><text x="32" y="'+(y+4)+'" text-anchor="end">'+i/4+'</text>';
+  svg+='<text x="'+(40+115.5*i)+'" y="193" text-anchor="middle">'+(.2*i).toFixed(1)+'</text>';
+ }
+ for(const t of names){
+  const k=D.models[t],pts=[];
+  for(let j=0;j<=800;j++){
+   const r=j*.001, v=(1-k.share)*Math.exp(-.5*(r/k.short)**2)+k.share*Math.exp(-.5*(r/k.long)**2);
+   pts.push((40+462*j/800).toFixed(2)+','+(171-156*v).toFixed(3));
+  }
+  svg+='<polyline stroke="'+D.colors[t]+'" fill="none" stroke-width="2.4" points="'+pts.join(' ')+'"/>';
+ }
+ $('curve').innerHTML=svg;
+ $('legend').innerHTML=names.map(t=>'<b style="color:'+D.colors[t]+'">'+label(t)+'</b>').join('');
+}
+$('view').onchange=draw;
+for(const b of $('sweep').children)b.onclick=()=>{sweep=b.value;draw()};
+for(const b of $('shape').children)b.onclick=()=>{shape=b.value;draw()};
+document.addEventListener('click',e=>{
+ if(e.target.tagName!=='IMG')return;
+ if(e.target.id==='large'){$('zoom').close();return}
+ $('large').src=e.target.src;$('caption').textContent=e.target.alt;$('zoom').showModal();
+});
+$('close').onclick=()=>$('zoom').close();
+if(D.checks.length){
+ const a=D.checks[0];
+ $('checktext').textContent='抽查 '+a.width+' × '+a.width+'，每像素 '+a.spp+' 条射线。下表比较全帧首碰率，包含背景。逐格裁剪只影响遍历，关闭它时仍保留核本身的有限支撑。';
+ $('checks').innerHTML=D.checks.map(r=>'<tr>'+[r.kind==='medium'?'半透明体':'实体表面',r.band?r.band+'σ':'关闭',r.spacing,pct(r.one),pct(r.w90),pct(r.w975)].map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('');
+}else document.querySelector('details').hidden=true;
+draw();
+</script></body></html>

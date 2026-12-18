@@ -6,8 +6,8 @@ uniform float4 gTerrainProfile; // sigma, ell, blend width, surface enabled
 uniform float3 gFogProfile;     // sigma, ell, sqrt(2*pi)*ell*extinctionScale
 static const float kDensityVacuumTarget = 1.4867199409049055e-6f;
 
-// Invert r = phi(u)/Phi(u) on the log-spaced table built by createMeanTable.
-// du/d(log r) = -1/(u+r). Avoid cancellation in the far negative tail.
+// Evaluate the selected mean on the log-spaced table built by createMeanTable.
+// Both conversions use the Rice asymptote in the far negative tail.
 float densityNormalizedMean(float r, out float logSlope)
 {
     if (r >= 32.f)
@@ -19,7 +19,12 @@ float densityNormalizedMean(float r, out float logSlope)
     float index = (log2(r) + 20.f) * 256.f;
     uint i = min(uint(index), 6399u);
     float u = lerp(gDensityMeanTable[i], gDensityMeanTable[i + 1u], index - float(i));
+#ifdef GPIS_CLOUD_STATIONARY_LUT
+    // The fitted mean no longer satisfies the inverse Mills ratio derivative.
+    logSlope = (gDensityMeanTable[i + 1u] - gDensityMeanTable[i]) * (256.f / log(2.f));
+#else
     logSlope = -1.f / (r + u);
+#endif
     return u;
 }
 

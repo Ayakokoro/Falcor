@@ -2,6 +2,7 @@
 #include "DensityGridUtils.h"
 #include "MeshSDFBake.h"
 #include <slang-gfx.h>
+#include <fstream>
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -88,9 +89,76 @@ MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem
                          lod == CloudLOD::Directional || lod == CloudLOD::Calibrated)
 {}
 
+// GPC1 is the little-endian, x-fastest layout from BakeSpatialCloud.py.
+// Only the normalized mean and mixing angle vary across the volume.
+void MountainGPISVolume::loadCloudGrid(ref<Device> device, const std::filesystem::path& path)
+{
+    struct Header
+    {
+        uint32_t magic, size[3];
+        float origin[3], step, shortEll, longEll, amplitude;
+    } h = {};
+    static_assert(sizeof(Header) == 44);
+    std::ifstream file(path, std::ios::binary);
+    FALCOR_CHECK(file.read(reinterpret_cast<char*>(&h), sizeof(h)) && h.magic == 0x31435047,
+                 "Invalid GPC1 cloud header in '{}'.", path);
+    const auto maxDim = device->getGfxDevice()->getDeviceInfo().limits.maxTextureDimension3D;
+    size_t count = 1;
+    for (int i = 0; i < 3; ++i)
+    {
+        FALCOR_CHECK(h.size[i] >= 2 && h.size[i] <= maxDim, "Invalid GPC1 dimensions in '{}'.", path);
+        mCells[i] = int(h.size[i]) - 1;
+        mBounds.minPoint[i] = h.origin[i];
+        count *= h.size[i];
+    }
+    FALCOR_CHECK(std::filesystem::file_size(path) == sizeof(h) + 2 * count * sizeof(float),
+                 "Expected two full GPC1 grids in '{}'.", path);
+    mVoxelSize = h.step;
+    mBounds.maxPoint = mBounds.minPoint + float3(mCells) * h.step;
+    mFineParameters = float2(h.amplitude, h.shortEll);
+    mMinEll = h.shortEll;
+    mMaxEll = h.longEll;
+    mKernelRadiusInEll = 3.f;
+    mLatticeSpacing = .5f * mMinEll;
+    FALCOR_CHECK(all(isfinite(mBounds.minPoint)) && all(isfinite(mBounds.maxPoint)) && all(mBounds.extent() > 0.f) &&
+                 std::isfinite(h.amplitude) && h.amplitude > 0.f && std::isfinite(h.longEll) &&
+                 mLatticeSpacing > 0.f && h.shortEll <= h.longEll, "Invalid GPC1 geometry or kernel in '{}'.", path);
+    std::vector<float> data(count);
+    auto upload = [&]() {
+        return device->createTexture3D(h.size[0], h.size[1], h.size[2], ResourceFormat::R32Float, 1, data.data(),
+                                       ResourceBindFlags::ShaderResource);
+    };
+    auto readChannel = [&]() {
+        file.read(reinterpret_cast<char*>(data.data()), count * sizeof(float));
+        FALCOR_CHECK(file.good(), "Cannot read GPC1 channel in '{}'.", path);
+    };
+    readChannel();
+    for (float& u : data)
+    {
+        u *= h.amplitude;
+        FALCOR_CHECK(std::isfinite(u), "Non-finite GPC1 mean in '{}'.", path);
+    }
+    mpMean = upload();
+    readChannel();
+    bool hasLong = false;
+    for (float angle : data)
+    {
+        FALCOR_CHECK(angle >= 0.f && angle <= 1.5707964f, "Invalid GPC1 mixing angle in '{}'.", path);
+        hasLong |= angle > 0.f;
+    }
+    if (hasLong) mpCloudAngle = upload();
+    else mMaxEll = mMinEll;
+    mFixedCloudGrid = true;
+}
+
 MountainGPISVolume::MountainGPISVolume(ref<Device> device, const std::filesystem::path& path, Format format,
                                        const char* meanName, bool filtered, bool directional)
 {
+    if (format == Format::Cloud && path.extension() == ".cloudpair")
+    {
+        loadCloudGrid(device, path);
+        return;
+    }
     openvdb::initialize();
     openvdb::io::File file(path.string());
     file.open();
@@ -209,6 +277,7 @@ void MountainGPISVolume::bind(const ShaderVar& field, bool suppressNoise, bool d
     field["mountainFitted"] = uint32_t(mpSigma && !suppressNoise);
     field["mountainSigma"] = mpSigma ? mpSigma : mpMean;
     field["mountainEll"] = mpEll ? mpEll : mpMean;
+    if (mpCloudAngle) field["cloudAngle"] = mpCloudAngle;
     if (mpPhase) field["signedPhase"] = mpPhase;
     if (hasSpatialFit())
     {

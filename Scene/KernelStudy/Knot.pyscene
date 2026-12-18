@@ -1,0 +1,8 @@
+# All kernels use this camera. Geometry is generated in MakeKernels.py.
+camera = Camera()
+camera.position = float3(0, 0, 7.5)
+camera.target = float3(0, 0, 0)
+camera.up = float3(0, 1, 0)
+camera.frameHeight = 24.0
+camera.focalLength = 52.0
+sceneBuilder.addCamera(camera)
