@@ -64,22 +64,31 @@ VoxelSceneManifest VoxelSceneManifest::read(const std::filesystem::path& path)
     }
     if (json.contains("coast"))
     {
-        FALCOR_CHECK(!manifest.oceanDirectory.empty(), "The coast shares the ocean triangle scene. Specify ocean.directory.");
-        const auto& coast = json.at("coast");
-        auto file = std::filesystem::u8path(coast.at("file").get<std::string>());
-        FALCOR_CHECK(!file.empty(), "Empty coast mesh filename in {}", path.string());
-        manifest.coastFile = (path.parent_path() / file).lexically_normal();
-        if (coast.contains("albedo"))
+        const auto& entries = json.at("coast");
+        FALCOR_CHECK(entries.is_object() || entries.is_array(), "Expected a coast object or list in {}", path.string());
+        auto addSurface = [&](const nlohmann::json& coast)
         {
-            const auto& color = coast.at("albedo");
-            FALCOR_CHECK(color.is_array() && color.size() == 3, "Expected RGB coast albedo in {}", path.string());
-            for (uint32_t i = 0; i < 3; ++i)
+            FALCOR_CHECK(!manifest.oceanDirectory.empty(), "The coast shares the ocean triangle scene. Specify ocean.directory.");
+            FALCOR_CHECK(coast.is_object(), "Expected a surface object in {}", path.string());
+            auto file = std::filesystem::u8path(coast.at("file").get<std::string>());
+            FALCOR_CHECK(!file.empty(), "Empty coast mesh filename in {}", path.string());
+            CoastSurface surface;
+            surface.file = (path.parent_path() / file).lexically_normal();
+            if (coast.contains("albedo"))
             {
-                float value = color.at(i).get<float>();
-                FALCOR_CHECK(std::isfinite(value) && value >= 0.f && value <= 1.f, "Invalid coast reflectance in {}", path.string());
-                manifest.coastAlbedo[i] = value;
+                const auto& color = coast.at("albedo");
+                FALCOR_CHECK(color.is_array() && color.size() == 3, "Expected RGB coast albedo in {}", path.string());
+                for (uint32_t i = 0; i < 3; ++i)
+                {
+                    float value = color.at(i).get<float>();
+                    FALCOR_CHECK(std::isfinite(value) && value >= 0.f && value <= 1.f, "Invalid coast reflectance in {}", path.string());
+                    surface.albedo[i] = value;
+                }
             }
-        }
+            manifest.coastSurfaces.push_back(std::move(surface));
+        };
+        if (entries.is_object()) addSurface(entries);
+        else for (const auto& entry : entries) addSurface(entry);
     }
     for (const auto& prototype : prototypes)
     {
@@ -87,8 +96,17 @@ VoxelSceneManifest VoxelSceneManifest::read(const std::filesystem::path& path)
         FALCOR_CHECK(!file.empty(), "Empty voxel prototype filename in {}", path.string());
         FALCOR_CHECK(manifest.oceanDirectory.empty() || file.filename() != "osOcean.bin",
                      "Exclude osOcean.bin when using the ocean triangle mesh.");
-        FALCOR_CHECK(manifest.coastFile.empty() || file.filename() != "isCoastline.bin",
-                     "Use the vegetation-only grid instead of isCoastline.bin with the coast triangle mesh.");
+        for (const auto& surface : manifest.coastSurfaces)
+        {
+            // Only exclude the mixed grid belonging to this particular ground mesh.
+            const auto mesh = surface.file.filename().string();
+            const auto grid = file.filename().string();
+            const bool duplicate =
+                (grid == "isCoastline.bin" && mesh.find("isCoastline_geometry_") == 0) ||
+                (grid == "isMountainA.bin" && mesh.find("isMountainA_geometry_") == 0) ||
+                (grid == "isDunesB.bin" && (mesh == "dunes-terrain.ply" || mesh.find("isDunesB_geometry_") == 0));
+            FALCOR_CHECK(!duplicate, "Use the vegetation-only grid instead of {} with ground mesh {}.", grid, mesh);
+        }
         Prototype desc{(path.parent_path() / file).lexically_normal()};
         if (prototype.contains("maxLODLevel"))
         {

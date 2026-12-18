@@ -23,10 +23,11 @@ folder = Path(__file__).resolve().parent
 refined = folder / "scene-refined.json"
 if not (folder / "scene-hybrid.json").is_file():
     folder = Path(os.getenv("MOANA_GRIDS", "C:/Users/user/MoanaVoxelBakes")) / "hybrid"
-if forest and "moana_subset" in globals():
+if (forest or native) and "moana_subset" in globals():
     import hashlib
     manifest = Path(moana_subset).resolve(strict=True)
-    graph_name = "Moana M1 subset " + hashlib.sha256(manifest.read_bytes()).hexdigest()[:12]
+    prefix = "Moana native subset " if native else "Moana M1 subset "
+    graph_name = prefix + hashlib.sha256(manifest.read_bytes()).hexdigest()[:12]
 elif forest and refined.is_file():
     graph_name = "Moana refined forest 1280x540"
     manifest = refined
@@ -58,7 +59,7 @@ if m.activeGraph is None:
         "maxBounce": 0, "showEnvironmentBackground": True, "lambertDiffuse": native,
     }), "Ray")
     g.addPass(createPass("AccumulatePass", {
-        "precisionMode": "Single", "autoReset": True, "maxFrameCount": 1024,
+        "precisionMode": "Single", "autoReset": True, "maxFrameCount": globals().get("moana_spp", 1024),
         "outputFormat": "RGBA32Float", "outputSize": "Fixed", "fixedOutputSize": [width, height],
     }), "Average")
     g.addPass(createPass("ToneMapper", {

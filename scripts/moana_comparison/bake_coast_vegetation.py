@@ -31,37 +31,40 @@ def vegetation_source(assets):
     return 'WorldBegin\nInclude "materials.pbrt"\n' + entry
 
 
-def layout(grid):
+def layout(grid, depth=10):
     with grid.open("rb") as stream:
         header = struct.unpack("<6f3I", stream.read(36))
-    if header[3:6] != (header[3],) * 3 or header[6:] != (1024,) * 3:
+    if header[3:6] != (header[3],) * 3 or header[6:] != (1 << depth,) * 3:
         raise ValueError(f"Unexpected M1 grid dimensions in {grid}")
     return (*header[:4], *header[6:])
 
 
-def check(grid, original=None):
-    if original is not None and layout(grid) != layout(original):
-        raise ValueError("Coast and vegetation grids are misaligned")
+def check(grid, original=None, *, lod_levels=3, expected_depth=10):
+    grid_layout = layout(grid, expected_depth)
+    if original is not None and grid_layout != layout(original, expected_depth):
+        raise ValueError("Original and vegetation grids are misaligned")
+    header_size = 60 + 4 * (expected_depth + 1)
     with grid.open("rb") as stream:
-        header = stream.read(104)
-    depth, *levels = struct.unpack_from("<12I", header, 56)
+        header = stream.read(header_size)
+    depth, *levels = struct.unpack_from(f"<{expected_depth + 2}I", header, 56)
     payloads = struct.unpack_from("<Q", header, 40)[0]
     size = grid.stat().st_size
-    if (depth != 10 or levels[0] != 1 or not payloads or sum(levels[-4:]) != payloads
-            or size != 104 + sum(levels) * 12 + payloads * 176):
+    baked = levels[::-1][:1 + lod_levels]
+    if (depth != expected_depth or levels[0] != 1 or not payloads or sum(baked) != payloads
+            or size != header_size + sum(levels) * 12 + payloads * 176):
         raise ValueError("Invalid vegetation voxel hierarchy")
     meta = dict(line.split("=", 1) for line in grid.with_suffix(".bin.meta").read_text().splitlines() if line)
-    if (int(meta["generatedLodLevels"]) != 3 or int(meta["totalNodes"]) != sum(levels)
+    if (int(meta["generatedLodLevels"]) != lod_levels or int(meta["totalNodes"]) != sum(levels)
             or int(meta["binarySize"]) != size):
         raise ValueError("Mismatched vegetation metadata")
     material = grid.with_suffix(".bin.vmat")
     with material.open("rb") as stream:
         h = struct.unpack("<8I4Q4I", stream.read(80))
     pool = material.stat().st_size - 80 - payloads * 12
-    if (h[:8] != (0x32544D56, 2, 80, 12, payloads, 8, depth, 3) or h[8] != size
+    if (h[:8] != (0x32544D56, 2, 80, 12, payloads, 8, depth, lod_levels) or h[8] != size
             or h[10] != 0 or pool % 44 or not 0 < pool <= 44 * 8 * payloads):
         raise ValueError("Invalid or mismatched vegetation material sidecar")
-    return dict(grid=str(grid), levels=levels[:-5:-1], payloads=payloads, pitch=layout(grid)[3],
+    return dict(grid=str(grid), levels=baked, payloads=payloads, pitch=grid_layout[3],
                 active_lobes=pool // 44, bytes=size + material.stat().st_size)
 
 

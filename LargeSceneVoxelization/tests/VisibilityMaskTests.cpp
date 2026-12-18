@@ -216,7 +216,46 @@ void testUnsupportedLobe() {
     require(data.lobeCount() == 1 && data.validLobes() == 0 && stats.invalidLobes == 1,
             "Unresolved subpixel geometry must invalidate the lobe.");
     for (uint32_t mask : data.masks) require(mask == 0, "Invalid lobe has sample bits.");
+#if defined(LSV_MASK_BVH)
+    const auto& probe = MaskBVHExperiment::pending;
+    require(probe.paired.metadata == data.metadata && probe.paired.masks == data.masks,
+            "A paired query cannot add points rejected by the original raster candidate filter.");
+    require(probe.full.validLobes() == 1, "All-geometry sampling lost the subpixel triangle.");
+    for (auto mask : probe.full.masks) require(mask == UINT32_MAX, "An isolated surface occluded itself.");
+#endif
 }
+
+#if defined(LSV_MASK_BVH)
+void testPairedOccluder() {
+    // A gap smaller than the raster depth bias. The upper plate occludes
+    // every front direction. Give it an independent shading group so only
+    // points on the lower plate are sampled in the +Z lobe.
+    auto lower = quad(.3f, .3f, .7f, .7f, .5f);
+    auto upper = quad(.1f, .1f, .9f, .9f, .500002f);
+    // Leave both geometric normals intact for raster depth reprojection.
+    // Slots 2/3 represent +Z/-Z; slots 0/1 represent +X/-X.
+    PolygonRange range;
+    range.init(int3(0));
+    range.count = 2;
+    VisibilityMaskBake::ProjectionMaps maps;
+    VisibilityMaskBake::Stats stats;
+    auto raster = VisibilityMaskBake::bake(oneLobe(), range, {lower, upper}, {0x32u, 0x10u},
+                                            maps, 1234, stats);
+    const auto& probe = MaskBVHExperiment::pending;
+    require(raster.validLobes() == 1 && probe.paired.metadata == raster.metadata,
+            "Paired metadata changed when front samples became occluded.");
+    require(!probe.full.validLobes(), "Full BVH accepted fully occluded front samples.");
+    for (uint32_t d = 0; d < 16; ++d) {
+        require(!probe.full.masks[d], "A fully rejected lobe retained samples.");
+        if (VisibilityMask::direction(d).z > 0) {
+            require(raster.masks[d] == UINT32_MAX && probe.paired.masks[d] == 0,
+                    "BVH did not resolve the hidden surface on the same raster-accepted points.");
+        } else if (VisibilityMask::direction(d).z < 0) {
+            require(probe.paired.masks[d] == UINT32_MAX, "Unoccluded back samples were dropped.");
+        }
+    }
+}
+#endif
 
 void testAreaMeasure() {
     // Two coplanar patches with areas 0.02 and 0.03. Both are visible from
@@ -463,6 +502,9 @@ int main(int argc, char** argv) {
         testThinLayersAndEdges();
         testOppositeShadows();
         testUnsupportedLobe();
+#if defined(LSV_MASK_BVH)
+        testPairedOccluder();
+#endif
         testAreaMeasure();
         testFiles(argc > 1 ? argv[1] : "visibility-mask-test-output");
         std::cout << "Visibility mask tests passed.\n";

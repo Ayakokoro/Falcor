@@ -3,6 +3,9 @@
 #include "VisibilityMask.h"
 #include "VisibleABSDF.h"
 #include "Polygon.h"
+#if defined(LSV_MASK_BVH)
+#include "MaskBVHExperiment.h"
+#endif
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -125,9 +128,18 @@ inline double triangleArea(const Polygon& p, uint32_t fan) {
 constexpr uint32_t AttemptsPerSample = 256;
 struct AreaEntry { uint32_t polygon; double cumulativeArea; };
 
+#if defined(LSV_MASK_PROJECTION)
+} // namespace VisibilityMaskBake
+#include "ProjectionMaskExperiment.h"
+namespace VisibilityMaskBake {
+#endif
+
 inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& range,
                                  const std::vector<Polygon>& polygons,
                                  const std::vector<uint32_t>& lobePairs,
+#if defined(LSV_MASK_PROJECTION)
+                                 const std::vector<VisibleABSDFInput>& surfaces,
+#endif
                                  ProjectionMaps& maps, uint32_t seed, Stats& stats,
                                  BakeTiming::Worker* timings = nullptr) {
     BakeTiming::Scope timer(timings, BakeTiming::Task::MaskSetup);
@@ -143,11 +155,30 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
         sourceLobes[lobeCount++] = k;
     }
     stats.activeLobes += lobeCount;
+#if defined(LSV_MASK_DENSITY)
+    MaskDensityStudy::row.reset(uint32_t(polygons.size()));
+#endif
+#if defined(LSV_MASK_BVH)
+    auto& probe = MaskBVHExperiment::pending;
+    probe = {};
+    probe.done = true;
+    probe.full.metadata = result.metadata;
+#endif
     if (lobeCount == 0) return result;
 
+    constexpr uint32_t firstView = VisibilityMask::SelectionOffset;
+    const float3 center = float3(range.cellInt) + float3(0.5f);
+#if defined(LSV_MASK_PROJECTION)
+    timer.next(timings, BakeTiming::Task::MaskSampling);
+    std::vector<float3> directions(VisibilityMask::DirectionCount);
+    for (uint32_t d = 0; d < directions.size(); ++d) directions[d] = VisibilityMask::direction(d);
+    MaskBVHExperiment::Cell bvh(polygons, center, directions);
+    probe.paired = ProjectionMaskExperiment::project(absdf, surfaces, lobePairs, maps, directions,
+                                                     center, bvh, seed, result.sourceLobes(), probe.sampling);
+    maps.directions = directions;
+#else
     timer.next(timings, BakeTiming::Task::MaskRaster);
     std::vector<uint8_t> eligible(polygons.size(), 0);
-    constexpr uint32_t firstView = VisibilityMask::SelectionOffset;
     for (uint32_t d = 0; d < VisibilityMask::ProjectionCount; ++d) {
         const auto dir = d < VisibilityMask::DirectionCount ? VisibilityMask::direction(d)
                                                           : VisibilityMask::direction(d - firstView, 4);
@@ -157,18 +188,30 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
         for (uint32_t p = 0; p < ProjectionMaps::PixelCount; ++p)
             if (owners[p] != UINT32_MAX) eligible[owners[p]] = 1;
     }
+#endif
 
     timer.next(timings, BakeTiming::Task::MaskSampling);
     // Shard merge order depends on clip-worker partitioning. Give the area
     // CDF a stable source-triangle order before drawing deterministic samples.
     std::vector<uint32_t> candidates;
-    for (uint32_t p = 0; p < polygons.size(); ++p)
-        if (eligible[p]) candidates.push_back(p);
+    for (uint32_t p = 0; p < polygons.size(); ++p) {
+#if !defined(LSV_MASK_PROJECTION)
+        if (!eligible[p]) continue;
+#endif
+        candidates.push_back(p);
+    }
     std::stable_sort(candidates.begin(), candidates.end(), [&](uint32_t a, uint32_t b) {
         return sourceOrder(polygons[a].triRef, polygons[b].triRef);
     });
 
-    const float3 center = float3(range.cellInt) + float3(0.5f);
+#if defined(LSV_MASK_BVH)
+#if !defined(LSV_MASK_PROJECTION)
+    MaskBVHExperiment::Cell bvh(polygons, center, maps.directions);
+#endif
+    // Replay the same RNG, CDF construction and acceptance code twice. Only
+    // the second pass changes the candidate set and uses BVH for acceptance.
+    const auto run = [&](bool full, VisibilityMask::Data& result, Stats& stats) {
+#endif
     std::vector<AreaEntry> distribution;
     for (uint32_t k = 0; k < lobeCount; ++k) {
         const uint32_t original = sourceLobes[k];
@@ -201,8 +244,17 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
 
         Random random(seed ^ (0x85ebca6bu * (original + 1)));
         uint32_t accepted = 0;
+#if defined(LSV_MASK_DENSITY)
+        const uint32_t first = MaskDensityStudy::capacity * k / lobeCount;
+        const uint32_t budget = MaskDensityStudy::capacity * (k+1) / lobeCount - first;
+        auto& row = MaskDensityStudy::row;
+        auto& retained = row.counts[k];
+        for (uint32_t attempt = 0; totalArea > 0 && selectionFront && retained < budget &&
+             attempt < budget * AttemptsPerSample; ++attempt) {
+#else
         for (uint32_t attempt = 0; totalArea > 0 && selectionFront && accepted < desired &&
              attempt < desired * AttemptsPerSample; ++attempt) {
+#endif
             ++stats.candidates;
             const double target = random.next() * totalArea;
             auto entry = std::lower_bound(distribution.begin(), distribution.end(), target,
@@ -221,6 +273,10 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
             const float3 point = (1.0f - root) * polygon.vertices[0] +
                 root * (1.0f - v) * polygon.vertices[fan] + root * v * polygon.vertices[fan + 1];
             uint64_t signature = 0;
+#if defined(LSV_MASK_BVH)
+            if (full) signature = bvh.signature(point, entry->polygon);
+            else
+#endif
             for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
                 if (visible(maps, d, polygons, center, point, entry->polygon)) signature |= uint64_t(1) << d;
             if constexpr (firstView != 0) {
@@ -229,8 +285,28 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
                     accept = (selectionFront & (uint64_t(1) << d)) && visible(maps, firstView+d, polygons, center, point, entry->polygon);
                 if (!accept) continue;
             } else if (!(signature & front)) continue;
+#if defined(LSV_MASK_DENSITY)
+            const uint32_t dst = first + retained++;
+            const auto np = surfaces[entry->polygon].normal;
+            const auto side = (lobePairs[entry->polygon] & 15u) == original ? np : -np;
+            const auto ng = normalize(cross(polygon.vertices[fan] - polygon.vertices[0],
+                                            polygon.vertices[fan+1] - polygon.vertices[0]));
+            row.signatures[dst] = uint16_t(signature);
+            row.normals[dst] = dot(ng, side) < 0.f ? -ng : ng;
+            // Preserve the normal 32-slot writer, including its rejection cap.
+            if (retained > desired || attempt >= desired * AttemptsPerSample) continue;
+#endif
             const uint32_t index = begin + accepted++;
             const uint32_t sampleBit = 1u << (index % 32);
+#if defined(LSV_MASK_BVH)
+            if (!full) {
+                // This is after selection. Even a fully occluded point keeps
+                // its original slot and validity. No further draws or retries.
+                const auto actual = bvh.signature(point, entry->polygon);
+                for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
+                    if (actual & (1u << d)) probe.paired.masks[d] |= sampleBit;
+            }
+#endif
             for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
                 if (signature & (uint64_t(1) << d)) result.masks[(index / 32) * VisibilityMask::DirectionCount + d] |= sampleBit;
         }
@@ -246,11 +322,31 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
                 uint32_t& mask = result.masks[w * VisibilityMask::DirectionCount + d];
                 const uint32_t bits = VisibilityMask::lobeBits(k, lobeCount, w);
                 if (accepted != desired) mask &= ~bits;
+#if defined(LSV_MASK_BVH)
+                if (!full && accepted != desired) probe.paired.masks[d] &= ~bits;
+#endif
                 supported |= (mask & bits) != 0;
             }
             if ((front & (uint64_t(1) << d)) && !supported) ++stats.unsupportedFrontDirections;
         }
     }
+#if defined(LSV_MASK_BVH)
+    };
+#if defined(LSV_MASK_PROJECTION)
+    run(true, result, stats);
+    probe.full = ProjectionMaskExperiment::mix(result, probe.paired, seed, probe.sampling);
+#else
+    run(false, result, stats);
+    probe.paired.metadata = result.metadata;
+    candidates.resize(polygons.size());
+    for (uint32_t i = 0; i < candidates.size(); ++i) candidates[i] = i;
+    std::stable_sort(candidates.begin(), candidates.end(), [&](uint32_t a, uint32_t b) {
+        return sourceOrder(polygons[a].triRef, polygons[b].triRef);
+    });
+    Stats fullStats;
+    run(true, probe.full, fullStats);
+#endif
+#endif
     return result;
 }
 

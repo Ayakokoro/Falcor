@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-Hans"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Moana · 密集植被的 Bitmask 采样</title>
+<style>
+*{box-sizing:border-box}body{background:#edf2ee;color:#153833;margin:0;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1470px;margin:auto;padding:20px 3vw 42px}h1,h2,p,figure{margin:0}h1{font-size:clamp(22px,2.4vw,32px);letter-spacing:-.04em}h2{font-size:18px}
+header,.bar,figcaption,.filters{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px}
+header{padding:0 0 13px;border-bottom:1px solid #c6d4ce}header b{font-size:12px;color:#027359;letter-spacing:2px}
+section{background:#fff;border:1px solid #d2ddd7;border-radius:12px;margin:15px 0;padding:14px 18px}
+select{padding:5px 9px;background:white;color:inherit;border:1px solid #b2c8bd;border-radius:6px;font:inherit}label,select{cursor:pointer}
+.scroll{overflow:auto;margin:10px 0}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap}
+td,th{padding:7px 10px;border-bottom:1px solid #e1ebe5}th{font-size:13px;font-weight:500;color:#48635b}td:first-child,th:first-child{text-align:left}
+tr:last-child td{border-bottom:0}td.barcell{min-width:100px;background:linear-gradient(90deg,var(--c) var(--w),transparent var(--w)) center/100% 77% no-repeat}
+p,small,footer{font-size:13px;color:#51675e}a{color:#006851}p+p{margin-top:6px}
+#photos{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:14px 0}
+canvas{width:100%;display:block;image-rendering:pixelated;border-radius:5px}figcaption{font-weight:600;margin-bottom:5px}
+.good{background:#e2f4e9;color:#006640;font-weight:600}.filters{justify-content:flex-start;gap:10px}
+@media(max-width:1024px){#photos{grid-template-columns:repeat(3,1fr)}}@media(max-width:640px){#photos{grid-template-columns:repeat(2,1fr)}section{padding:12px}main{padding:12px}}
+</style>
+<main><header><div><b>MOANA　/　BVH BITMASK</b><h1>密集植被里，32 个采样点够吗？</h1></div>
+<p>每体素 16 个共享方向　·　每组沿用相同的采样前缀<br>32 点 68 B　/　128 点 260 B　/　512 点 1028 B</p></header>
+<section>
+<div class="bar"><h2>体素内部的条件可见性</h2><div class="filters">
+<select id="group" aria-label="场景"></select>
+<select id="reference" aria-label="参考"><option value="projected">4096 点 · 投影加权参考</option><option value="area">4096 点 · 等权参考</option></select>
+<select id="metric" aria-label="统计指标"><option value="mae">平均绝对误差</option><option value="bias">有符号偏差</option><option value="weak">至多 1 点的权重</option><option value="fallback">无点回退权重</option><option value="outgoing">平均可见点数</option><option value="worse_fraction">比关闭更差的体素比例</option></select></div></div>
+<div class="scroll"><table><thead><tr><th>每体素裁剪面片数</th><th>可评估体素</th><th>关闭</th><th>32 点</th><th>128 点</th><th>512 点</th></tr></thead><tbody id="buckets"></tbody></table></div>
+<p>表中按体素内裁剪面片数分组。每组法线均分点位，按面积在表面采点。7 批互不重叠的样本分别估计可见性，另留每体素 4096 点作为有限参考。投影加权只改变参考统计，权重为表面几何法线与观察方向的正余弦。</p>
+<p>只比较 16 个存储方向中心中不同向、均朝前且两种参考都有出射样本的方向对。按法线组权重和两个正余弦加权，缺少出射样本时返回 1。此处没有方向插值，与画面像素比例不同。逐体素比较按 7 次平均误差计算。</p></section>
+<section><div class="bar"><h2>实际渲染与 PBRT 的对照</h2>
+<div class="filters"><select id="case" aria-label="场景和光照"></select><select id="roi" aria-label="评估区域"></select>
+<label><input id="zoom" type="checkbox" checked>放大主体</label><label><input id="heat" type="checkbox">FLIP 热图</label></div></div>
+<p id="scope" style="font-weight:600;color:#006851"></p><div id="photos"></div>
+<div class="scroll"><table><thead><tr><th>方法</th><th>平均 Y</th><th>亮度偏差</th><th>亮度 MAE</th><th>RGB MAE</th><th>LDR-FLIP</th></tr></thead><tbody id="results"></tbody></table></div>
+<p id="caption"></p><p>取第 1 批点渲染。M1 相机、Lambert 直接光照、512 spp、1280 × 540 画面中的 128 × 96 局部。两组主体分别从 PBRT 黑地面图以线性 Y &gt; 0.005 选出。FLIP 用本地 flip.exe 对 0 EV 的 ACES、8 位 sRGB 图像计算，67 PPD，先算原生图再取选区平均。</p></section>
+<footer><a href="metrics.csv">逐图数据</a>　<a href="../diagnostics/density_stats.csv">按面片数量统计</a>　<a href="../diagnostics/density_repeats.csv">七次独立分段统计</a></footer>
+</main><script>
+const data=__METRICS__, art=__IMAGES__, stats=__STATS__;
+const $=k=>document.getElementById(k), names={combined:'两组灌木',original:'原六株',moana:'新六株',normal:'原光照',front:'顺光',side:'侧光',back:'逆光',black:'黑地面',subject:'主体',full:'全图',centers:'两处中心',core:'核心区',ref:'PBRT',off:'关闭',32:'32 点',128:'128 点',512:'512 点'};
+names.dense='原光照 · 仅改变 ≥10 万面片的体素';
+const methods=['off','32','128','512'], fmt=(n,d=5)=>Number(n).toFixed(d);
+for(const s of ['combined','original','moana'])if(stats.some(r=>r.scene===s))$('group').add(new Option(names[s],s));
+for(const s in data)for(const t in data[s].lights)$('case').add(new Option(names[s]+' · '+names[t],s+'/'+t));
+function showStats(){
+  const metric=$('metric').value, rows=stats.filter(r=>r.scene===$('group').value&&r.reference===$('reference').value);
+  const vals=rows.map(r=>Math.abs(r[metric])), scale=Math.max(.00001,...vals), percent=['weak','fallback','worse_fraction'].includes(metric);
+  $('buckets').innerHTML=[...new Set(rows.map(r=>r.polygons))].map(k=>{
+    const group=rows.filter(r=>r.polygons===k);
+    const label=k==='all'?'全部':k.replace('>=','≥').replace('<','＜').replace('-',' – ');
+    return '<tr><td>'+label+'</td><td>'+group[0].valid_nodes.toLocaleString()+'</td>'+methods.map((m,i)=>{
+      let n=group.find(r=>String(r.budget)===m)[metric];
+      if(n==null||(!i&&metric==='worse_fraction'))return '<td>—</td>';
+      return '<td class="barcell" style="--w:'+100*Math.abs(n)/scale+'%;--c:'+['#e9eded','#fce3c6','#dce9fa','#d6f2e7'][i]+'">'+(percent?fmt(100*n,2)+'%':fmt(n,4))+'</td>';
+    }).join('')+'</tr>';
+  }).join('');
+}
+function photos(){
+  const [s,t]=$('case').value.split('/'), item=data[s].lights[t], roi=$('roi').value;
+  const keys=['ref',...methods], sel=art[s].subject, xs=sel.map(i=>i%128), ys=sel.map(i=>i>>7);
+  const x=Math.min(...xs),y=Math.min(...ys), w=Math.max(...xs)-x+1,h=Math.max(...ys)-y+1;
+  const size=Math.min(96,Math.max(w,h)+6);
+  const box=$('zoom').checked?[Math.max(0,Math.min(128-size,Math.floor(x+(w-size)/2))),Math.max(0,Math.min(96-size,Math.floor(y+(h-size)/2))),size,size]:[0,0,128,96];
+  $('scope').textContent=t==='dense'?'仅对至少含 10 万个裁剪面片的体素切换采样档，关闭也仅作用于这些体素。其余体素始终使用 32 点。':'在全部体素上切换内部遮挡方式。';
+  $('photos').replaceChildren();
+  $('results').innerHTML=keys.map(k=>{
+    const f=document.createElement('figure'), cap=document.createElement('figcaption'), c=document.createElement('canvas'), img=new Image();
+    const r=item[k].regions[roi], heat=$('heat').checked&&k!=='ref';
+    cap.innerHTML=names[k]+'<small>'+(heat?'FLIP '+fmt(r.flip,4):'Y '+fmt(r.y,4))+'</small>';
+    f.append(cap,c);$('photos').appendChild(f);
+    c.width=box[2];c.height=box[3];img.onload=()=>c.getContext('2d').drawImage(img,...box,0,0,c.width,c.height);
+    img.src=art[s][t][k][heat?'flip':'image'];
+    return '<tr><td>'+names[k]+'</td><td>'+fmt(r.y)+'</td>'+['diff_pct','mae','rgb_mae','flip'].map(a=>{
+      if(k==='ref')return '<td>—</td>';
+      const best=Math.abs(r[a])===Math.min(...methods.map(m=>Math.abs(item[m].regions[roi][a])));
+      return '<td class="'+(best?'good':'')+'">'+(a==='diff_pct'?(r[a]>0?'+':'')+fmt(r[a],2)+'%':fmt(r[a],6))+'</td>';
+    }).join('')+'</tr>';
+  }).join('');
+  $('caption').textContent=names[roi]+'共 '+item.ref.regions[roi].pixels+' 个像素。绿色为该区域中绝对误差最小的结果。缩放仅影响预览。';
+}
+function choose(){
+  const [s,t]=$('case').value.split('/'),last=$('roi').value;
+  $('roi').replaceChildren();
+  for(const k in data[s].lights[t].ref.regions)$('roi').add(new Option(names[k],k));
+  $('roi').value=data[s].lights[t].ref.regions[last]?last:'subject';
+  photos();
+}
+for(const k of ['metric','group','reference'])$(k).onchange=showStats;
+for(const k of ['zoom','roi','heat'])$(k).onchange=photos;
+$('case').onchange=choose;showStats();choose();
+</script></html>

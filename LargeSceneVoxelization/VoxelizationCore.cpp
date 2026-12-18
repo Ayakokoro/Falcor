@@ -1413,6 +1413,9 @@ AnalysisResult analyzeNode(const NodeData& node,
         thread_local VisibilityMaskBake::ProjectionMaps scratch;
         result.visibleMaterial = bakeVisibleMaterial(visibleInputs, node.polygons, range,
             node.request.level, scratch, options.visibilityBitmask ? &result.visibilityMask : nullptr, timings);
+#if defined(LSV_JOINT_BVH)
+        result.jointInputs = std::move(visibleInputs);
+#endif
         if (options.mirrorNormalSpread)
             VisibleMaterialFile::applyMirrorWidths(result.visibleMaterial, result.mirrorWidths);
     }

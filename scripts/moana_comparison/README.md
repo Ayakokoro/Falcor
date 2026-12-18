@@ -1,6 +1,130 @@
 # Moana 整岛相机对照
 
+## D 版海面
+
+在新开的 Release Mogwai 里用 File → Load Script 打开 `open_water_d.py` 进入 M1，或者打开 `open_water_d_overhead.py` 垂直俯视海岸。两者都加载 `mountain-instances/scene-fern-instances.json`，使用全实例自动 LOD、原生天空和六盏面光源。可以在 Selected Camera 中切到 Frame 90。
+
+在 RayMarchingPass 中切换 **Water D** 可比较原材质。切换时会重新构建海面和地形的加速结构，保持已有体素驻留。**Water reference distance** 默认 100 个场景单位，调大可让水更清澈，修改距离无需重建网格。也可以在控制台执行 `m.activeGraph.get_pass("Ray").set_properties({"waterD": True, "waterDistance": 150.0})`。
+
+两端共用 `Source/RenderPasses/Voxelization/MoanaWater.h` 的参数。D 版折射率为 1.333，朝上的波面法线水平分量乘 2 后归一化。每走一个参考距离，线性 RGB 透射率为 (0.45, 0.80, 0.90)。两片海面的连续同向交点只计一次介质切换。加载时会在内存中对齐外海网格匹配的开口边，原始 PLY 和体素清单保持不变。
+
+PBRT 对照使用本项目的定制 CPU 直接光照积分器。下列命令在 Falcor 根目录执行，需要已有的 PBRT 参考构建、Embree 和支持 NumPy、OpenEXR、Pillow 的 Python。
+
+```powershell
+python scripts/moana_comparison/build_reference.py --batch --water
+python scripts/moana_comparison/water_reference.py --views forest frame90 overhead --spp 64
+python scripts/moana_comparison/water_reference.py --views forest frame90 overhead --spp 64 --legacy
+```
+
+`water_reference.py` 只加载 7 份地形网格和海面，便于隔离海面误差。要按原始三角形渲染整岛，用 `python scripts/moana_comparison/native_reference.py --water-d --views forest --distance 100 --spp 512`，可加 `--prepare-only` 只生成输入文件。直接运行独立的官方 PBRT 无法启用这里的海面处理。
+
+两个渲染器都假设相机在空气里，最多跟踪 8 次理想水面反射或折射。水下表面的直射阴影沿直线累计至首个出口或光源，未模拟折射焦散与水体散射。PBRT 对 RGB 透射率进行光谱重建，Falcor 逐通道计算，颜色可能略有差别。
+
+## MountainA 和 MountainB 实例化实验
+
+在新开的 Release Mogwai 中通过 File → Load Script 加载本目录中的脚本。全实例版可以在 Scene → Selected Camera 中切换 `Frame 90` 和 `M1 - Forest coast 1 to 1`。换清单时重新打开 Mogwai。
+
+| 入口 | 初始相机 | 山体植被 |
+| --- | --- | --- |
+| `open_mountain_canopy_lod0.py` | Frame 90 | 共享树冠固定在最细层，其余原型自动选择 LOD |
+| `open_mountain_fern_instances.py` | Frame 90 | 树木和蕨类全部实例化，自动选择 LOD |
+| `open_mountain_fern_instances_m1.py` | M1 | 同上 |
+
+自动 LOD 默认在一个像素覆盖的宽度超过当前体素边长的 √2 倍时切换到父层。以最细体素为单位，四层的分界点约为 1.414、2.828、5.657，等于分界点时保留较细层。原型的 `maxLODLevel` 仍然限制可用层级。
+
+在 RayMarchingPass 面板调节 **LOD switch threshold**，或在 Mogwai 控制台执行 `m.activeGraph.get_pass("Ray").set_properties({"lodSwitchThreshold": 1.0})` 恢复旧阈值。参数范围为 1 到 2，数值越大越晚切粗。用 `{"forcedLOD": 0}` 强制最细层，传 `{"forcedLOD": -1}` 恢复自动选择。切换无需重新烘焙。
+
+实验沿用两座山的三角形地形、独立海面、原生天空和六盏面光源，按 Lambert 直接光照累积 512 spp，画幅为 1280 × 540。树冠和面包果树使用 128³，椰树使用 256³，蕨类使用 32³。每个原型烘焙四层 LOD，投影采样为 1024。树冠共享以当前漫反射近似为前提，未还原 MountainB 的叶片透射。
+
+在 Falcor 根目录执行以下命令。需要已有的 `plant-instances` 整岛清单、原 PBRT 资产和 Release 烘焙器。默认从 `%USERPROFILE%/MoanaVoxelBakes` 寻找资产。网格和清单位于 `resource/comparison_bakes/Moana/mountain-instances`。两个清单共用一套网格。
+
+```powershell
+python scripts/moana_comparison/bake_mountain_instances.py --fern-instances
+python scripts/moana_comparison/bake_mountain_instances.py --fern-instances --canopy-max-lod 0
+python scripts/moana_comparison/verify_mountain_instances.py --instanced-ferns resource/comparison_bakes/Moana/mountain-instances/scene-fern-instances.json --fnv
+python scripts/moana_comparison/verify_mountain_instances.py --instanced-ferns resource/comparison_bakes/Moana/mountain-instances/scene-fern-instances-canopy0.json --canopy-max-lod 0
+```
+
+对照实验保留树木实例，将 MountainB 的蕨类单独聚合进原有 1024³ 网格。运行 `bake_mountain_ferns.py` 可启动或继续分块烘焙。完成后依次运行本目录的 `bake_mountain_instances.py` 和 `verify_mountain_instances.py`，均无需参数。此时 `open_dunes_instances.py` 和 `open_dunes_instances_frame90.py` 会优先读取新生成的 `mountain-instances/scene-m1.json`。
+
+## 早期整岛对照
+
 默认读入 E 盘岛屿场景的第 90 帧和 C 盘已烘焙的 20 份网格。输出在 `C:\Users\user\MoanaVoxelBakes\comparison\frame90-1024spp`。用浏览器打开 compare.html 拖动分界线，或直接查看 comparison.png。
+
+## 使用最新烘焙的整岛入口
+
+先关闭已加载大型场景的 Mogwai 窗口。在新的 Release 版 Mogwai 中通过 File → Load Script 打开 `C:\Users\user\MoanaVoxelBakes\full-island\open_full_island.py`。默认相机为 `Whole island 27 deg`。在同一个窗口运行 `open_full_m1.py` 切换到 M1 森林视角，两者共用同一份整岛清单，无需点击 Read。也可通过 Scene → Selected Camera 切换机位。
+
+清单沿用 M1 的 12 份网格，包括 MountainB 的 A–G 和挖空后的粗块，并补回其他 15 个子场景。当前整岛有 26 份体素网格，六处不透明地表和海面使用三角形。相机切换不会改变局部加密范围。两个入口都使用原生环境贴图和六盏面光源，1280 × 540，Lambert 直接光照。
+
+### 火山岩三角形
+
+在 Falcor 根目录执行以下命令，第一条重建整岛清单和火山岩网格，第二条仅检查现有文件。两条命令都保留沙滩拆分，均无需重新烘焙。
+
+```powershell
+python -B scripts/moana_comparison/prepare_full_island.py --beach-scatter
+python -B scripts/moana_comparison/prepare_full_island.py --beach-scatter --check-only
+```
+
+脚本将 PBRT 中的 `isLavaRocks` 和 `isLavaRocks1` 按各自的实例变换合并为 `full-island/lava-rocks.ply`，共 98,770 个三角形。它保留顶点法线，使用与项目 PBRT 参考相同的线性漫反射颜色 (0.5, 0.5, 0.5)，不采样 Ptex 颜色与位移。原有 `isLavaRocks.bin` 保留在磁盘上。需要对照旧体素时，在第一条命令后添加 `--voxel-lava`。修改清单后在新的 Mogwai 窗口重新加载。
+
+### 拆分 isBeach 沙滩
+
+在 Falcor 根目录执行第一条命令可启动或续烘。第二条命令只检查已经完成的结果。
+
+```powershell
+python -B scripts/moana_comparison/bake_beach_scatter.py --update-full-island
+python -B scripts/moana_comparison/bake_beach_scatter.py --update-full-island --check-only
+```
+
+脚本沿用旧 isBeach 的世界空间原点、体素边长和 1024³、512³、256³、128³ 四层网格。投影采样为 1024，保留 10 组散布物，包括 xgStones 和 xgGrass。独立的输入、日志和分块检查点保存在 `grids/isBeachScatter`。旧 isBeach 网格和 PBRT 原文件保持不变。
+
+通过检查后，整岛清单把原来的 isBeach.bin 换成 isBeachScatter.bin，并加载两份相同沙地 PLY 中的第一份。沙地使用常量漫反射颜色 (0.59, 0.59, 0.61)，不读取原始 Ptex 颜色和位移。已经打开旧图的 Mogwai 需要重新打开场景。
+
+若要恢复原先混合烘焙的沙滩，重建整岛清单时去掉 `--beach-scatter`。火山岩的表示方式由 `--voxel-lava` 单独控制。
+
+## M1 下单独拆分 MountainB
+
+在空的 Mogwai 窗口中选择 File → Load Script，打开 `C:\Users\user\MoanaVoxelBakes\grids\isMountainBVegetation\open_m1_mountain_b.py`。同目录下的 `open_mountain_b_vegetation.py` 只显示 MountainB 与海面。两个入口使用相同的 M1 相机、1280 × 540 画幅、原生天空和六盏面光源，按 Lambert 直接光照累积 1024 spp。旧入口 `isDunesBVegetation\open_m1_dunes.py` 可以用来对照。
+
+山体由六个原始 PLY 合并成 `mountainB-terrain.ply`，保留 144,020 个三角形。与当前对照场景一致，暂用线性 0.5 灰色，无 Ptex 采样和位移。植被按既有分块存为 `coarse.bin` 和 `A.bin` 到 `E.bin`，每个文件带有 `.meta` 和 `.vmat`。粗块覆盖 1024³ 网格中扣除五个细块后的区域，细块对齐到相同世界范围下的 8192³ 网格。两者的体素边长分别约为 73.98 和 9.25 个场景单位。新文件只存各块最细一层的着色数据，原始四层网格保留。
+
+在 Falcor 根目录可按需执行以下命令。默认输入为已有的 M1 粗、细混合网格以及 PBRT 源文件。可用 `MOANA_GRIDS` 和 `MOANA_PBRT` 指向对应根目录。
+
+```powershell
+# 检查现有输出，不启动烘焙
+python -B scripts\moana_comparison\bake_mountain_b_vegetation.py --check-only
+
+# 需要复现时，先构建 LargeSceneVoxelization 的 Release 版本，再编译两个辅助程序
+.\scripts\moana_comparison\mountain_b\build.cmd
+python -B scripts\moana_comparison\bake_mountain_b_vegetation.py --bake
+```
+
+增量烘焙按原始 PBRT 对象标记山体占用的叶节点。只含山体的叶子被移除，混合叶子用原始植被三角形重新拟合，其余叶子的几何和材质逐字节保留。这里不能按灰色删除，部分椰子树也使用相同的灰色。脚本按整块跳过已完成的输出。若更换输入或中途退出时留下不完整文件，请用 `--out` 指向新目录。仅需重新生成入口时可省略 `--bake`。为保证坐标与三角形一致，源文件须与旧网格使用同一份岛屿资产。
+
+要独立核对植被占用范围，可在同一工作站再执行以下命令。第二步用 NumPy 逐块核对占用、材质、拓扑和粗细块边界。
+
+```powershell
+$root = "$HOME\MoanaVoxelBakes"
+$dest = "$root\grids\isMountainBVegetation"
+$build = "build\moana-mountainb-bake"
+$env:PATH = "$PWD\LargeSceneVoxelization\build\Release;$PWD\build\windows-ninja-msvc\bin\Release;$env:PATH"
+& "$build\occupancy.exe" "$dest\source.pbrt" "$root\grids\isMountainB\source.pbrt" "E:\syc\island\island\pbrt-v4" $build
+python -B scripts\moana_comparison\mountain_b\verify.py --dir $dest --output "$build\validation.json"
+```
+
+### 在 M1 上加密 F 和 G
+
+在空的 Mogwai 窗口中打开 `C:\Users\user\MoanaVoxelBakes\grids\isMountainBVegetationFG\open_m1_mountain_b_fg.py`。同目录的 `open_mountain_b_vegetation_fg.py` 用于单独查看 MountainB 和海面。新入口依赖原 `isMountainBVegetation` 目录中的山体和 A–E 文件，保留原入口即可在两个版本间对照。
+
+F 和 G 共用 MountainB 的世界网格，按每轴 32 等分，分别取零起点索引 `(9, 11, 27)` 和 `(10, 11, 27)`。每块为 256³，体素边长约 9.24758，与 A–E 相同。只对植被做 1024 次投影采样，保留最细层。新粗块从已有粗网格中去掉半开区间 `[288,352) × [352,384) × [864,896)`，避免粗细体素重叠。
+
+在仓库根目录使用带 NumPy 的 Python。用 `--bake` 依次生成缺失的块并装配清单，用 `--check-only` 核对坐标、粗细覆盖、材质和入口。默认复用已完成的块，如更换资产，需要先更新对应的原始网格并指定新的输出目录。
+
+```powershell
+python -B scripts\moana_comparison\refine_mountain_b_fg.py --bake
+python -B scripts\moana_comparison\refine_mountain_b_fg.py --check-only
+```
 
 ## 在 Mogwai 中俯视整岛
 
@@ -192,6 +316,60 @@ $python = 'C:\Users\user\miniconda3\envs\gaussian_splatting\python.exe'
 ```
 
 细化版从植被粗网格副本中移除叶格索引范围 `[480,608) × [448,576) × [496,624)`，使用同一批输入几何重烘此区。新网格体素间距约 9.496 个世界单位，保留四级数据，在当前 M1 视角锁定为最细一级。合并前会检查边界和同尺度占据格。使用 `hybrid\refined\open_coast.py` 打开，两个版本的图像和清单分别保存。
+
+## 单独查看 isMountainA 聚合植被和三角形山体
+
+在新的 Release Mogwai 窗口中通过 File → Load Script 打开 `open_mountain_vegetation.py`。也可以打开 `C:\Users\user\MoanaVoxelBakes\grids\isMountainAVegetation\open_mountain_vegetation.py`。入口选择 1280 × 540 的 M1 长焦视角，使用原生天空、六个面光源和 Lambert 直接光照，静止时最多累积 1024 spp。
+
+单个稀疏网格包含树冠、椰子树和面包果树。沿用原 `isMountainA.bin` 的世界原点和最细边长 9.2165966，四层分别为 1024³、512³、256³、128³。最细层在 M1 约占一个像素。独立场景借用 `coast.file` 加载 `isMountainA_geometry_00001.ply` 作为不透明山体，漫反射率为原场景的 0.22，并保留三角形海面。下方的 M1 沙丘入口同时加载山体、沙底和沙丘。
+
+在 Falcor 根目录运行以下命令可独立复现完整的 CPU 烘焙，使用原始 PBRT 几何、1024 次投影采样和分块断点。已有成品时只校验并更新该实验的清单和入口。仅检查现有网格时加 `--check-only`。设置 `MOANA_GRIDS` 和 `MOANA_PBRT` 可切换数据根目录。
+
+```powershell
+python -B scripts\moana_comparison\bake_mountain_vegetation.py
+```
+
+## isDunesB 沙丘地形与体素植被
+
+在新开的 Release Mogwai 中用 File → Load Script 选择 `C:\Users\user\MoanaVoxelBakes\grids\isDunesBVegetation` 下的一个入口。
+
+- `open_dunes_vegetation.py` 单独查看沙丘、植被和海面。
+- `open_m1_dunes.py` 加载 M1 精细子集。A 山、海岸沙底和 DunesB 沙丘各自使用三角形地形和独立的漫反射率。B 山仍用旧的混合网格和 A–E 细块。
+
+两者均使用 1280 × 540 的 M1 长焦机位、原生天空、六个面光源和 Lambert 直接光照。两个原始沙丘 PLY 都使用 soilSimple。合并后共 38,642 个三角形，线性 RGB 为 (0.49, 0.43, 0.39)。新 `coast` 支持在同一个海面场景中提供多个带有 `file` 与 `albedo` 的地表对象，兼容旧的单对象格式。它们按清单顺序共用一份地形 BLAS。需要配套的 Voxelization 插件和 Ocean.slang、RayMarching.ps.slang。
+
+植被保留 xgTreeSkyLine、xgTreeFill、xgRoots、xgTreeSpecific 和 xgPandanus 五组。M1 固定使用 1024³ 最细层，体素边长 8.65333176。已发布数据复用 1,406,307 个纯植被叶节点，剔除 253,714 个纯地形叶节点并重拟合 19,413 个混合叶节点。独立烘焙可能有浮点差异。原四层混合网格仍在原目录中。
+
+下列命令分别校验现有数据或生成两个入口。若无成品，第二条命令会从原始 PBRT 三角形进行完整的最细层 CPU 烘焙。只生成烘焙源与命令可用 `--prepare-only`。需要独立四层时指定 `--lod-levels 3` 与另一空的 `--out` 目录。生成 M1 组合清单需要原有 M1 精细海岸清单和已拆分的 A 山。
+
+```powershell
+python -B scripts\moana_comparison\bake_dunes_vegetation.py --check-only
+python -B scripts\moana_comparison\bake_dunes_vegetation.py --m1
+```
+
+在 `captures/moana-dunes-m1/compare.html` 查看两组 1024 spp 对照。M1 前后对照仅切换沙丘的表示，A 山和海岸两边都已经拆分。
+
+## 估算整岛按世界坐标分块的数量
+
+在 Falcor 根目录用安装了 NumPy 的 Python 运行。脚本只读取现有网格并生成规划报告，保留原来的场景和烘焙结果。
+
+按 M1 长焦机位的 1280 × 540 画面规划整岛时，最细边长取原 `isMountainB` 的 1/8。每块的世界空间范围固定，四层依次为 512³、256³、128³、64³，所有层共享块坐标。这里的 `--levels 4` 对应 CPU 烘焙器的 `-l 3`。
+
+```powershell
+python -B scripts\moana_comparison\plan_world_grid.py --pitch 9.247580528259277 --block-size 512 --levels 4 --block-lods --output captures\moana-world-grid\m1-blocks.json
+```
+
+报告中的 `candidateBlocks` 每块只列一次。`xyz` 对应 `--grid-block 32 X Y Z` 的三个索引，`candidateSources` 按 `voxelSources` 的父目录名标识可能相交的几何来源。用原始几何做最终筛选，避免按旧网格裁掉漏采的三角形。统一网格的原点不同于旧的局部烘焙，旧块不能按索引直接拼入。
+
+如需比较每层单独分块的方案，可省略 `--block-lods`。
+
+```powershell
+python -B scripts\moana_comparison\plan_world_grid.py --pitch 8 --block-size 256 --levels 4 --output captures\moana-world-grid\plan-m1.json
+```
+
+`--pitch` 指定最细体素的世界空间边长，`--block-size` 指定每块沿一轴的体素数，`--levels` 包括最细层。每升一级，体素边长和块的世界空间边长都翻倍，块坐标按各轴整除 2 合并。此处估算的是独立分块的各级数量，现有烘焙器的 `-l 3` 则在同一个块内生成三个额外层级。
+
+报告中的 `voxelSources` 列出独立的 PBRT 烘焙入口，海岸仅使用 `isCoastlineVegetation`。各级共用 `trianglePass` 下的海面和海岸沙底。单独的 `isBeach` 仍参与体素化。候选块按旧网格非空叶格的包围盒统计，实际分块仍需按原始几何求交。报告仅用于规划，不能直接在 Mogwai 中加载。
 
 ## 第 90 帧局部细化（1280 × 540）
 

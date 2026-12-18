@@ -117,7 +117,11 @@ inline VisibleMaterialFile::Data bakeVisibleMaterial(
         // samples its own clipped polygons; child bit identities cannot merge.
         const uint32_t seed = VisibilityMaskBake::nodeSeed(cellInt, level);
         VisibilityMaskBake::Stats stats;
-        *visibilityMask = VisibilityMaskBake::bake(material, range, nodePolys, lobePairs, scratch, seed, stats, timings);
+        *visibilityMask = VisibilityMaskBake::bake(material, range, nodePolys, lobePairs,
+#if defined(LSV_MASK_PROJECTION)
+                                                   materialSamples,
+#endif
+                                                   scratch, seed, stats, timings);
         if (timings) {
             timings->maskCandidates += stats.candidates;
             timings->maskRetainedSamples += stats.acceptedSamples;

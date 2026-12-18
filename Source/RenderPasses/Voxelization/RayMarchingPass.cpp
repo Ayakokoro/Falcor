@@ -219,8 +219,13 @@ Properties RayMarchingPass::getProperties() const
     Properties props;
     props["showEnvironmentBackground"] = mRenderBackGround;
     props["outputVoxelFootprint"] = mOutputVoxelFootprint;
+    props["lodSwitchThreshold"] = mLodSwitchThreshold;
+    props["forcedLOD"] = mForcedLOD;
+    props["useSceneMeshes"] = mUseSceneMeshes;
     props["lambertDiffuse"] = mLambertDiffuse;
     props["internalVisibilityMode"] = mInternalVisibilityMode;
+    props["waterD"] = mWaterD;
+    props["waterDistance"] = mWaterDistance;
     props["backgroundColor"] = mClearColor;
     return props;
 }
@@ -229,7 +234,15 @@ void RayMarchingPass::setProperties(const Properties& props)
 {
     const bool showEnvironment = props.get("showEnvironmentBackground", mRenderBackGround);
     const bool footprint = props.get("outputVoxelFootprint", mOutputVoxelFootprint);
+    const float lodThreshold = props.get("lodSwitchThreshold", mLodSwitchThreshold);
+    const int forcedLod = props.get("forcedLOD", mForcedLOD);
+    FALCOR_CHECK(lodThreshold >= 1.f && lodThreshold <= 2.f, "lodSwitchThreshold must be in [1, 2] voxels per pixel.");
+    FALCOR_CHECK(forcedLod >= -1, "forcedLOD must be -1 (automatic) or a nonnegative level.");
+    const bool sceneMeshes = props.get("useSceneMeshes", mUseSceneMeshes);
     const bool lambert = props.get("lambertDiffuse", mLambertDiffuse);
+    const bool waterD = props.get("waterD", mWaterD);
+    const float waterDistance = props.get("waterDistance", mWaterDistance);
+    FALCOR_CHECK(std::isfinite(waterDistance) && waterDistance > 0.f, "waterDistance must be finite and positive.");
     const uint32_t visibility = props.get("internalVisibilityMode", mInternalVisibilityMode);
     FALCOR_CHECK(visibility >= 1 && visibility <= 3, "Expected internalVisibilityMode 1, 2 or 3.");
     FALCOR_CHECK(visibility != 3 || mGBuffers.empty() || mProjectedAreasAvailable,
@@ -238,7 +251,15 @@ void RayMarchingPass::setProperties(const Properties& props)
     FALCOR_CHECK(all(isfinite(color)) && all(color >= float3(0.f)), "backgroundColor must contain three finite, nonnegative linear RGB values.");
     mOptionsChanged |= showEnvironment != mRenderBackGround || any(color != mClearColor);
     mOptionsChanged |= footprint != mOutputVoxelFootprint;
+    mOptionsChanged |= lodThreshold != mLodSwitchThreshold || forcedLod != mForcedLOD;
+    mLodSwitchThreshold = lodThreshold;
+    mForcedLOD = forcedLod;
+    mOptionsChanged |= sceneMeshes != mUseSceneMeshes;
+    mUseSceneMeshes = sceneMeshes;
     mOptionsChanged |= lambert != mLambertDiffuse;
+    mOptionsChanged |= waterD != mWaterD || waterDistance != mWaterDistance;
+    mWaterD = waterD;
+    mWaterDistance = waterDistance;
     mOptionsChanged |= visibility != mInternalVisibilityMode;
     mInternalVisibilityMode = visibility;
     mLambertDiffuse = lambert;
@@ -539,7 +560,7 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     // Release triangle build scratch space before loading the voxel payloads.
     std::unique_ptr<OceanMesh> ocean;
     if (!manifest.oceanDirectory.empty())
-        ocean = std::make_unique<OceanMesh>(mpDevice, context, manifest.oceanDirectory, manifest.coastFile);
+        ocean = std::make_unique<OceanMesh>(mpDevice, context, manifest.oceanDirectory, manifest.coastSurfaces, mWaterD);
     std::vector<VoxelGridAsset> assets;
     ref<Buffer> staging;
     for (const auto& prototype : manifest.prototypes)
@@ -595,16 +616,22 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     mpVoxelInstances = std::move(instances);
     mpOcean = std::move(ocean);
     mOceanIor = manifest.oceanIor;
-    mCoastAlbedo = manifest.coastAlbedo;
     mOceanEnabled = true;
     mExtensionStatus = instanced ? fmt::format("Loaded {} voxel prototypes and {} instances.", assets.size(), manifest.instances.size())
                                 : (anyMasks ? "Visible material + paired masks" : "Visible material");
     if (allProjectedAreas) mExtensionStatus += " + projected areas";
     std::cout << mExtensionStatus << std::endl;
     if (mpOcean)
-        std::cout << "Ocean mesh: " << mpOcean->triangleCount << " triangles, eta=" << mOceanIor << std::endl;
+        std::cout << "Ocean mesh: " << mpOcean->triangleCount << " triangles, eta=" << (mWaterD ? MoanaWater::kIor : mOceanIor)
+                  << (mWaterD ? ", Water D" : "") << std::endl;
     if (mpOcean && mpOcean->coastTriangleCount)
-        std::cout << "Coast mesh: " << mpOcean->coastTriangleCount << " triangles, albedo=" << ToString(mCoastAlbedo) << std::endl;
+    {
+        std::cout << "Coast mesh: " << mpOcean->coastTriangleCount << " triangles, ";
+        if (manifest.coastSurfaces.size() == 1)
+            std::cout << "albedo=" << ToString(manifest.coastSurfaces.front().albedo) << std::endl;
+        else
+            std::cout << manifest.coastSurfaces.size() << " surfaces" << std::endl;
+    }
     mpFullScreenPass = nullptr;
     mpDisplayNDFPass = nullptr;
     mFrameIndex = 0;
@@ -647,6 +674,21 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
     }
 
     if (mGBuffers.empty() || !mOctreeBuffer) return;
+
+    // Only the D switch changes geometry. Distance edits use the existing AS.
+    if (mpOcean && mpOcean->stitched != mWaterD)
+    {
+        try
+        {
+            mpOcean = std::make_unique<OceanMesh>(mpDevice, pRenderContext, mpOcean->directory, mpOcean->coastSurfaces, mWaterD);
+        }
+        catch (const std::exception& error)
+        {
+            mWaterD = mpOcean->stitched;
+            mExtensionStatus = error.what();
+            logError("Could not switch ocean geometry: {}", mExtensionStatus);
+        }
+    }
 
     if (mDebug && mInspectNode && mSelection.valid && mpInspector)
     {
@@ -693,16 +735,22 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
 
     if (!mDisplayNDF)
     {
+        // Moana supplies its own water/ground TLAS. Other instance manifests
+        // can opt into the opaque triangle meshes of the active Falcor scene.
+        const bool canTraceMeshes = mpVoxelInstances && !mpOcean && mpScene->hasGeometryType(GeometryType::TriangleMesh);
+        const bool traceMeshes = canTraceMeshes && mUseSceneMeshes;
         if (!mpFullScreenPass)
         {
             ProgramDesc desc;
             desc.addShaderLibrary(kShaderFile).psEntry("main");
             desc.setShaderModel(ShaderModel::SM6_5);
-            desc.addTypeConformances(mpScene->getTypeConformances());
+            // The mesh shader imports and instantiates StandardMaterial directly.
+            if (!canTraceMeshes) desc.addTypeConformances(mpScene->getTypeConformances());
             DefineList defines = mpScene->getSceneDefines();
             defines.add(kBufferCountDefine, std::to_string(mBufferCount));
             const bool bricks = mpVoxelInstances ? mpVoxelInstances->hasBricks : bool(mLeafBrickBuffer);
             defines.add("USE_LEAF_BRICKS", bricks ? "1" : "0");
+            defines.add("USE_SCENE_MESH", traceMeshes ? "1" : "0");
             defines.add("USE_OCEAN_MESH", mpOcean ? "1" : "0");
             defines.add("USE_COAST_MESH", mpOcean && mpOcean->coastTriangleCount ? "1" : "0");
             if (mpVoxelInstances)
@@ -716,6 +764,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         if (mDebug) pRenderContext->clearUAV(mSelectedVoxel->getUAV().get(), uint4(0));
 
         mpFullScreenPass->addDefine("CHECK_ELLIPSOID", mCheckEllipsoid ? "1" : "0");
+        mpFullScreenPass->addDefine("USE_SCENE_MESH", traceMeshes ? "1" : "0");
         mpFullScreenPass->addDefine("CHECK_VISIBILITY", mCheckVisibility ? "1" : "0");
         mpFullScreenPass->addDefine("LSV_MASK_SAMPLES", std::to_string(VisibilityMask::SampleCount));
         mpFullScreenPass->addDefine("LSV_MASK_RESOLUTION", std::to_string(VisibilityMask::Resolution));
@@ -750,7 +799,10 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         }
 
         auto var = mpFullScreenPass->getRootVar();
-        mpScene->bindShaderData(var["gScene"]);
+        if (traceMeshes)
+            mpScene->bindShaderDataForRaytracing(pRenderContext, var["gScene"]);
+        else
+            mpScene->bindShaderData(var["gScene"]);
         if (pEnvMap)
             mpEnvMapSampler->bindShaderData(var["gEnvMapSampler"]);
 
@@ -771,12 +823,10 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             {
                 mpOcean->bind(var);
                 cb["oceanEnabled"] = mOceanEnabled;
-                cb["oceanIor"] = mOceanIor;
-                if (mpOcean->coastTriangleCount)
-                {
-                    cb["coastFirstTriangle"] = mpOcean->triangleCount;
-                    cb["coastAlbedo"] = mCoastAlbedo;
-                }
+                cb["oceanIor"] = mWaterD ? MoanaWater::kIor : mOceanIor;
+                cb["oceanSlope"] = float3(mWaterD ? MoanaWater::kNormalScale : 1.f, MoanaWater::kMinNormalY, MoanaWater::kMinHeight);
+                cb["oceanSigmaA"] = mWaterD ? float3(-std::log(MoanaWater::kRed), -std::log(MoanaWater::kGreen),
+                                                    -std::log(MoanaWater::kBlue)) / mWaterDistance : float3(0.f);
             }
         }
         else
@@ -807,6 +857,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
         cb["clearColor"] = float4(mClearColor, 0);
         cb["tanHalfFovY"] = std::tan(Falcor::focalLengthToFovY(pCamera->getFocalLength(), pCamera->getFrameHeight()) * 0.5f);
         cb["forcedLOD"] = mForcedLOD;
+        cb["lodSwitchThreshold"] = mLodSwitchThreshold;
         cb["maxLODLevel"] = mMaxLODLevel;
         cb["availableLODLevels"] = mAvailableLODLevels;
         cb["reflectionLodMode"] = mAvailableLODLevels > 0 ? mReflectionLodMode : 0u;
@@ -975,6 +1026,11 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
     }
     if (!mExtensionStatus.empty()) widget.text(mExtensionStatus);
     mOptionsChanged |= widget.checkbox("Lambert diffuse (voxels)", mLambertDiffuse);
+    if (mpVoxelInstances && !mpOcean && mpScene && mpScene->hasGeometryType(GeometryType::TriangleMesh))
+    {
+        mOptionsChanged |= widget.checkbox("Scene triangle meshes", mUseSceneMeshes);
+        widget.tooltip("Trace opaque scene meshes with the voxel instances in Default mode, including shadows.");
+    }
     if (mpOcean && mpOcean->coastTriangleCount)
         widget.text(fmt::format("Coast mesh: {} triangles (Lambert)", mpOcean->coastTriangleCount));
     if (mpOcean)
@@ -982,10 +1038,25 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         mOptionsChanged |= widget.checkbox("Ocean mesh", mOceanEnabled);
         widget.tooltip("Trace the triangle ocean in Default draw mode. Disable to inspect the submerged voxels.");
         widget.text(fmt::format("Ocean: {} triangles", mpOcean->triangleCount));
-        mOptionsChanged |= widget.var("Ocean IOR", mOceanIor, 1.0001f, 3.f, 0.001f);
+        mOptionsChanged |= widget.checkbox("Water D", mWaterD);
+        widget.tooltip("Moana dielectric, enhanced wave normals and RGB absorption. Disable to use the manifest IOR.");
+        if (mWaterD)
+        {
+            widget.text(fmt::format("Ocean IOR: {:.3f}, wave slope: {:.1f}x", MoanaWater::kIor, MoanaWater::kNormalScale));
+            mOptionsChanged |= widget.var("Water reference distance", mWaterDistance, 0.01f, 1.e6f, 1.f);
+            widget.tooltip("World distance at which RGB transmittance reaches (0.45, 0.80, 0.90). Larger distances give clearer water.");
+        }
+        else
+            mOptionsChanged |= widget.var("Ocean IOR", mOceanIor, 1.0001f, 3.f, 0.001f);
     }
     if (!mGBuffers.empty())
     {
+        if (mAvailableLODLevels > 0)
+        {
+            mOptionsChanged |= widget.slider("LOD switch threshold", mLodSwitchThreshold, 1.f, 2.f);
+            widget.tooltip("Switch to the parent when one pixel exceeds this many child voxel widths. "
+                           "1.414 selects the nearest level in log space. 1 restores the previous rule.");
+        }
         Gui::DropdownList modes = {{1, "Bitmask"}, {2, "Off"}};
         if (mProjectedAreasAvailable) modes.push_back({3, "Projected area ratio"});
         if (widget.dropdown("Internal visibility", modes, mInternalVisibilityMode)) mOptionsChanged = true;

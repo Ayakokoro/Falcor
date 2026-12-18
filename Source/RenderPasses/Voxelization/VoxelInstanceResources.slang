@@ -1,5 +1,35 @@
 #pragma once
 
+#if USE_SCENE_MESH
+import Scene.RaytracingInline;
+import Scene.Material.MaterialFactory;
+import Utils.Geometry.GeometryHelpers;
+
+static const uint kSceneMeshInstance = 0xfffffffdu;
+
+// Retain the nearest triangle along one world-space segment. Null events
+// in front of it advance only the voxel cursor.
+struct SceneMeshHit
+{
+    float t;
+    TriangleHit triangle;
+};
+
+SceneMeshHit intersectSceneMesh(RayDesc desc, bool shadow)
+{
+    SceneMeshHit result = {};
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    query.TraceRayInline(gScene.rtAccel, shadow ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, 255, desc);
+    while (query.Proceed()) {}
+    if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        result.t = query.CommittedRayT();
+        result.triangle = getCommittedTriangleHit(query);
+    }
+    return result;
+}
+#endif
+
 struct VoxelPrototype
 {
     float4 originAndPitch;
@@ -51,6 +81,8 @@ struct InstanceHit
     InstanceRay segment;
 #if USE_OCEAN_MESH
     OceanHit ocean; // Nearest water or coast triangle, retained across null events.
+#elif USE_SCENE_MESH
+    SceneMeshHit mesh;
 #endif
 };
 

@@ -46,7 +46,51 @@ OceanHit intersectMesh(RayDesc ray, uint mask)
     return hit;
 }
 
+// The two osOcean tiles overlap along a strip. Both describe the same
+// medium. Keep the original ray parameter and skip redundant entries/exits
+// so the seam contributes neither extra Fresnel events nor lost water depth.
+OceanHit intersectBoundary(RayDesc ray, uint mask, bool submerged)
+{
+    OceanHit hit = intersectMesh(ray, mask);
+    if (oceanSigmaA.x == 0.f) return hit;
+    [loop]
+    while (hit.t > 0.f)
+    {
 #if USE_COAST_MESH
+        if (hit.triangle >= coastFirstTriangle) break;
+#endif
+        uint3 index = oceanIndices[hit.triangle];
+        float3 a = oceanVertices[index.x].position;
+        float3 ng = cross(oceanVertices[index.y].position - a, oceanVertices[index.z].position - a);
+        bool entering = dot(ray.Direction, ng) < 0.f;
+        if (entering != submerged) break;
+        ray.TMin = asfloat(asuint(hit.t) + 1u);
+        if (ray.TMin >= ray.TMax) return (OceanHit)0;
+        hit = intersectMesh(ray, mask);
+    }
+    return hit;
+}
+
+#if USE_COAST_MESH
+struct CoastMaterial
+{
+    float3 albedo;
+    uint endTriangle;
+};
+
+StructuredBuffer<CoastMaterial> coastMaterials;
+
+float3 coastAlbedo(OceanHit hit)
+{
+    // Global triangle IDs increase in manifest order, including the water prefix.
+    for (uint i = 0; i < coastMaterialCount; ++i)
+    {
+        CoastMaterial surface = coastMaterials[i];
+        if (hit.triangle < surface.endTriangle) return surface.albedo;
+    }
+    return 0.f;
+}
+
 struct CoastPoint
 {
     float3 p;
@@ -84,9 +128,37 @@ float oceanDirections(float3 wi, float3 n, float eta, out float3 mirror, out flo
     return cosT == 0 ? 1.f : fresnel;
 }
 
+// Both PLYs contain bottom and side faces. Only steepen the upper waves.
+// Modify each vertex before interpolation, matching the PBRT mesh adapter.
+float3 waveNormal(OceanVertex vertex)
+{
+    float3 n = vertex.normal;
+    if (oceanSlope.x != 1.f && vertex.position.y > oceanSlope.z && n.y > oceanSlope.y * length(n))
+        n = normalize(n * float3(oceanSlope.x, 1.f, oceanSlope.x));
+    return n;
+}
+
+float3 waterTransmittance(float distance)
+{
+    return exp(-oceanSigmaA * max(distance, 0.f));
+}
+
+// Direct lighting uses straight shadow rays. An underwater connection ends
+// at the first water boundary or at the light, whichever comes first.
+float3 waterLightTransmittance(float3 origin, float3 direction, float distance)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0.f;
+    ray.TMax = distance < 0.f ? 3.402823466e38f : distance;
+    OceanHit boundary = intersectBoundary(ray, kWaterMask, true);
+    return waterTransmittance(boundary.t > 0.f ? boundary.t : ray.TMax);
+}
+
 // Both PLY files bound the same dielectric. Use the winding for the medium
 // transition and interpolated normals for shading, including at the bottom.
-float scatterOcean(OceanHit hit, float3 wi, float u, out float3 origin, out float3 direction)
+float scatterOcean(OceanHit hit, float3 wi, float u, out float3 origin, out float3 direction, out bool absorbing)
 {
     uint3 indices = oceanIndices[hit.triangle];
     OceanVertex a = oceanVertices[indices.x];
@@ -99,7 +171,7 @@ float scatterOcean(OceanHit hit, float3 wi, float u, out float3 origin, out floa
     float eta = entering ? rcp(oceanIor) : oceanIor;
     if (!entering) ng = -ng;
 
-    float3 ns = a.normal * (1 - hit.uv.x - hit.uv.y) + b.normal * hit.uv.x + c.normal * hit.uv.y;
+    float3 ns = waveNormal(a) * (1 - hit.uv.x - hit.uv.y) + waveNormal(b) * hit.uv.x + waveNormal(c) * hit.uv.y;
     ns = dot(ns, ns) > 1e-12f ? normalize(ns) : ng;
     if (dot(ns, ng) < 0) ns = -ns;
     if (dot(wi, ns) >= 0) ns = ng;
@@ -110,6 +182,8 @@ float scatterOcean(OceanHit hit, float3 wi, float u, out float3 origin, out floa
     if (dot(mirror, ng) <= 0 || (fresnel < 1 && dot(transmitted, ng) >= 0))
         fresnel = oceanDirections(wi, ng, eta, mirror, transmitted);
     bool reflected = u < fresnel || fresnel >= 1;
+    // Reflection (including total internal reflection) stays on the incident side.
+    absorbing = oceanSigmaA.x > 0.f && (reflected ? !entering : entering);
     direction = normalize(reflected ? mirror : transmitted);
     float3 p = a.position + (ab * hit.uv.x + ac * hit.uv.y);
     origin = computeRayOrigin(p, reflected ? ng : -ng);

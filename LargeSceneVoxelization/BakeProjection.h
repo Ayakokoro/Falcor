@@ -4,6 +4,12 @@
 #include "BakedMaterialStore.h"
 #include "Estimate.h"
 #include "ProjectedAreaFile.h"
+#if defined(LSV_JOINT_BVH)
+#include "JointVisibilityBake.h"
+#endif
+#if defined(LSV_MASK_BVH)
+#include "MaskBVHExperiment.h"
+#endif
 
 #include <functional>
 #include <iostream>
@@ -49,6 +55,12 @@ inline void storeBakedNode(const VoxelizationCore::AnalysisResult& result, Voxel
                            VisibilityMask::Data* mask, BakeTiming::Worker* timings, BakeProjectionBatch* deferredBatch,
                            ProjectedAreaFile::Record* totalArea = nullptr) {
     voxel = result.voxelData;
+#if defined(LSV_MASK_BVH)
+    MaskBVHExperiment::store(material.index, result.visibilityMask);
+#endif
+#if defined(LSV_JOINT_BVH)
+    JointVisibilityBake::sample(result, node, material.index);
+#endif
     if (totalArea) {
         static_assert(OCTA_COUNT == ProjectedAreaFile::Record{}.size());
         const auto area = totalProjectedArea(node.polygons);

@@ -134,6 +134,9 @@ struct AnalysisResult
     VisibleMaterialFile::MirrorWidths mirrorWidths{};
     VisibilityMask::Data visibilityMask;
     std::vector<VisibleABSDFInput> deferredMaterialInputs; // Filled only for solid nodes in a GPU batch.
+#if defined(LSV_JOINT_BVH)
+    std::vector<VisibleABSDFInput> jointInputs; // CPU experiment only, retained until the payload ID is known.
+#endif
     std::vector<ProjectionValidation> projectionValidation;
     std::array<FunctionMap, 2> projectionMaps;
     // R: direct-geometry MC reference; G: selected baked surface response;

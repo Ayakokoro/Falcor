@@ -36,6 +36,8 @@ target_sources(Voxelization PRIVATE
     VoxelInstanceScene.cpp
     VoxelInstanceScene.h
     OceanMesh.h
+    MoanaWater.h
+    MoanaOceanSeams.h
     OceanMesh.cpp
     Ocean.slang
     VoxelInstanceResources.slang

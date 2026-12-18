@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Moana · 达到相同误差需要多少 spp？</title>
+<style>
+:root{--paper:#f0f4f1;--border:#d6e1dc;--dark:#13352f;--muted:#516a64;--accent:#006850;--pale:#e2f4eb}
+*{box-sizing:border-box}
+body{background:var(--paper);color:var(--dark);font:15px/1.56 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;margin:0}
+main{max-width:1500px;padding:23px clamp(10px,3vw,44px) 34px;margin:auto}
+h1,h2,h3,p,figure{margin:0}h1{font-size:clamp(21px,2.35vw,31px);letter-spacing:-.025em}h2{font-size:18px}h3{font-size:15px}
+header,.flex,.controls,.legend,figcaption,footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+header{padding-bottom:14px;border-bottom:1px solid #c7d6ce}header b{color:var(--accent);font-size:12px;letter-spacing:2px}
+header p{max-width:410px}p,small,footer,label{font-size:13px;color:var(--muted)}a{color:var(--accent);text-underline-offset:3px}
+section{background:white;border:1px solid var(--border);border-radius:13px;margin:14px 0;padding:15px 18px}
+select,input,button{color:var(--dark);font:inherit;font-variant-numeric:tabular-nums;background:white}
+button,select,input[type=number]{padding:6px 9px;border:1px solid #bbcec6;border-radius:7px}
+select,button,input[type=range],input[type=checkbox]{cursor:pointer}button:hover,select:hover,input[type=number]:hover{border-color:var(--accent)}
+input[type=range],input[type=checkbox]{accent-color:var(--accent);vertical-align:middle}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #4ab997;outline-offset:2px}
+.controls,.legend{justify-content:flex-start;gap:12px}.controls label{display:flex;gap:6px;align-items:center}
+.legend{margin:8px 0;gap:17px;font-size:13px}.dot{width:10px;height:10px;background:var(--series);display:inline-block;vertical-align:middle;margin:0 6px 2px 0;border-radius:2px}
+.mainrow{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(370px,1fr);gap:18px;margin:12px 0}
+.mainrow>*{min-width:0}.plot{overflow:auto}#graph{min-width:590px;width:100%;display:block;touch-action:pan-x;cursor:crosshair}
+#graph text{font-family:inherit;user-select:none;fill:var(--muted);font-size:13px}
+.target{padding:14px 16px;background:#f5f8f6;border-radius:10px;border:1px solid #e1eae5}
+#limit{width:100px;font-size:17px;font-weight:600;text-align:right}#slider{width:100%;margin:10px 0}
+#hint{font-size:13px;line-height:1.7}#signal{padding:8px 11px;border:1px solid #d4e4db;background:#f4faf6;color:var(--dark);border-radius:6px}
+.scroll{overflow:auto}table{border-collapse:collapse;text-align:right;white-space:nowrap;width:100%;font-size:14px}
+th,td{border-bottom:1px solid var(--border);padding:7px 5px}th{font-weight:500;color:var(--muted);font-size:13px}
+tr:last-child td{border:0}th:first-child,td:first-child{text-align:left}td.hit{font-weight:700;color:var(--accent)}td.miss{color:#8e5935}
+.target .scroll{margin:4px 0 11px}.subnote{margin-top:6px}
+#gallery{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin:12px 0}
+figcaption{font-weight:600;font-size:14px;margin-bottom:5px}img{width:100%;aspect-ratio:1;display:block;border-radius:6px;image-rendering:pixelated}
+figure p{font-size:13px;margin-top:5px;color:var(--dark)}#sample{font-size:15px;font-weight:600}summary{font-size:15px;cursor:pointer;font-weight:600}
+#longRun:not(:empty){margin-top:9px}.nohit{display:grid;place-items:center;text-align:center;aspect-ratio:1;background:#f4f6f4;color:var(--muted);border-radius:6px}
+#sheet tr.current{background:#edf7f0}#sheet button{padding:2px 10px;font-weight:500}#sheet{margin-top:10px}
+.note{display:grid;grid-template-columns:1fr 1fr;gap:12px 28px;padding-top:10px}.note b{color:var(--dark)}footer{padding:2px}
+@media(max-width:1090px){.mainrow{grid-template-columns:1fr}.target{padding:12px 16px}.plot{max-width:840px;margin:auto}#gallery{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:680px){main{padding:12px 10px}section{padding:12px}header,.flex{align-items:flex-start}.controls{gap:7px}.note{grid-template-columns:1fr}
+#gallery{grid-template-columns:repeat(2,minmax(0,1fr))}figcaption{gap:2px}.mainrow{gap:10px}.target{padding:10px}th,td{padding:5px 4px}.legend{gap:9px}}
+</style>
+</head>
+<body><main>
+<header>
+  <div><b>MOANA　/　M1　·　直接光照</b><h1>达到相同误差需要多少 spp？</h1></div>
+  <p>横轴是渲染时每像素的采样数。曲线名称中的 32、128、512 是烘焙时每体素分配的表面点数，三个体素版本都用 16 个方向。</p>
+</header>
+<section>
+  <div class="flex">
+    <h2 id="curveTitle">收敛曲线</h2>
+    <div class="controls">
+      <label>灌木<select id="scene"></select></label>
+      <label>区域<select id="region"><option value="subject">灌木主体</option><option value="full">整个裁剪区</option></select></label>
+      <label>指标<select id="metric"><option value="flip">LDR-FLIP</option><option value="mae">亮度 MAE</option><option value="rmse">亮度 RMSE</option><option value="noise">跨种子噪声</option></select></label>
+    </div>
+  </div>
+  <div class="mainrow">
+    <div>
+      <div class="flex"><div class="legend" id="legend"></div>
+        <div class="controls"><label><input type="checkbox" id="bars">±1 标准差</label><label><input type="checkbox" id="log">对数纵轴</label></div>
+      </div>
+      <div class="plot"><svg id="graph" viewBox="0 0 770 336" role="img" aria-label="误差随每像素采样数的变化"></svg></div>
+      <p>点选曲线切换下方预览档位。虚线为当前阈值，可上下拖动。横轴按 2 倍递增。</p>
+    </div>
+    <div class="target">
+      <div class="flex"><h3 id="targetTitle">误差上限</h3><input id="limit" type="number" aria-label="目标上限" min="0" max="1" step="0.001" value="0.20"></div>
+      <input id="slider" type="range" aria-label="拖动修改上限" min="0" max="1" step="0.001" value="0.2">
+      <div class="scroll"><table>
+        <thead><tr><th>方法</th><th>达标 spp</th><th id="last"></th><th>达标值</th></tr></thead>
+        <tbody id="threshold" aria-live="polite"></tbody>
+      </table></div>
+      <p id="hint"></p>
+      <p class="subnote">取本档及之后所有实测档均不超过上限的最小 spp。只用实测值，不对交点插值。“未达标”限于已测范围。</p>
+    </div>
+  </div>
+  <p id="signal"></p>
+  <p id="longRun"></p>
+</section>
+<section>
+  <div class="flex"><h2 id="galleryTitle">相同渲染采样数的外观</h2>
+    <div class="controls"><label><input id="matched" type="checkbox" checked>按各方法达标档位预览</label>
+      <button type="button" id="prev" aria-label="上一档">−</button><select id="sample" aria-label="预览 spp"></select><button type="button" id="next" aria-label="下一档">＋</button></div>
+  </div>
+  <div id="gallery"></div>
+  <p id="previewNote"></p>
+</section>
+<section>
+  <details><summary id="sheetTitle">各档指标</summary><div class="scroll"><table id="sheet"></table></div></details>
+</section>
+<section>
+  <h2>如何解读</h2>
+  <div class="note">
+    <p><b>误差与随机噪声</b>　前三种指标均以独立的 PBRT 4096 spp 图为参考。噪声由同一像素在三个种子间的线性亮度样本方差算出，在选区平均后开平方。固定的烘焙偏差不会出现在这一噪声指标里。</p>
+    <p><b>曲线统计</b>　误差曲线取三个渲染种子各自指标的算术平均。误差棒为一个样本标准差，反映三次结果的离散程度。平均值达标时，单次结果仍可能超出上限。</p>
+    <p><b>测量范围</b>　两组灌木均采用 M1 相机和 Lambert 直接光照，在 1280 × 540 投影中取 128 × 96 裁剪。亮度指标在线性域计算。LDR-FLIP 使用 0 EV、ACES、8 位 sRGB，67 PPD。</p>
+    <p><b>适用范围</b>　spp 表示每像素的样本数。达标时所需样本更少，并不能直接说明总耗时更短。不同方法的单样本开销、实现和采样器均可能不同。参考图也保留了有限采样误差。</p>
+  </div>
+</section>
+<footer><a href="crossings.csv">各 FLIP 阈值达标档位 CSV</a><a href="metrics.csv">均值与标准差 CSV</a><a href="seeds.csv">逐种子数据 CSV</a><a href="endpoint.csv">4096 spp 验证 CSV</a></footer>
+</main>
+<script>
+"use strict";
+const db=__DATA__;
+const $=id=>document.getElementById(id);
+const names={original:"原六株",moana:"新六株",pbrt:"PBRT",32:"体素 32 点",128:"体素 128 点",512:"体素 512 点",ref:"PBRT 参考"};
+const colors={pbrt:"#172d3a",32:"#007c62",128:"#cc621d",512:"#6054b0",ref:"#778685"};
+const methods=["pbrt","32","128","512"], limits={flip:.2,mae:.04,rmse:.06,noise:.03};
+const metricNames={flip:"LDR-FLIP",mae:"亮度 MAE",rmse:"亮度 RMSE",noise:"跨种子噪声"};
+const dot=k=>'<span class="dot" style="--series:'+colors[k]+'"></span>'+names[k];
+const fmt=(v,n=5)=>Number.isFinite(v)?v.toFixed(n):"—";
+const clamped=(x,a,b)=>Math.max(a,Math.min(b,x));
+const scenes=["original","moana"].filter(s=>db.rows.some(r=>r.scene===s));
+for(const s of scenes)$("scene").add(new Option(names[s],s));
+$("legend").innerHTML=methods.map(k=>"<span>"+dot(k)+"</span>").join("");
+let scene,region,metric,groups,steps,spp=32,limit,low,high,scale,thresholdY,drag=false;
+const left=77,right=737,topY=25,bottomY=285;
+const x=s=>left+(right-left)*Math.log2(s/steps[0])/Math.log2(steps[steps.length-1]/steps[0]);
+const byStep=(k,s)=>groups[k].find(r=>r.spp===s);
+const sd=r=>r[metric+"_sd"]||0;
+function selectScope(){
+  scene=$("scene").value;region=$("region").value;metric=$("metric").value;
+  const rows=db.rows.filter(r=>r.scene===scene&&r.region===region);
+  steps=Array.from(new Set(rows.map(r=>r.spp))).sort((a,b)=>a-b);
+  groups=Object.fromEntries(methods.map(k=>[k,rows.filter(r=>String(r.method)===k).sort((a,b)=>a.spp-b.spp)]));
+  if(!steps.includes(spp))spp=steps[0];
+  $("sample").replaceChildren();
+  for(const s of steps)$("sample").add(new Option(s+" spp",String(s)));
+  $("sample").value=String(spp);
+  $("curveTitle").textContent=metricNames[metric]+" 收敛曲线";
+  $("targetTitle").textContent=metricNames[metric]+" 上限";
+  $("bars").disabled=metric==="noise";
+  $("hint").textContent=metric==="noise"?"此处比较在不同随机种子下的波动。波动小的图仍可能一直偏暗或偏亮。":"所有方法都和同一张独立 PBRT 参考图比较。数值越小，越接近参考。";
+  $("signal").textContent=metric==="noise"?"此曲线只衡量随机波动。切换到 FLIP 或亮度误差，检查固定偏差对同画质比较的影响。":"参考图为 PBRT 4096 spp。曲线进入平台期后，继续加样可能只减小随机噪声。可切换到跨种子噪声检查。";
+  $("last").textContent=steps[steps.length-1]+" spp 值";
+  const end=db.endpoints.filter(r=>r.scene===scene&&r.region===region);
+  $("longRun").textContent=metric==="noise"?"":"额外验证 · Falcor 4096 spp 与 PBRT 4096 spp 的 "+metricNames[metric]+"　"+
+    end.map(r=>r.method+" 点 "+fmt(r[metric])).join("　")+"。每档只测一条新序列，未计入达标统计。";
+  $("sheetTitle").textContent="各档 "+metricNames[metric]+(metric==="noise"?"":" · 均值 ± 标准差");
+  const values=rows.map(r=>r[metric]), withBars=$("bars").checked&&metric!=="noise";
+  const maxValue=Math.max(...rows.map(r=>r[metric]+(withBars?sd(r):0)),1e-6);
+  high=Math.max(limits[metric],Math.ceil(maxValue*1.035*Math.pow(10,1-Math.floor(Math.log10(maxValue))))/Math.pow(10,1-Math.floor(Math.log10(maxValue))));
+  low=$("log").checked?Math.min(high/100,Math.min(...values.filter(v=>v>0))*.8):0;
+  const val=v=>low?Math.log(Math.max(low,v)):v;
+  const unval=v=>low?Math.exp(v):v;
+  scale={y:v=>bottomY-(bottomY-topY)*(val(v)-val(low))/(val(high)-val(low)),
+    value:y=>unval(val(low)+(bottomY-y)/(bottomY-topY)*(val(high)-val(low)))};
+  $("slider").max=String(high);$("slider").step=String(high >= .1 ? .0001 : .00001);
+  $("limit").step=$("slider").step;$("limit").max=String(Math.max(high,1));
+  setLimit(limits[metric]);
+}
+function firstPassing(k){
+  const a=groups[k];
+  let i=a.length;
+  while(i>0&&a[i-1][metric]<=limit)i--;
+  return a[i];
+}
+function setLimit(v,typing=false){
+  if(!Number.isFinite(v))return;
+  limit=Math.max(0,v);limits[metric]=limit;
+  if(limit>high){selectScope();return}
+  $("slider").value=String(limit);
+  if(!typing)$("limit").value=fmt(limit,metric==="flip"?4:5);
+  $("threshold").innerHTML=methods.map(k=>{
+    const a=groups[k],first=firstPassing(k);
+    return "<tr><td>"+dot(k)+'</td><td class="'+(first?"hit":"miss")+'">'+(first?first.spp:"未达标")+"</td><td>"+
+      fmt(a[a.length-1][metric])+"</td><td>"+(first?fmt(first[metric]):"—")+"</td></tr>";
+  }).join("");
+  draw();preview();
+}
+function draw(){
+  const y=scale.y, withBars=$("bars").checked&&metric!=="noise";
+  thresholdY=y(limit);
+  let plot='<rect x="'+left+'" y="'+thresholdY+'" width="'+(right-left)+'" height="'+(bottomY-thresholdY)+'" fill="#f0f9f3"/>';
+  for(let j=0;j<=5;j++){
+    const h=topY+(bottomY-topY)*j/5, v=scale.value(h);
+    const tick=low?String(Number(v.toPrecision(3))):fmt(v,high>=.2?3:4);
+    plot+='<path d="M'+left+' '+h+' H'+right+'" stroke="#dae3df"/><text text-anchor="end" x="'+(left-10)+'" y="'+(h+4)+'">'+tick+'</text>';
+  }
+  for(const s of steps){
+    const p=x(s);
+    plot+='<path d="M'+p+' '+topY+' V'+bottomY+'" stroke="'+(s===spp?"#66968b":"#eef2ef")+'" stroke-width="'+(s===spp?1.5:1)+'"/>';
+    plot+='<text text-anchor="middle" font-weight="'+(s===spp?700:400)+'" x="'+p+'" y="307">'+s+'</text>';
+  }
+  plot+='<text x="409" y="331" text-anchor="middle">每像素渲染采样数 · spp</text>';
+  for(const k of methods){
+    const series=groups[k], c=colors[k];
+    plot+='<polyline fill="none" stroke="'+c+'" stroke-width="2.3" stroke-linejoin="round" points="'+series.map(r=>x(r.spp)+','+y(r[metric])).join(" ")+'"/>';
+    for(const r of series){
+      const p=x(r.spp),q=y(r[metric]), selected=r.spp===spp;
+      if(withBars){
+        const a=y(Math.max(low,r[metric]-sd(r))),b=y(r[metric]+sd(r));
+        plot+='<path d="M'+p+' '+a+' V'+b+' m-3 0 h6 M'+(p-3)+' '+a+' h6" stroke="'+c+'" opacity=".5"/>';
+      }
+      plot+='<circle cx="'+p+'" cy="'+q+'" r="'+(selected?5:3.15)+'" fill="'+(selected?c:"white")+'" stroke="'+c+'" stroke-width="1.7"><title>'+
+             names[k]+' · '+r.spp+' spp　'+fmt(r[metric],6)+(metric==="noise"?"":" ± "+fmt(sd(r),6))+'</title></circle>';
+    }
+  }
+  plot+='<path d="M'+left+' '+thresholdY+' H'+right+'" stroke="#95452b" stroke-width="1.7" stroke-dasharray="6 4"/>'+
+    '<circle cx="'+(right+9)+'" cy="'+thresholdY+'" r="6" fill="#95452b"/>';
+  $("graph").innerHTML=plot;
+}
+function moveSample(s){
+  $("matched").checked=false;
+  spp=s;$("sample").value=String(s);draw();preview();
+}
+function preview(){
+  const art=db.images[scene],matched=$("matched").checked;
+  $("galleryTitle").textContent=matched?"达到同一误差上限时的外观":"相同渲染采样数的外观";
+  $("sample").disabled=matched;
+  $("prev").disabled=matched||spp===steps[0];$("next").disabled=matched||spp===steps[steps.length-1];
+  $("gallery").replaceChildren();
+  for(const k of ["ref",...methods]){
+    const f=document.createElement("figure"), cap=document.createElement("figcaption"), detail=document.createElement("p");
+    const count=k==="ref"?4096:(matched?firstPassing(k)?.spp:spp);
+    if(!count){
+      cap.innerHTML="<span>"+dot(k)+"</span>";
+      const none=document.createElement("div");none.className="nohit";none.textContent="1–512 spp 未达标";
+      f.append(cap,none);$("gallery").appendChild(f);continue;
+    }
+    const img=document.createElement("img");
+    cap.innerHTML="<span>"+dot(k)+"</span><small>"+count+" spp</small>";
+    img.alt=names[k]+" · "+count+" spp";img.src=k==="ref"?art[k]:art[k][count];
+    detail.textContent=k==="ref"?"独立参考":metricNames[metric]+"　"+fmt(byStep(k,count)[metric]);
+    f.append(cap,img,detail);$("gallery").appendChild(f);
+  }
+  $("previewNote").textContent="首个渲染种子的主体放大图，0 EV、ACES。"+(metric==="noise"?"数值为三个种子间的噪声":"数值为三个种子的指标均值")+"，统计范围为"+(region==="subject"?"灌木主体。":"整个 128 × 96 裁剪区。");
+  $("sheet").innerHTML="<thead><tr><th>预览 spp</th>"+methods.map(k=>"<th>"+dot(k)+"</th>").join("")+"</tr></thead><tbody>"+
+    steps.map(s=>'<tr class="'+(s===spp?"current":"")+'"><td><button type="button" data-spp="'+s+'">'+s+"</button></td>"+methods.map(k=>{
+      const r=byStep(k,s);
+      return "<td>"+fmt(r[metric],6)+(metric==="noise"?"":" ± "+fmt(sd(r),6))+"</td>";
+    }).join("")+"</tr>").join("")+"</tbody>";
+}
+const graph=$("graph");
+function pointer(e){
+  const p=graph.createSVGPoint();p.x=e.clientX;p.y=e.clientY;
+  return p.matrixTransform(graph.getScreenCTM().inverse());
+}
+function dragLimit(y){
+  const v=scale.value(clamped(y,topY,bottomY));
+  setLimit(Math.min(high,Number(fmt(v,metric==="flip"?4:5))));
+}
+graph.onpointerdown=e=>{
+  const p=pointer(e);
+  if(Math.abs(p.y-thresholdY)<10||p.x>=right+4){
+    graph.setPointerCapture(e.pointerId);drag=true;dragLimit(p.y);
+  }else moveSample(steps.reduce((a,s)=>Math.abs(x(s)-p.x)<Math.abs(x(a)-p.x)?s:a));
+};
+graph.onpointermove=e=>{
+  const p=pointer(e);graph.style.cursor=drag||Math.abs(p.y-thresholdY)<10?"ns-resize":"crosshair";
+  if(drag)dragLimit(p.y);
+};
+graph.onpointerup=graph.onpointercancel=graph.onlostpointercapture=()=>{drag=false};
+for(const k of ["scene","region","metric","bars","log"])$(k).onchange=selectScope;
+$("limit").onchange=()=>setLimit($("limit").valueAsNumber);
+$("slider").oninput=()=>setLimit(+$("slider").value);
+$("matched").onchange=preview;
+$("sample").onchange=()=>moveSample(+$("sample").value);
+$("prev").onclick=()=>moveSample(steps[Math.max(0,steps.indexOf(spp)-1)]);
+$("next").onclick=()=>moveSample(steps[Math.min(steps.length-1,steps.indexOf(spp)+1)]);
+$("sheet").onclick=e=>{if(e.target.dataset.spp)moveSample(+e.target.dataset.spp)};
+selectScope();
+</script>
+</body>
+</html>

@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arcade · 双指数与体素内 BVH</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f4f0;color:#152d38;font:15px/1.5 "Segoe UI","Microsoft Yahei",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1490px;margin:auto;padding:25px 4vw 40px}
+h1,h2,p,figure{margin:0}h1{font-size:clamp(21px,3vw,32px)}h2{font-size:17px}p,small{font-size:13px;color:#536771}a,header b{color:#006b63}header b{font-size:12px;letter-spacing:3px}
+header,.bar,figcaption{display:flex;justify-content:space-between;flex-wrap:wrap;align-items:center;gap:6px}header{padding-bottom:14px;border-bottom:1px solid #cbd5d6}.bar{margin:18px 0 9px}
+button,select{color:inherit;background:#fff;border:1px solid #bccbca;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;margin:2px}button:hover{border-color:#007c74}
+.gallery,.cards{display:grid;gap:12px;grid-template-columns:repeat(4,minmax(0,1fr))}figure,article,section{background:#fff;border:1px solid #d7dfdd;border-radius:12px;padding:12px;min-width:0}
+figcaption{font-size:13px;font-weight:600;margin-bottom:6px}img,canvas{display:block;width:100%;aspect-ratio:1;image-rendering:pixelated;border-radius:4px}canvas{cursor:crosshair}img{margin-top:9px}
+article b{display:block;font-size:clamp(17px,1.7vw,25px);font-weight:600}section{overflow:auto;margin-top:16px;padding:15px}table{width:100%;text-align:right;border-collapse:collapse;white-space:nowrap}
+td,th{padding:8px 10px;border-bottom:1px solid #e3e6e4}th{font-weight:500;font-size:13px;color:#546f72}td:first-child,th:first-child{text-align:left}tbody tr:first-child{background:#e0f3ec}section p,#legend{margin-top:9px}footer{margin:16px 0}
+@media(max-width:900px){.gallery,.cards{grid-template-columns:repeat(2,minmax(0,1fr))}main{padding:15px}}@media(max-width:510px){figure,article{padding:6px}.gallery,.cards{gap:6px}table{font-size:13px}}
+</style>
+<main>
+<header><div><b>ARCADE　 /　 直接光照</b><h1>双指数拟合的误差在哪里？</h1></div>
+<div><label>网格 <select id="res"></select></label>
+<select id="region" aria-label="统计范围"><option value="subject">主体</option><option value="full">全图</option><option value="peak_crop">最大差异处的固定方框</option></select></div></header>
+<div class="bar"><h2>双指数与未压缩 BVH 的亮度差</h2><small id="pixels"></small></div>
+<div class="cards" id="cards"></div>
+<div class="bar"><div><button id="peak">定位全图最大差异</button> <small id="coords"></small></div>
+<label>第一栏 <select id="first"><option value="ref">Mesh PT</option><option value="mask">光栅 Bitmask</option><option value="off">关闭内部遮挡</option></select></label></div>
+<div id="gallery" class="gallery"></div>
+<p id="legend">上排显示全图，点击任意图像移动下排放大框。橙色表示双指数更亮，蓝色表示更暗。颜色强度按绝对亮度差的平方根映射，0.01 及以上显示满强度。移动方框不会改变统计选区。</p>
+<section><h2>各方法与 Mesh PT 的差异</h2>
+<table><thead><tr><th>方案</th><th>平均 Y</th><th>亮度偏差</th><th>亮度 MAE</th><th>RGB MAE</th><th>亮度差 P99</th><th>LDR-FLIP</th></tr></thead><tbody id="scores"></tbody></table>
+<p id="info"></p></section>
+<section id="angles" hidden>
+<h2>相同夹角，改变光的方位</h2>
+<p id="azstat"></p>
+<p>固定相机中心方向，将原始光绕该方向旋转 90° 和 180°，观察与光照夹角始终为 22.43°。这里仅统计曾出现遮挡、有效样本数至少 64、组权重至少 0.01、四个方向与组法线余弦均不低于 0.2 的法线组。该比例不代表画面像素占比。</p>
+<div id="sweep" hidden>
+<div class="bar"><label>256³ 局部复测　<select id="example"></select></label>
+<small><b style="color:#006b63">━ 4096 点 BVH</b>　　 <b style="color:#b1420b">┄ 双指数</b>　　 <a href="../256/sweep/curves.csv">逐角度 CSV</a></small></div>
+<svg id="plot" viewBox="0 0 960 240" style="width:100%;display:block;min-width:530px" role="img" aria-label="固定夹角后 BVH 和双指数的条件可见性随方位变化"></svg>
+<label>光源方位　<input id="angle" type="range" min="0" max="359" value="180" style="accent-color:#006b63;width:45%"></label>　<span id="reading"></span>
+<p id="extremes"></p>
+<p>复测特意挑选方位差异大的三组，用另一批 4096 个分层表面点在体素内求交，逐度检查光源方向。图中比较的是局部条件可见性，未乘材质、受光余弦和跨体素阴影。0° 为原项目光源方位，曲线末端重复 0° 以闭合。</p>
+</div></section>
+<section><h2>统计口径</h2>
+<p>固定方向光、Lambert、直接光照。Mesh PT 是 1024 spp 三角网格参考。多面片体素的 BVH 按法线组使用 128 个表面点，仍有有限采样和方向离散误差。页首只比较两种体素方法，表格则与三角网格参考比较。</p>
+<p id="geometry"></p>
+<p>Y 为线性 RGB 按 Rec.709 系数计算的亮度。P99 统计逐像素绝对亮度差。FLIP 使用 ACES 拟合曲线、0 EV、8 位 sRGB 和 67 PPD，先用本地 flip.exe 计算原图，再对浮点误差图按选区取均值。</p>
+<p>主体沿用网格覆盖率大于零的像素。256 档由同机位白底 Mesh PT 恢复，512 档用归档覆盖掩码，均已核对像素数及参考平均亮度。固定方框由全图最大绝对亮度差选出，适于定位局部异常，不能代表全图。</p></section>
+<footer><a href="metrics.csv">逐项 CSV</a>　<a href="metrics.json">完整数据与来源</a>　<a id="log">Mesh PT 的 FLIP 日志</a>　<a id="rawlog">BVH 的 FLIP 日志</a></footer>
+</main>
+<script>
+const data=__DATA__;
+const $=k=>document.getElementById(k), names={ref:"Mesh PT",mask:"光栅 Bitmask",off:"关闭内部遮挡",raw:"未压缩 BVH",exp:"双指数拟合",delta:"亮度差 · 双指数减 BVH"};
+const fmt=(v,d=6)=>v===null?"—":v.toFixed(d);
+const label=v=>v===null?"—":(v>0?"+":"")+fmt(v,3)+"%";
+for (const r in data) $("res").add(new Option(r+"³",r));
+let entry,loaded=[],box,seq=0;
+function plot(){
+  const r=entry.sweep[+$("example").value],a=+$("angle").value;
+  const x=i=>50+2.45*i, y=c=>202-184*c;
+  let s="";
+  for(let i=0;i<=4;i++){
+    const h=y(i/4);
+    s+='<path d="M50 '+h+' H932" stroke="#dce6e7"/><text x="41" y="'+(h+5)+'" text-anchor="end" fill="#536771">'+fmt(i/4,2)+'</text>';
+  }
+  for(let j=0;j<=360;j+=45)s+='<text x="'+x(j)+'" y="228" text-anchor="middle" fill="#536771">'+j+'°</text>';
+  const points=[...r.values,r.values[0]].map((v,i)=>x(i)+','+y(v)).join(' ');
+  s+='<polyline fill="none" stroke="#006b63" stroke-width="3" points="'+points+'"/>';
+  s+='<path d="M50 '+y(r.exp)+' H932" stroke="#b1420b" stroke-width="2" stroke-dasharray="7 4"/>';
+  s+='<path d="M'+x(a)+' 12 V202" stroke="#516977"/><circle cx="'+x(a)+'" cy="'+y(r.values[a])+'" r="5" fill="#006b63"/>';
+  $("plot").innerHTML=s;
+  $("reading").textContent=a+"°　BVH "+fmt(r.values[a],4)+"　双指数 "+fmt(r.exp,4);
+  $("extremes").textContent="BVH 范围 "+fmt(r.smallest,4)+" 至 "+fmt(r.largest,4)+"，双指数的平均绝对误差为 "+fmt(r.mae,4)+"。所有光向与组法线的余弦均不低于 "+fmt(r.min_cos,3)+"。";
+}
+$("angle").oninput=$("example").onchange=plot;
+function angular(){
+  const fit=entry.fit;
+  $("angles").hidden=!fit;
+  if(!fit)return;
+  $("azstat").textContent="在 "+fit.azimuth_lobes.toLocaleString()+" 个满足筛选条件的法线组中，"+fit.over_05+" 组的 BVH 条件可见性极差超过 0.5。双指数对相同夹角只给出一个值。";
+  $("sweep").hidden=!entry.sweep;
+  if(!entry.sweep)return;
+  $("example").replaceChildren();
+  entry.sweep.forEach((r,i)=>$("example").add(new Option("体素记录 "+r.payload+" · 组 "+r.slot,i)));
+  plot();
+}
+function stats(){
+  const records=entry.metrics.filter(a=>a.region===$("region").value), row=records.find(r=>r.target==="raw");
+  $("pixels").textContent=row.pixels.toLocaleString()+" 像素　·　双指数对 BVH 的 FLIP "+fmt(row.flip);
+  const cards=[["亮度 MAE",fmt(row.y_mae,8),"平均有符号差 "+fmt(row.y_mean_delta,8)],
+    ["绝对亮度差 P99",fmt(row.p99,7),"P99.9　"+fmt(row.p999,7)],
+    ["最大绝对亮度差",fmt(row.max_abs_y,7),"超过 0.01　"+row.over_01+" 个像素"],
+    ["绝对亮度差超过 0.001",fmt(row.over_001_pct,3)+"%",row.over_001+" 个像素"]];
+  $("cards").innerHTML=cards.map(c=>"<article><small>"+c[0]+"</small><b>"+c[1]+"</b><small>"+c[2]+"</small></article>").join("");
+  const list=records.filter(r=>r.target==="ref");
+  $("scores").innerHTML=list.map(r=>"<tr>"+[names[r.mode],fmt(r.y),label(r.bias_pct),fmt(r.y_mae),fmt(r.rgb_mae),fmt(r.p99),fmt(r.flip)].map(t=>"<td>"+t+"</td>").join("")+"</tr>").join("");
+  $("info").textContent="Mesh PT 平均 Y 为 "+fmt(list[0].y_reference)+"。全图最大差异位于 ("+entry.peak.join(", ")+")，坐标原点在左上角。";
+  const b=entry.bake;
+  $("geometry").textContent=b?"本档有 "+b.nodes.toLocaleString()+" 个体素记录，其中 "+fmt(100*b.single_polygon_nodes/b.nodes,2)+"% 只有一个面片。单面片的体素内部不发生自遮挡，双指数与未压缩查询均直接返回 1。":"";
+  $("log").href=entry.size+"/flip.log";$("rawlog").href=entry.size+"/vs-raw/flip.log";
+}
+function paint(){
+  const [x,y,w]=box;
+  $("coords").textContent="放大区域 ("+x+", "+y+")　"+w+" × "+w;
+  for(const {canvas,image,crop} of loaded){
+    const c=canvas.getContext("2d");
+    c.drawImage(image,0,0);
+    c.strokeStyle="black";c.lineWidth=3;c.strokeRect(x,y,w,w);
+    c.strokeStyle="#46ffbe";c.lineWidth=1;c.strokeRect(x,y,w,w);
+    crop.getContext("2d").drawImage(image,x,y,w,w,0,0,w,w);
+  }
+}
+function openCase(){
+  const current=++seq;
+  entry=data[$("res").value];box=entry.crop;stats();angular();
+  loaded=[];$("gallery").replaceChildren();
+  for(const key of [$("first").value,"raw","exp","delta"]){
+    const f=document.createElement("figure"),cap=document.createElement("figcaption"),canvas=document.createElement("canvas"),crop=document.createElement("canvas"),image=new Image();
+    canvas.width=canvas.height=entry.size;crop.width=crop.height=box[2];
+    cap.textContent=names[key];f.append(cap,canvas,crop);$("gallery").appendChild(f);
+    canvas.onclick=e=>{
+      const rect=canvas.getBoundingClientRect(),w=box[2],n=entry.size;
+      const coord=u=>Math.max(0,Math.min(n-w,Math.floor(n*u-w/2)));
+      box=[coord((e.clientX-rect.left)/rect.width),coord((e.clientY-rect.top)/rect.height),w];paint();
+    };
+    image.onload=()=>{if(current===seq){loaded.push({canvas,image,crop});paint()}};
+    image.src=entry.pictures[key];
+  }
+}
+$("res").onchange=$("first").onchange=openCase;
+$("region").onchange=()=>{stats();if($("region").value==="peak_crop"){box=entry.crop;paint()}};
+$("peak").onclick=()=>{box=entry.crop;paint()};
+openCase();
+</script>
+</html>

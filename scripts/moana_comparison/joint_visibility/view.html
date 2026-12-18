@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Moana · 六株灌木的内部遮挡</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--paper:#f0f1e9;--ink:#152f2d;--muted:#536c67;--line:#ced7ce;--teal:#006750;--mint:#daf2df}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1480px;margin:auto;padding:28px clamp(16px,3.4vw,50px) 50px}
+h1,h2,p,figure{margin:0}h1{font-size:clamp(24px,3vw,34px);line-height:1.35;letter-spacing:-.025em}
+h2{font-size:18px;letter-spacing:.01em}
+.line,header,nav,figcaption,.choices{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.eyebrow{color:var(--teal);font-size:12px;letter-spacing:.16em;font-weight:700;margin-bottom:6px}
+header{padding-bottom:20px;border-bottom:1px solid var(--line)}header p{text-align:right;font-size:14px;color:var(--muted)}
+nav{margin:20px 0 16px}button,select{font:inherit;color:inherit;cursor:pointer;border:1px solid var(--line);background:#fbfcf8;border-radius:7px;padding:7px 12px}
+button:hover,select:hover{border-color:var(--teal)}
+button[aria-pressed="true"]{background:var(--ink);color:white;border-color:var(--ink)}
+#lights,.choices{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+label{font-size:14px;color:var(--muted);cursor:pointer}input{accent-color:var(--teal);vertical-align:-1px}
+.card{border:1px solid var(--line);border-radius:13px;background:#fbfcf8;overflow:hidden}
+.gallery{display:grid;grid-template-columns:1fr 1fr minmax(490px,1.7fr);gap:18px;padding:18px}
+figure{min-width:0}figcaption{font-weight:600;min-height:30px;margin-bottom:8px;font-size:15px}
+small{font-weight:400;color:var(--muted);font-size:13px}
+canvas{width:100%;height:auto;display:block;background:#dce0d4;cursor:crosshair;border-radius:4px;image-rendering:pixelated}
+#detail{display:flex;flex-direction:column;min-width:0;overflow:auto}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px}
+td,th{text-align:right;padding:10px 7px;border-bottom:1px solid #e1e7df}
+th{font-weight:500;color:var(--muted);font-size:13px}
+tr:last-child td{border-bottom:0}td:first-child,th:first-child{text-align:left}
+tr.selected{background:#edf3e9}td.best{background:var(--mint);color:var(--teal);font-weight:700}
+.method{border:0;background:none;text-align:left;padding:0;min-width:80px;font-size:14px}
+tr.selected .method{font-weight:700;color:var(--teal)}
+tr.selected .method::after{content:"  ◂"}
+tbody tr[data-mode]{cursor:pointer}tbody tr[data-mode]:hover{background:#edf3e9}
+.note{font-size:13px;color:var(--muted);line-height:1.65}
+.under{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--line);padding:11px 18px}
+.strip{display:flex;justify-content:space-between;gap:18px;margin:26px 0 10px;align-items:center;flex-wrap:wrap}
+.summary{padding:5px 12px;overflow:auto}
+.summary th,.summary td{padding:11px 12px;min-width:112px}.summary td span{display:block;font-size:12px;color:var(--muted)}
+.summary td:first-child{font-weight:600}.summary tbody td{cursor:pointer}
+.summary td:hover{box-shadow:inset 0 0 0 1px var(--teal)}
+#bvh strong{font-size:20px;font-weight:600}#angles{display:flex;gap:14px;flex-wrap:wrap;padding:16px 20px}
+#angles div{flex:1;min-width:90px}#angles i{display:block;background:#288565;height:5px;margin-top:6px;border-radius:2px}
+.legend{display:inline-block;width:12px;height:12px;vertical-align:-1px;border-radius:2px;background:var(--mint);border:1px solid #bad9c6;margin-right:4px}
+.notes{border-top:1px solid var(--line);margin-top:22px;padding-top:14px;display:grid;grid-template-columns:1fr 1fr;gap:8px 28px}
+.notes b{font-weight:600;color:var(--ink)}a{color:var(--teal);text-underline-offset:3px}
+#validation{margin:0 0 18px;background:#ffe2a8;border-radius:7px;padding:10px 15px}
+@media(max-width:1120px){.gallery{grid-template-columns:1fr 1fr}#detail{grid-column:1/-1}main{max-width:940px}canvas{max-height:420px;object-fit:contain}.notes{grid-template-columns:1fr}}
+@media(max-width:655px){main{padding:18px 10px 24px}.gallery{gap:10px;padding:10px}.choices{gap:10px}button,select{padding:6px 8px}header p{text-align:left}table{font-size:13px}td,th{padding:8px 4px}figcaption{gap:2px;flex-direction:column;align-items:start}.under{padding:12px}}
+</style>
+</head>
+<body>
+<main>
+<div id="validation" hidden>仅检查旧实验的两组对照数据。此页不含新的联合可见性实验。</div>
+<header>
+  <div><div class="eyebrow">MOANA　/　M1　·　BAY CEDAR</div><h1>六株灌木的内部遮挡</h1></div>
+  <p>PBRT 与 Falcor　·　512 spp　·　直接光照<br>1280 × 540 投影　/　128 × 96 局部渲染</p>
+</header>
+<nav>
+  <div id="lights"></div>
+  <div class="choices">
+    <select id="region" aria-label="测量区域"></select>
+    <label><input id="mask" type="checkbox"> 标出测量区</label>
+    <label><input id="zoom" type="checkbox" checked> 局部放大</label>
+    <label><input id="errors" type="checkbox"> FLIP 误差图</label>
+  </div>
+</nav>
+<section class="card">
+<div class="gallery">
+  <figure><figcaption>PBRT 参考<small id="refY"></small></figcaption><canvas id="ref"></canvas></figure>
+  <figure><figcaption><span id="caption"></span><small id="testY"></small></figcaption><canvas id="test"></canvas></figure>
+  <div id="detail">
+    <table><thead><tr><th>方法</th><th>亮度 Y</th><th>相对偏差</th><th>MAE</th><th>FLIP</th><th>耗时 / s</th></tr></thead><tbody id="values"></tbody></table>
+    <p class="note" id="winner" style="margin-top:14px"></p>
+  </div>
+</div>
+<div class="under note"><span id="cursor">选择表格中的方法切换右图。移动鼠标可对齐两个画面。</span><span id="key"></span></div>
+</section>
+<div class="strip">
+  <h2>各组光照下的误差</h2>
+  <div class="choices note"><span><i class="legend"></i>本行最低值</span>
+    <select aria-label="汇总指标" id="index"><option value="mae">亮度 MAE</option><option value="flip">LDR-FLIP</option><option value="abs">绝对亮度偏差</option><option value="seconds">Falcor 耗时 / s</option></select>
+  </div>
+</div>
+<div class="card summary"><table><thead id="summaryHead"></thead><tbody id="summary"></tbody></table></div>
+<p class="note" style="margin-top:10px">选择单元格可查看相应图像。区域选择同时作用于两张表。最后一行对各组等权平均，渲染耗时按整幅裁切统计。</p>
+<section id="bvh" hidden>
+  <div class="strip"><h2>顺光附近的内部可见性</h2><small id="sampling"></small></div>
+  <div id="angles" class="card"></div>
+  <p class="note" style="margin-top:10px">沿 64 个观察方向及其小角度偏转方向，对同一批表面点进行体素内 BVH 求交。用观察方向的正向投影权重求出同时可见的样本与观察可见样本的加权比值。这里汇总所有法线组的采样点，与上方图像亮度分别统计。</p>
+  <h2 style="margin:20px 0 10px">两种压缩模型对顺光过渡的拟合</h2>
+  <div class="card summary"><table><thead><tr><th>夹角</th><th>BVH</th><th>双指数</th><th>四系数共享基</th><th>双指数 MAE</th><th>共享基 MAE</th></tr></thead><tbody id="nearFit"></tbody></table></div>
+  <p class="note" style="margin-top:10px">下表只统计朝向观察者、也朝向光源的法线组，按可见投影面积和入射余弦加权，因此与上方全部样本的平均值略有差别。MAE 衡量各法线组的可见性拟合误差，角度取自训练集。模型已按实际存储精度量化。<br>双指数每组 2 字节。共享基每组 4 字节，另有共用的 32³ RGBA16F 查找表（256 KiB）。</p>
+</section>
+<div class="notes note">
+  <p><b>光照方向</b>　原光照使用环境贴图和面光源。三组方向光均单独照明，标签角度以灌木指向相机和指向光源的两条方向计算。逆光取 120°，光源仍在地平线上方。</p>
+  <p><b>未压缩联合可见性</b>　以固定中心视线估计相机可见性。原光照下，按入射方向在 64 个浮点条件可见性值间做八面体双线性插值。三组方向光则用相同的表面点单独求交，测试方向未用于拟合。</p>
+  <p><b>取样位置</b>　原先两处 7 × 7 的中心为 (795, 420) 和 (815, 392)，共 98 个像素。194 像素区域取自原光照下 PBRT 黑地面对照图中 Y &gt; 0.005 的像素，所有方法和光照共用。这是依据亮度选出的灌木区域，边缘可能混入地面。</p>
+  <p><b>测量方式</b>　在线性 RGB 中按 Y = 0.2126 R + 0.7152 G + 0.0722 B 计算亮度。相对偏差等于两图平均亮度的比值减 1。MAE 为逐像素亮度差绝对值的平均。所有区域均与相同光照下的 PBRT 比较。</p>
+  <p><b>图像与 FLIP</b>　图像统一以 0 EV 截到 [0, 1]，转为 8 位 sRGB。使用本地 flip.exe、67 PPD 在未放大的 128 × 96 图像上计算 LDR-FLIP，逐像素误差图的全图均值与命令行结果核对后，再取选区均值。放大只影响预览。</p>
+  <p><b>渲染耗时</b>　PBRT 采用 EXR 记录的 renderTimeSeconds。Falcor 在全尺寸帧缓冲中仅对裁切区执行光线追踪，计入累积和末次同步回读。每项为 512 spp，取 5 轮的中位数，后 4 轮打乱顺序。两者运行环境与计时范围不同。该时间不能用于估计全岛吞吐量。<br><a href="metrics.csv">查看 CSV</a>　<a href="metrics.json">完整 JSON</a>　<a id="cli" href="#">本组 FLIP 日志</a></p>
+</div>
+</main>
+<script>
+"use strict";
+const result=__RESULT__, graphics=__GRAPHICS__;
+const $=key=>document.getElementById(key);
+const lights=Object.keys(result.lights), modes=Object.keys(result.lights.normal).filter(k=>k!=="pbrt");
+const method={pbrt:"PBRT",off:"关闭内部遮挡",mask:"原位掩码",ratio:"投影面积比",raw:"未压缩联合",exp:"双指数",shared:"四系数共享基"};
+const names={normal:"原光照",front:"顺光",side:"侧光",back:"逆光"};
+for (let key of lights) if (result.info.angles_deg?.[key]!=null) names[key]+=" "+result.info.angles_deg[key]+"°";
+const regions={centers:"两处中心",shrubs:"灌木区域",first:"左下中心",second:"右上中心",frame:"全裁切"};
+let active="normal",selected=modes.includes('shared')?'shared':'ratio',point=null,box,serial=0;
+const f=(x,n=4)=>x==null?'—':x.toFixed(n);
+const pct=x=>x==null?'—':(x>0?'+':'')+x.toFixed(1)+'%';
+const values=(light,k)=>result.lights[light][k].regions[$('region').value];
+const field=(light,k,id)=>id==='seconds'?result.lights[light][k].seconds:id==='abs'?Math.abs(values(light,k).diff_pct):values(light,k)[id];
+const atPrecision=(num,id)=>num==null?null:Number(num.toFixed(id==='abs'?1:id==='seconds'?3:4));
+const lowest=(light,id)=>{
+  const columns=modes.map(k=>atPrecision(field(light,k,id),id));
+  return modes.filter((k,i)=>columns[i]===Math.min(...columns));
+};
+const cell=(s,hi=false)=>'<td'+(hi?' class="best"':'')+'>'+s+'</td>';
+$('validation').hidden=!result.info.previous_controls_only;
+if(result.info.bvh){
+  const q=result.info.bvh;
+  $('nearFit').innerHTML=result.info.near.map(d=>'<tr>'+cell(d.angle+'°')+cell(f(d.bvh))+cell(f(d.exp))+cell(f(d.shared))+cell(f(d.exp_mae),d.exp_mae<=d.shared_mae)+cell(f(d.shared_mae),d.shared_mae<=d.exp_mae)+'</tr>').join('');
+  $('bvh').hidden=false;
+  $('sampling').textContent=q.lobes.toLocaleString('zh-CN')+' 个法线组　·　每组 '+(q.samples/q.lobes)+' 个表面点';
+  $('angles').innerHTML=q.near_deg.map((a,i)=>{
+    const v=q.near_visibility[i]*100;
+    return '<div><small>'+a+'°</small><br><strong>'+v.toFixed(2)+'%</strong><i style="width:'+v+'%"></i></div>';
+  }).join('');
+}
+if(result.info.previous_controls_only)$('index').querySelector('option[value=seconds]').disabled=true;
+for (const light of lights){
+  const b=document.createElement('button');b.textContent=names[light];b.id='tab-'+light;
+  b.onclick=()=>{active=light;refresh()};$('lights').appendChild(b);
+}
+for(const key in regions)$('region').add(new Option(regions[key]+' · '+result.info.region_counts[key]+' px',key));
+if (!result.info.previous_controls_only) $('region').value='shrubs';
+function tables(){
+  for(const l of lights)$('tab-'+l).setAttribute('aria-pressed',String(l===active));
+  $('cli').href=active+'/flip.log';
+  $('values').innerHTML=['pbrt',...modes].map(k=>{
+    let v=values(active,k), p=k==='pbrt', t=result.lights[active][k].seconds;
+    let name=p?method[k]:'<button class="method">'+method[k]+'</button>';
+    return '<tr '+(p?'':'data-mode="'+k+'"')+' class="'+(k===selected?'selected':'')+'">'+cell(name)+cell(f(v.y))+
+        cell(p?'—':pct(v.diff_pct),lowest(active,'abs').includes(k))+cell(p?'—':f(v.mae),lowest(active,'mae').includes(k))+
+        cell(p?'—':f(v.flip),lowest(active,'flip').includes(k))+cell(f(t,3))+'</tr>';
+  }).join('');
+  $('values').querySelectorAll('[data-mode]').forEach(el=>el.onclick=()=>{selected=el.dataset.mode; refresh()});
+  const a=lowest(active,'mae'),b=lowest(active,'flip');
+  const statement=a.length===b.length&&a.every(k=>b.includes(k))?
+    a.map(k=>method[k]).join('、')+'的亮度 MAE 和 FLIP 均最低。':a.map(k=>method[k]).join('、')+'的亮度 MAE 最低，'+b.map(k=>method[k]).join('、')+'的 FLIP 最低。';
+  $('winner').textContent=regions[$('region').value]+'内，'+statement;
+  const metric=$('index').value;
+  $('summaryHead').innerHTML='<tr><th>光照</th>'+modes.map(k=>'<th>'+method[k]+'</th>').join('')+'</tr>';
+  $('summary').innerHTML=[...lights,'mean'].map(light=>{
+    const many=light==='mean', group=many?lights:[light];
+    const nums=modes.map(k=>group.reduce((s,l)=>s+field(l,k,metric),0)/group.length);
+    let row='<tr>'+cell(many?'等权平均':names[light]);
+    for(let [i,num] of nums.entries()){
+      const txt=metric==='abs'?f(num,1)+'%':f(num,metric==='seconds'?3:4);
+      row+='<td data-key="'+modes[i]+'" data-light="'+light+'" class="'+(atPrecision(num,metric)===atPrecision(Math.min(...nums),metric)?'best':'')+'">'+txt+'</td>';
+    }
+    return row+'</tr>';
+  }).join('');
+  $('summary').querySelectorAll('[data-key]').forEach(el=>el.onclick=()=>{
+    selected=el.dataset.key;if(el.dataset.light!=='mean')active=el.dataset.light;
+    refresh();
+  });
+}
+let images=[];
+function paint(){
+  if (images.length!==2)return;
+  const [x,y,w,h]=box, scale=8;
+  ['ref','test'].forEach((id,i)=>{
+    const c=$(id);c.width=w*scale;c.height=h*scale;
+    const ctx=c.getContext('2d');ctx.imageSmoothingEnabled=false;
+    ctx.drawImage(images[i],x,y,w,h,0,0,w*scale,h*scale);
+    if($('mask').checked){
+      let ids=new Set(graphics.pixel_ids[$('region').value]||[]);
+      ctx.strokeStyle='#00ffdd';ctx.lineWidth=1.6;ctx.beginPath();
+      if(!ids.size)ctx.rect(1,1,c.width-2,c.height-2);
+      for(let n of ids){
+        let a=((n%128)-x)*scale,b=(Math.floor(n/128)-y)*scale;
+        if(!ids.has(n-128)){ctx.moveTo(a,b);ctx.lineTo(a+scale,b)}
+        if(!ids.has(n+128)){ctx.moveTo(a,b+scale);ctx.lineTo(a+scale,b+scale)}
+        if(!ids.has(n-1)){ctx.moveTo(a,b);ctx.lineTo(a,b+scale)}
+        if(!ids.has(n+1)){ctx.moveTo(a+scale,b);ctx.lineTo(a+scale,b+scale)}
+      }
+      ctx.stroke();
+    }
+    if(point){
+      let a=(point[0]-x)*scale,b=(point[1]-y)*scale;
+      ctx.strokeStyle='#162526';ctx.lineWidth=3;ctx.strokeRect(a,b,scale,scale);
+      ctx.strokeStyle='white';ctx.lineWidth=1.5;ctx.strokeRect(a,b,scale,scale);
+    }
+  });
+}
+function refresh(){
+  tables();point=null;images=[];
+  const id=++serial, error=$('errors').checked;
+  box=$('zoom').checked?[44,28,52,52]:[0,0,128,96];
+  $('caption').textContent=method[selected]+(error?' · 误差':'');
+  $('refY').textContent='Y '+f(values(active,'pbrt').y);
+  $('testY').textContent=error?'FLIP '+f(values(active,selected).flip):'Y '+f(values(active,selected).y);
+  $('key').textContent=error?'右图从暗紫到亮黄表示误差增大。':'两图使用相同曝光 · 0 EV';
+  $('cursor').textContent='选择表格中的方法切换右图。移动鼠标可对齐两个画面。';
+  const pair=[graphics.screens[active].pbrt.png,graphics.screens[active][selected][error?'error':'png']];
+  Promise.all(pair.map(src=>new Promise((ok,bad)=>{let img=new Image();img.onload=()=>ok(img);img.onerror=bad;img.src=src})))
+    .then(loaded=>{if(serial===id){images=loaded;paint()}});
+}
+for (let id of ['ref','test']){
+  const c=$(id);
+  c.onpointermove=e=>{
+    const rect=c.getBoundingClientRect(),[x,y,w,h]=box;
+    const sx=Math.min(rect.width/w,rect.height/h);
+    const u=Math.floor((e.clientX-rect.left-(rect.width-w*sx)/2)/sx);
+    const v=Math.floor((e.clientY-rect.top-(rect.height-h*sx)/2)/sx);
+    if(u<0||u>=w||v<0||v>=h)return;
+    point=[x+u,y+v];paint();
+    const inRegion=$('region').value==='frame'||graphics.pixel_ids[$('region').value].includes((y+v)*128+x+u);
+    $('cursor').textContent='M1　('+(736+x+u)+', '+(352+y+v)+')　'+(inRegion?'测量区内':'测量区外');
+  };
+  c.onpointerleave=()=>{point=null;paint()};
+}
+for (let id of ['region','errors','mask','zoom'])$(id).onchange=refresh;
+$('index').onchange=tables;
+refresh();
+</script>
+</body>
+</html>

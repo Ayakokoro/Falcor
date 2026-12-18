@@ -1,4 +1,9 @@
-"""Link an isolated CPU PBRT executable against the baker's loader and Embree 3."""
+"""Link an isolated CPU PBRT executable against the baker's loader and Embree 3.
+
+--batch --water builds build/moana-water-pbrt/moana-pbrt.exe. Set MOANA_WATER_D=1
+at run time for the enhanced water. MOANA_WATER_DISTANCE overrides its length scale.
+Add --stage-only to leave a candidate executable beside the active water build.
+"""
 import re
 import subprocess
 import sys
@@ -9,8 +14,9 @@ repo=scripts.parents[1]
 source=repo/'build/isMountainA-pbrt-reference-src/src/pbrt/cpu'
 build=repo/'build/isMountainA-pbrt-reference-build'
 batch = '--batch' in sys.argv
-coast = batch or '--coast' in sys.argv
-work=repo/('build/moana-batch-pbrt' if batch else 'build/moana-coast-pbrt' if coast else 'build/moana-frame90')
+water = '--water' in sys.argv
+coast = batch or water or '--coast' in sys.argv
+work=repo/('build/moana-water-pbrt' if water else 'build/moana-batch-pbrt' if batch else 'build/moana-coast-pbrt' if coast else 'build/moana-frame90')
 work.mkdir(exist_ok=True)
 embree=Path('E:/syc/dyagn/build/vcpkg_installed/x64-windows')
 lsv=repo/'LargeSceneVoxelization'
@@ -76,6 +82,52 @@ if coast:
         }''')
     body=body.replace(stop, '''if (IsNonSpecular(bsdf.Flags()) ? maxDepth < 1 : depth >= 8) break;
         ++depth;''')
+    if water:
+        cl += ' /DMOANA_WATER=1'
+        def replace_once(text, key, replacement):
+            if text.count(key) != 1:
+                raise ValueError(f"Unexpected PBRT integrator source at {key!r}")
+            return text.replace(key, replacement)
+
+        # Pass the path state explicitly to an adaptation of PBRT's own direct
+        # light sampler. Keep the original member intact for dry paths.
+        ld = code[end:code.index('std::string PathIntegrator::ToString()', end)]
+        ld = replace_once(ld, 'SampledSpectrum PathIntegrator::SampleLd(',
+                          '''static SampledSpectrum waterSampleLd(const Integrator &integrator,
+    const LightSampler &lightSampler, const moana::WaterPath &water, ''')
+        ld = replace_once(ld, 'Sampler sampler) const {', 'Sampler sampler) {')
+        ld = replace_once(ld, '!Unoccluded(intr, ls->pLight)', '!integrator.Unoccluded(intr, ls->pLight)')
+        ld = replace_once(ld, 'Float p_l = sampledLight->p * ls->pdf;', '''const Float limit =
+        light.Type() == LightType::Infinite ? Infinity : Distance(intr.p(),ls->pLight.p());
+    f *= water.transmittance(intr.SpawnRay(wi), limit, lambda);
+    Float p_l = sampledLight->p * ls->pdf;''')
+
+        body = replace_once(body, 'int depth = 0;', '''int depth = 0;
+    moana::WaterPath water;''')
+        body = replace_once(body, 'si = Intersect(ray);', '''si = moana::waterD
+                ? moana::hit(ray, Infinity, water.submerged) : Intersect(ray);
+            if (water.submerged) {
+                // A specular ray that never exits water has infinite optical depth.
+                if (!si) break;
+                water.distance += si->tHit * Length(ray.d);
+            }''')
+        body = replace_once(body, 'if (!si) {', '''if (!si) {
+            // BSDF-sampled sky, or a camera path that already left the water.
+            if (water.submerged || water.distance > 0.f)
+                beta *= water.transmittance(ray, Infinity, lambda);''')
+        body = replace_once(body, 'SampledSpectrum Ld = SampleLd(isect, &bsdf, lambda, sampler);',
+                            '''SampledSpectrum Ld = (water.submerged || water.distance > 0.f)
+                ? waterSampleLd(*this, lightSampler, water, isect, &bsdf, lambda, sampler)
+                : SampleLd(isect, &bsdf, lambda, sampler);''')
+        body = replace_once(body, 'if (bs->IsTransmission())', '''if (moana::waterD && bs->IsSpecular()) {
+            const bool entering = Dot(ray.d, isect.n) < 0.f;
+            water.submerged = bs->IsTransmission() ? entering : !entering;
+        }
+        if (bs->IsTransmission())''')
+        body = ld + body
+        code = '#include "moana_water_path.h"\n' + code
+        start = code.index('SampledSpectrum PathIntegrator::Li(')
+        end = code.index('SampledSpectrum PathIntegrator::SampleLd(',start)
     (work/'integrators.cpp').write_text(code[:start]+body+code[end:],encoding='utf8')
     (work/'path.rsp').write_text(cl+f' /bigobj /Fo"{work}/integrators.obj" "{work}/integrators.cpp"')
     compile_extra+=f'cl @"{work}/path.rsp"\nif errorlevel 1 exit /b 1\n'
@@ -84,7 +136,8 @@ if coast:
 cl+=f' /arch:AVX2 /bigobj /Fo"{work}/adapter.obj" "{work}/adapter.cpp"'
 link=flags('link')
 libs=link[link.index('RELEASE\\LIBPBRT.LIB'):link.index('/MANIFEST')].strip()
-link=f'/nologo /INCREMENTAL:NO /OUT:"{work}/moana-pbrt.exe" "{work}/adapter.obj" {extra_obj}{main_obj} {libs} "{embree}/lib/embree3.lib" "{lsv}/build/Release/VoxelizationCore.lib" "{deps}/assimp-build/lib/Release/assimp-vc143-mt.lib"'
+exe = work / ('moana-pbrt-candidate.exe' if '--stage-only' in sys.argv else 'moana-pbrt.exe')
+link=f'/nologo /INCREMENTAL:NO /OUT:"{exe}" "{work}/adapter.obj" {extra_obj}{main_obj} {libs} "{embree}/lib/embree3.lib" "{lsv}/build/Release/VoxelizationCore.lib" "{deps}/assimp-build/lib/Release/assimp-vc143-mt.lib"'
 (work/'cl.rsp').write_text(cl)
 (work/'link.rsp').write_text(link)
 cmd=work/'build.cmd'

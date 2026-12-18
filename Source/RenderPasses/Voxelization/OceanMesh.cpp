@@ -1,4 +1,5 @@
 #include "OceanMesh.h"
+#include "MoanaOceanSeams.h"
 #include "Core/API/Device.h"
 #include "Core/API/RenderContext.h"
 #include "Utils/Logger.h"
@@ -9,7 +10,6 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
-#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -79,10 +79,13 @@ struct MoanaPly
         FALCOR_CHECK(uint64_t(file.tellg()) + bodySize == std::filesystem::file_size(path), "Unexpected PLY size in {}", path.string());
     }
 
-    void upload(RenderContext* context, Buffer* vertices, Buffer* indices, uint32_t vertexBase, uint32_t faceBase)
+    void upload(RenderContext* context, Buffer* vertices, Buffer* indices, uint32_t vertexBase, uint32_t faceBase,
+                bool stitch = false)
     {
-        constexpr uint32_t chunkSize = 65536;
-        std::vector<Vertex> points(chunkSize);
+        // Only the smaller outer tile needs its vertices and faces together.
+        // Continue streaming the dense inner ocean and all opaque terrain.
+        const uint32_t chunkSize = stitch ? std::max(vertexCount, triangleCount) : 65536u;
+        std::vector<Vertex> points(std::min(vertexCount, chunkSize));
         std::vector<PlyVertex> coastPoints(IsCoast ? chunkSize : 0);
         for (uint32_t i = 0; i < vertexCount; )
         {
@@ -100,7 +103,8 @@ struct MoanaPly
             for (uint32_t j = 0; j < n; ++j)
                 for (float v : points[j])
                     FALCOR_CHECK(std::isfinite(v), "Non-finite Moana vertex {}", vertexBase + i + j);
-            context->updateBuffer(vertices, points.data(), (vertexBase + i) * sizeof(Vertex), n * sizeof(Vertex));
+            if (!stitch)
+                context->updateBuffer(vertices, points.data(), (vertexBase + i) * sizeof(Vertex), n * sizeof(Vertex));
             i += n;
         }
 
@@ -120,6 +124,18 @@ struct MoanaPly
                     FALCOR_CHECK(index < vertexCount, "Invalid index in Moana face {}", faceBase + i + j);
                     index += vertexBase;
                 }
+            }
+            if (stitch)
+            {
+                auto pairs = MoanaWater::stitchOuterOcean(vertexCount, triangleCount,
+                    [&](size_t v) { return points[v].data(); },
+                    [&](size_t f) {
+                        Triangle indices = triangles[f];
+                        for (auto& index : indices) index -= vertexBase;
+                        return indices;
+                    });
+                logInfo("Moana outer ocean stitched {} vertex pairs", pairs);
+                context->updateBuffer(vertices, points.data(), vertexBase * sizeof(Vertex), vertexCount * sizeof(Vertex));
             }
             context->updateBuffer(indices, triangles.data(), (faceBase + i) * sizeof(Triangle), n * sizeof(Triangle));
             i += n;
@@ -179,25 +195,51 @@ OceanMesh::OceanMesh(
     ref<Device> device,
     RenderContext* context,
     const std::filesystem::path& oceanDirectory,
-    const std::filesystem::path& coastFile
+    const std::vector<CoastSurface>& surfaces,
+    bool stitchOuterTile
 )
+    : directory(oceanDirectory), coastSurfaces(surfaces), stitched(stitchOuterTile)
 {
     FALCOR_CHECK(device->isFeatureSupported(Device::SupportedFeatures::RaytracingTier1_1), "Ocean mesh requires inline ray queries.");
     MoanaPly<false> first(oceanDirectory / "osOcean_geometry_00001.ply");
     MoanaPly<false> second(oceanDirectory / "osOcean_geometry_00002.ply");
-    std::optional<MoanaPly<true>> coast;
-    if (!coastFile.empty()) coast.emplace(coastFile);
-    const auto nv = uint64_t(first.vertexCount) + second.vertexCount + (coast ? coast->vertexCount : 0);
-    const auto nt = uint64_t(first.triangleCount) + second.triangleCount + (coast ? coast->triangleCount : 0);
+    std::vector<MoanaPly<true>> coast;
+    coast.reserve(surfaces.size());
+    auto nv = uint64_t(first.vertexCount) + second.vertexCount;
+    auto nt = uint64_t(first.triangleCount) + second.triangleCount;
+    for (const auto& surface : surfaces)
+    {
+        auto& ply = coast.emplace_back(surface.file);
+        nv += ply.vertexCount;
+        nt += ply.triangleCount;
+    }
     FALCOR_CHECK(nv * sizeof(Vertex) <= UINT32_MAX && nt * sizeof(Triangle) <= UINT32_MAX, "Moana mesh exceeds GPU buffer limits");
     vertexCount = first.vertexCount + second.vertexCount;
     triangleCount = first.triangleCount + second.triangleCount;
-    coastTriangleCount = coast ? coast->triangleCount : 0;
+    coastTriangleCount = uint32_t(nt) - triangleCount;
     vertices = device->createStructuredBuffer(sizeof(Vertex), uint32_t(nv), ResourceBindFlags::ShaderResource);
     indices = device->createStructuredBuffer(sizeof(Triangle), uint32_t(nt), ResourceBindFlags::ShaderResource);
     first.upload(context, vertices.get(), indices.get(), 0, 0);
-    second.upload(context, vertices.get(), indices.get(), first.vertexCount, first.triangleCount);
-    if (coast) coast->upload(context, vertices.get(), indices.get(), vertexCount, triangleCount);
+    second.upload(context, vertices.get(), indices.get(), first.vertexCount, first.triangleCount, stitched);
+    if (!coast.empty())
+    {
+        // All opaque surfaces share a single BLAS. Store one exclusive global
+        // triangle end per material in the same order as the uploaded PLYs.
+        struct CoastMaterial { float3 albedo; uint32_t endTriangle; };
+        static_assert(sizeof(CoastMaterial) == 16);
+        std::vector<CoastMaterial> materials;
+        uint32_t vertexBase = vertexCount, triangleBase = triangleCount;
+        for (size_t i = 0; i < coast.size(); ++i)
+        {
+            coast[i].upload(context, vertices.get(), indices.get(), vertexBase, triangleBase);
+            vertexBase += coast[i].vertexCount;
+            triangleBase += coast[i].triangleCount;
+            materials.push_back({surfaces[i].albedo, triangleBase});
+            logInfo("Ground: {} triangles ({})", coast[i].triangleCount, surfaces[i].file.string());
+        }
+        mCoastMaterials = device->createStructuredBuffer(sizeof(CoastMaterial), uint32_t(materials.size()),
+            ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, materials.data());
+    }
     context->resourceBarrier(vertices.get(), Resource::State::NonPixelShader);
     context->resourceBarrier(indices.get(), Resource::State::NonPixelShader);
 
@@ -224,12 +266,12 @@ OceanMesh::OceanMesh(
         return buildOceanAS(device, context, bottom);
     };
     mBlas = buildBlas(0, triangleCount, vertexCount);
-    if (coast) mCoastBlas = buildBlas(triangleCount, coastTriangleCount, uint32_t(nv));
+    if (!coast.empty()) mCoastBlas = buildBlas(triangleCount, coastTriangleCount, uint32_t(nv));
 
     // Ocean.slang uses mask 1 for water and 2 for opaque ground. The coast
     // instance's primitive index is relative to the end of the ocean range.
     std::array<RtInstanceDesc, 2> instances{};
-    const uint32_t instanceCount = coast ? 2u : 1u;
+    const uint32_t instanceCount = coast.empty() ? 1u : 2u;
     for (uint32_t i = 0; i < instanceCount; ++i)
     {
         auto& instance = instances[i];
@@ -251,9 +293,9 @@ OceanMesh::OceanMesh(
     // Drain deferred releases before the voxel grids are loaded.
     device->wait();
     logInfo("Ocean: {} vertices, {} triangles, {} MiB compacted BLAS", vertexCount, triangleCount, mBlas->getDesc().getSize() >> 20);
-    if (coast)
-        logInfo("Coast: {} vertices, {} triangles, {} KiB compacted BLAS ({})",
-                coast->vertexCount, coastTriangleCount, mCoastBlas->getDesc().getSize() >> 10, coastFile.string());
+    if (!coast.empty())
+        logInfo("Coast: {} vertices, {} triangles, {} KiB compacted BLAS ({} surfaces)",
+                nv - vertexCount, coastTriangleCount, mCoastBlas->getDesc().getSize() >> 10, coast.size());
 }
 
 void OceanMesh::bind(const ShaderVar& root) const
@@ -261,4 +303,10 @@ void OceanMesh::bind(const ShaderVar& root) const
     root["oceanAS"].setAccelerationStructure(tlas);
     root["oceanVertices"] = vertices;
     root["oceanIndices"] = indices;
+    if (mCoastMaterials)
+    {
+        root["coastMaterials"] = mCoastMaterials;
+        root["CB"]["coastFirstTriangle"] = triangleCount;
+        root["CB"]["coastMaterialCount"] = mCoastMaterials->getElementCount();
+    }
 }

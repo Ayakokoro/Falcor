@@ -1,5 +1,6 @@
 #pragma once
 #include "VoxelizationBase.h"
+#include "OceanMesh.h"
 #include "Core/API/RtAccelerationStructure.h"
 
 struct VoxelGridAsset
@@ -32,8 +33,7 @@ struct VoxelSceneManifest
     std::vector<VoxelInstancePlacement> instances;
     std::filesystem::path oceanDirectory;
     float oceanIor = 1.1f;
-    std::filesystem::path coastFile;
-    float3 coastAlbedo = float3(0.59f, 0.59f, 0.61f);
+    std::vector<CoastSurface> coastSurfaces;
 
     static VoxelSceneManifest read(const std::filesystem::path& path);
 };

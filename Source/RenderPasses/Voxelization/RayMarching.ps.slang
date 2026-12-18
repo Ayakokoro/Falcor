@@ -70,15 +70,18 @@ cbuffer CB
 #if USE_OCEAN_MESH
     bool oceanEnabled;
     float oceanIor;
+    float3 oceanSlope; // slope multiplier, minimum normalized Y and minimum vertex height
+    float3 oceanSigmaA;
 #if USE_COAST_MESH
     uint coastFirstTriangle;
-    float3 coastAlbedo;
+    uint coastMaterialCount;
 #endif
 #endif
     float4 clearColor;
     uint2 selectedPixel;
     bool pickEnabled;
     float tanHalfFovY;  // tan(FovY / 2), for primary ray cone
+    float lodSwitchThreshold; // child voxel widths per pixel at the transition to their parent
     int forcedLOD;      // -1=disabled, 0=finest leaf, N=stop N levels above leaf
     int maxLODLevel;    // cap dynamic LOD stop: -1=no cap, N=never stop coarser than N levels above leaf
     uint availableLODLevels; // generated parent levels; 0 means leaf data only
@@ -113,15 +116,14 @@ struct RayCone
     float bias;         // footprint radius at ray origin (cell-space), inherited from previous bounces
 };
 
-// Select the parent once the pixel diameter exceeds one child voxel width.
-// 2 * coneRadius > nodeSize / 2 is equivalent to 4 * coneRadius > nodeSize.
-// Only the primary traversal uses this scale. Shading keeps the physical cone.
-static const float kPrimaryLodFootprintScale = 4.0f;
-
+// A parent of width N replaces children of width N/2 when the pixel
+// diameter 2*r exceeds threshold*N/2. At sqrt(2) this rounds log2(2*r)
+// to the nearest level, with ties staying finer. Preserve the shading cone.
 RayCone primaryLodCone(RayCone cone)
 {
-    cone.tanHalfAngle *= kPrimaryLodFootprintScale;
-    cone.bias *= kPrimaryLodFootprintScale;
+    float scale = 4.f / lodSwitchThreshold;
+    cone.tanHalfAngle *= scale;
+    cone.bias *= scale;
     return cone;
 }
 
@@ -204,7 +206,15 @@ float3 evalVisibleSurface(RayMarchingSurface surface, HitResult hit, float3 l, f
     {
         // The mesh has no voxel payload, internal visibility mask or GGX lobe.
         CoastPoint pt = coastPoint(hit.placement.ocean, v);
-        return dot(pt.ng, l) > 0.f ? coastAlbedo * (max(dot(pt.ns, l), 0.f) / Pi) : 0.f;
+        return dot(pt.ng, l) > 0.f ? coastAlbedo(hit.placement.ocean) * (max(dot(pt.ns, l), 0.f) / Pi) : 0.f;
+    }
+#elif USE_SCENE_MESH
+    if (hit.placement.instanceID == kSceneMeshInstance)
+    {
+        TriangleHit tri = hit.placement.mesh.triangle;
+        float3 ng = gScene.getFaceNormalW(tri.instanceID, tri.primitiveIndex);
+        // A normal map must not reflect light across the geometric surface.
+        return dot(ng, l) * dot(ng, v) > 0.f ? surface.eval(l, v, h) : 0.f;
     }
 #endif
     VisibilityMaskPair pair = {};
@@ -343,6 +353,9 @@ HitResult traceOctree(
     coverage = 0.0f;
     HitResult firstHit = {};
     const bool adaptiveReflection = fixedLod < 0 && ignoreNodeSize > 0;
+    // A manual selection, including LOD 0, takes precedence over automatic
+    // traversal. Each prototype can have its own smaller set of valid levels.
+    if (forcedLOD >= 0) fixedLod = min(forcedLOD, int(availableLevels));
     direction = normalizeSafe(direction);
     if (all(direction == float3(0)))
         return firstHit;
@@ -558,7 +571,7 @@ HitResult traceOctree(
             // --- Node metadata for LOD decisions ---
             uint nodeSize    = 1u << nodeLOD;                    // 1 at leaf
 
-            bool atFixedLevel = (forcedLOD > 0 && (int)nodeLOD == forcedLOD) || (int)nodeLOD == fixedLod;
+            bool atFixedLevel = (int)nodeLOD == fixedLod;
 
             float worldDist = (tc_max - t_entry) * float(rootSize);
             bool containsSource = false;
@@ -572,11 +585,11 @@ HitResult traceOctree(
                     all((mirroredSourceCell & -int(nodeSize)) == mirroredNodeMin);
                 // Descend through source ancestors even when a coarse LOD is
                 // forced; siblings can use the first eligible level below it.
-                atFixedLevel = forcedLOD >= 0 && (int)nodeLOD <= forcedLOD;
+                atFixedLevel = forcedLOD >= 0 && (int)nodeLOD <= fixedLod;
             }
             float footprint = cone.bias + max(worldDist, 0.0f) * cone.tanHalfAngle;
             bool lodLevelOK  = (maxLODLevel < 0) || ((int)nodeLOD <= maxLODLevel);
-            bool dynamicStop = (fixedLod < 0) && (!adaptiveReflection || forcedLOD < 0) && lodLevelOK &&
+            bool dynamicStop = (fixedLod < 0) && lodLevelOK &&
                                (footprint > (float)nodeSize);
 
             // Straight-through rays use a fixed LOD. Intermediate structural
@@ -770,7 +783,7 @@ HitResult rayMarching(float3 from, float3 direction, float maxDistance, uint ign
                        unusedCoverage, 0.0f, transmissionParent, previousNodeMin, straightThrough);
 }
 
-HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool straightThrough)
+HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool straightThrough, bool submerged)
 {
     int lod = !straightThrough && reflectionLodMode == 1u ? -1 : (int)firstbithigh(hit.nodeSize);
     return rayMarching(hit.cell, direction, -1, hit.nodeSize, cone, 0, lod,
@@ -808,6 +821,9 @@ float3 worldHitPoint(HitResult hit)
 #if USE_COAST_MESH
     if (hit.placement.instanceID == kCoastInstance)
         return coastPoint(hit.placement.ocean, -hit.placement.segment.direction).p;
+#elif USE_SCENE_MESH
+    if (hit.placement.instanceID == kSceneMeshInstance)
+        return gScene.getVertexData(hit.placement.mesh.triangle).posW;
 #endif
 #if USE_OCEAN_MESH
     if (hit.placement.instanceID == kOceanInstance)
@@ -820,7 +836,40 @@ float3 worldHitPoint(HitResult hit)
 #endif
 }
 
-RayMarchingSurface hitSurface(HitResult hit, VisibleMaterialRecord material)
+#if USE_SCENE_MESH
+RayMarchingSurface sceneMeshSurface(InstanceHit hit, float coneSlope)
+{
+    TriangleHit tri = hit.mesh.triangle;
+    float3 view = -hit.segment.direction;
+    VertexData vertex = gScene.getVertexDataRayCones(tri.instanceID, tri.primitiveIndex, tri.getBarycentricWeights());
+    uint materialID = gScene.getMaterialID(tri.instanceID);
+    ShadingData sd = gScene.materials.prepareShadingData(vertex, materialID, view);
+    // Use the physical cone diameter, independent of the voxel LOD multiplier.
+    float width = 2.f * (hit.segment.radius + hit.t * coneSlope);
+    float cosine = max(abs(dot(vertex.faceNormalW, view)), 1e-5f);
+    float lod = vertex.coneTexLODValue + log2(max(width, 1e-8f) / cosine);
+    StandardMaterial material;
+    material.header = sd.mtl;
+    material.data = gScene.materials.getBasicMaterialData(materialID);
+    StandardMaterialInstance source = material.setupMaterialInstance(
+        gScene.materials, sd, ExplicitRayConesLodTextureSampler(lod), 0);
+    VisibleLobeBRDF brdf = {};
+    brdf.n = source.sf.N;
+    if (dot(brdf.n, view) < 0.f) brdf.n = -brdf.n;
+    buildTBN(brdf.t, brdf.b, brdf.n);
+    float roughness = max(float(source.data.roughness), MinRough);
+    brdf.frostBite.init(source.data.diffuse, roughness);
+    brdf.cookTorrence.init(source.data.specular, roughness);
+    brdf.specularWeight = brdf.evalSpecularWeight();
+    RayMarchingSurface surface = {};
+    surface.lobeCount = 1;
+    surface.weights[0] = 1.f;
+    surface.lobes[0] = brdf;
+    return surface;
+}
+#endif
+
+RayMarchingSurface hitSurface(HitResult hit, VisibleMaterialRecord material, float coneSlope = 0.f)
 {
 #if USE_COAST_MESH
     if (hit.placement.instanceID == kCoastInstance)
@@ -832,10 +881,13 @@ RayMarchingSurface hitSurface(HitResult hit, VisibleMaterialRecord material)
         sand.weights[0] = 1.f;
         sand.lobes[0].n = pt.ns;
         buildTBN(sand.lobes[0].t, sand.lobes[0].b, pt.ns);
-        sand.lobes[0].frostBite.init(coastAlbedo, 1.f);
+        sand.lobes[0].frostBite.init(coastAlbedo(hit.placement.ocean), 1.f);
         sand.lobes[0].cookTorrence.init(float3(0.f), 1.f);
         return sand;
     }
+#elif USE_SCENE_MESH
+    if (hit.placement.instanceID == kSceneMeshInstance)
+        return sceneMeshSurface(hit.placement, coneSlope);
 #endif
     RayMarchingSurface surface = material.loadSurface(lobeBuffer[NonUniformResourceIndex(hit.payload.bufferIndex)]);
 #if VOXEL_INSTANCED_SCENE
@@ -909,7 +961,7 @@ bool sampleNullEvent(float coverage, inout UniformSampleGenerator sg, out float 
 
 // Called only for a sampled surface. Its selection probability already accounts for C(v).
 float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout UniformSampleGenerator sg,
-                     RayCone cone, inout UniformSampleGenerator shadowSg, uint reflectionCount)
+                     RayCone cone, inout UniformSampleGenerator shadowSg, uint reflectionCount, bool absorbing)
 {
     float3 posW = worldHitPoint(hit);
     LightSample ls = {};
@@ -931,13 +983,20 @@ float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout 
         shadow.Direction = ls.l;
         shadow.TMin = 0;
         shadow.TMax = 3.402823466e38f;
-        if (intersectMesh(shadow, kWaterMask).t > 0) return 0;
+        if (intersectBoundary(shadow, kWaterMask, absorbing).t > 0) return 0;
     }
 #endif
     float visibility = calcLightVisibility(hit, ls.l, mainNormal, ls.distance, cone, shadowSg);
 
     if (visibility <= 0) return 0;
     float3 response = evalVisibleSurface(surface, hit, ls.l, v, ls.h);
+#if USE_OCEAN_MESH
+    if (absorbing)
+    {
+        InstanceRay shadowRay = outgoingInstanceRay(hit, ls.l, mainNormal * shadowBias, cone.bias);
+        response *= waterLightTransmittance(shadowRay.origin, ls.l, ls.distance);
+    }
+#endif
     return visibility * (ls.lightColor * response) / ls.pdf;
 }
 
@@ -967,6 +1026,7 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
     float3 throughput = 1;
     uint reflectionCount = 0;
     uint transmissionCount = 0;
+    bool absorbing = false; // Moana cameras start in air.
 #if USE_OCEAN_MESH
     uint oceanEvents = 0;
     bool specularEscape = false;
@@ -985,9 +1045,14 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             if (oceanEvents++ >= 8) break;
             InstanceRay ray = {};
             ray.radius = hit.placement.segment.radius + hit.placement.t * cone.tanHalfAngle;
-            throughput *= scatterOcean(hit.placement.ocean, -v, Next(sg), ray.origin, ray.direction);
+            throughput *= scatterOcean(hit.placement.ocean, -v, Next(sg), ray.origin, ray.direction, absorbing);
             float unused;
-            hit = traceInstanceScene(ray, -1, (HitResult)0, cone, -1, OctreeQuery::FirstHit, 0, unused);
+            hit = traceInstanceScene(ray, -1, (HitResult)0, cone, -1, OctreeQuery::FirstHit, 0, unused, absorbing);
+            if (absorbing)
+            {
+                if (!hit.hit) break; // An unbounded path in absorbing water has zero throughput.
+                throughput *= waterTransmittance(hit.placement.t);
+            }
             if (!hit.hit)
                 return float4(radiance + throughput * oceanEnvironment(ray.direction), 1);
             if (reflectionLodMode == 1u)
@@ -1004,6 +1069,8 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
         float coverage = 1.f;
 #if USE_COAST_MESH
         if (hit.placement.instanceID != kCoastInstance)
+#elif USE_SCENE_MESH
+        if (hit.placement.instanceID != kSceneMeshInstance)
 #endif
         {
             material = loadGBuffer(hit.payload);
@@ -1046,8 +1113,8 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
             if (reflectionCount == 0 && checkHitEmissive(worldHitPoint(hit), tolerance, emission))
                 return float4(radiance + throughput * emission, 1.0f);
 #endif
-            RayMarchingSurface surface = hitSurface(hit, material);
-            radiance += throughput * shadingDirect(hit, surface, v, sg, cone, shadowSg, reflectionCount);
+            RayMarchingSurface surface = hitSurface(hit, material, cone.tanHalfAngle);
+            radiance += throughput * shadingDirect(hit, surface, v, sg, cone, shadowSg, reflectionCount, absorbing);
             // The last allowed surface still receives direct light.
             if (reflectionCount >= MAX_BOUNCE)
                 break;
@@ -1075,7 +1142,17 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
 #endif
         }
 
-        HitResult nextHit = traceNextSurface(hit, l, nextCone, passThrough);
+        HitResult nextHit = traceNextSurface(hit, l, nextCone, passThrough, absorbing);
+#if USE_OCEAN_MESH
+        if (absorbing)
+        {
+            if (!nextHit.hit) break;
+            // Straight-through traversal reuses the original world ray. Its
+            // hit distances are cumulative, unlike a new scattered segment.
+            float lengthInWater = nextHit.placement.t - (passThrough ? hit.placement.t : 0.f);
+            throughput *= waterTransmittance(lengthInWater);
+        }
+#endif
         if (!nextHit.hit)
         {
 #if USE_OCEAN_MESH
@@ -1194,6 +1271,8 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
     bool voxelHit = hit.hit;
 #if USE_OCEAN_MESH
     voxelHit = voxelHit && hit.placement.instanceID != kOceanInstance && hit.placement.instanceID != kCoastInstance;
+#elif USE_SCENE_MESH
+    voxelHit = voxelHit && hit.placement.instanceID != kSceneMeshInstance;
 #endif
     uint octreeMaxDepth = voxelHit ? voxelPrototypes[hit.placement.prototypeID].shapeAndDepth.w : 0;
 #else
@@ -1222,7 +1301,9 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
         {
 #if VOXEL_INSTANCED_SCENE
             float distance = hit.placement.t;
-            float cells = 2.f * distance * coneTan / worldCellLength(hit, direction);
+            VoxelInstance instance = voxelInstances[hit.placement.instanceID];
+            float pitch = voxelPrototypes[hit.placement.prototypeID].originAndPitch.w;
+            float cells = 2.f * distance * coneTan * instanceRadialRate(instance, direction, pitch);
             uint prototype = hit.placement.prototypeID;
 #else
             float distance = initialDistance + max(dot(hit.cell - from, direction), 0.f);

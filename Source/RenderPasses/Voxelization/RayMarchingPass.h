@@ -3,6 +3,7 @@
 #include "VoxelInspector.h"
 #include "VoxelInstanceScene.h"
 #include "OceanMesh.h"
+#include "MoanaWater.h"
 #include <Rendering/Lights/EnvMapSampler.h>
 #include <Core/Pass/FullScreenPass.h>
 #include <fstream>
@@ -57,7 +58,9 @@ private:
     std::unique_ptr<OceanMesh> mpOcean;
     float mOceanIor = 1.1f;
     bool mOceanEnabled = true;
-    float3 mCoastAlbedo = float3(0.f);
+    bool mWaterD = false;
+    float mWaterDistance = MoanaWater::kDefaultDistance;
+    bool mUseSceneMeshes = false; // Opaque Falcor triangles alongside instanced voxels.
     bool mLambertDiffuse = false;
     bool mFileListInitialized = false;
     std::string mFileListError;
@@ -78,6 +81,7 @@ private:
     bool mLoadRequested = false; // One attempt per Read click (or explicit script autoLoad).
     int mForcedLOD = -1;  // -1=disabled, 0=finest leaf, 1..N=coarser levels
     int mMaxLODLevel = -1; // -1=no cap, N=never LOD-stop above this level (leaf=0)
+    float mLodSwitchThreshold = 1.41421356f; // sqrt(2) child cells per pixel, nearest level in log space
     uint32_t mReflectionLodMode = 0;
     float mMaterialSpreadScale = 1.f;
     float mCoverageBlend = 0.0f; // 0=raw coverage, 1=fill all empty cavity

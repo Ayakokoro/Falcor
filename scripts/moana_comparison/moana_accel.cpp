@@ -14,6 +14,15 @@
 #include <fstream>
 #include <iostream>
 #include <filesystem>
+#if defined(MOANA_WATER)
+#include "moana_water_path.h"
+#include "../../Source/RenderPasses/Voxelization/MoanaWater.h"
+#include "../../Source/RenderPasses/Voxelization/MoanaOceanSeams.h"
+#include <pbrt/util/scattering.h>
+#include <array>
+#include <cmath>
+#include <string_view>
+#endif
 
 namespace moana {
 namespace pb = pbrt;
@@ -62,6 +71,47 @@ static RTCScene world;
 static std::vector<std::unique_ptr<Object>> objects;
 static std::vector<pb::Material> materials;
 static pb::SimplePrimitive* marker;
+static float waterIor = 1.1f;
+#if defined(MOANA_WATER)
+bool waterD = false;
+static float referenceDistance = MoanaWater::kDefaultDistance;
+static std::vector<const Object*> waterObjects;
+
+static void configureWater() {
+    const char* flag = std::getenv("MOANA_WATER_D");
+    waterD = flag && std::string_view(flag) == "1";
+    if (!waterD) return;
+    waterIor = MoanaWater::kIor;
+    if (const char* d = std::getenv("MOANA_WATER_DISTANCE")) {
+        char* end = nullptr;
+        referenceDistance = std::strtof(d, &end);
+        if (*end || !std::isfinite(referenceDistance) || referenceDistance <= 0.f)
+            throw std::runtime_error("MOANA_WATER_DISTANCE must be positive and finite");
+    }
+    std::cout << "Moana water D: d0=" << referenceDistance << " T=("
+              << MoanaWater::kRed << "," << MoanaWater::kGreen << "," << MoanaWater::kBlue
+              << ") slope=" << MoanaWater::kNormalScale << " oriented boundaries" << std::endl;
+}
+
+// The two ocean meshes overlap. Filter by geometric winding inside Embree's
+// traversal so it keeps looking for the closest valid boundary (or solid)
+// with the original origin and t. RTCRay::id is user data, passed intact
+// through Placement::local(). Only the enhanced ocean uses this filter.
+static constexpr unsigned kSubmergedRay = 1;
+static void waterBoundaryFilter(const RTCFilterFunctionNArguments* args) {
+    const unsigned n = args->N;
+    for (unsigned i = 0; i < n; ++i) {
+        if (!args->valid[i]) continue;
+        const bool submerged = RTCRayN_id(args->ray,n,i) == kSubmergedRay;
+        const float dot = RTCRayN_dir_x(args->ray,n,i) * RTCHitN_Ng_x(args->hit,n,i)
+                        + RTCRayN_dir_y(args->ray,n,i) * RTCHitN_Ng_y(args->hit,n,i)
+                        + RTCRayN_dir_z(args->ray,n,i) * RTCHitN_Ng_z(args->hit,n,i);
+        // In water only an exit counts. In air only an entry counts.
+        if (RTCRayN_tfar(args->ray,n,i) <= 0.f || (submerged ? dot <= 0.f : dot >= 0.f))
+            args->valid[i] = 0;
+    }
+}
+#endif
 static uint64_t totalTris=0, totalPlacements=0, placedTris=0, meshInstances=0;
 static void check() {
     if (auto e=rtcGetDeviceError(device);e!=RTC_ERROR_NONE)
@@ -125,6 +175,21 @@ static void addObject(PbrtScene& db,PbrtObject& src,uint32_t matBase, bool ocean
     obj.material.reserve(nt);
     for (auto& s:src.shapes) {
         auto& mesh=db.geometry.meshes[s.meshID];
+#if defined(MOANA_WATER)
+        // Stitch only the second native ocean tile, before combining its
+        // vertex and triangle indices with the other meshes in the BLAS.
+        if (waterD && ocean && mesh.name == "osOcean_geometry_00002.ply" &&
+            mesh.positions.size() == 351831 && mesh.triangles.size() == 684416) {
+            const size_t pairs = MoanaWater::stitchOuterOcean(
+                mesh.positions.size(), mesh.triangles.size(),
+                [&](size_t i) { return &mesh.positions[i].x; },
+                [&](size_t i) {
+                    const auto& t = mesh.triangles[i];
+                    return std::array<uint32_t,3>{t.x,t.y,t.z};
+                });
+            std::cout << "Moana water D stitched vertex pairs: " << pairs << std::endl;
+        }
+#endif
         auto nm=glm::transpose(glm::inverse(glm::mat3(s.transform)));
         const int start=int(obj.vertices.size());
         for (auto& v:mesh.positions) {
@@ -133,6 +198,12 @@ static void addObject(PbrtScene& db,PbrtObject& src,uint32_t matBase, bool ocean
         }
         for (auto& v:mesh.normals) {
             auto n=nm*v;
+#if defined(MOANA_WATER)
+            if (waterD && ocean && obj.vertices[obj.normals.size()].y > MoanaWater::kMinHeight &&
+                n.y > MoanaWater::kMinNormalY * glm::length(n)) {
+                n=glm::normalize(n * Vec(MoanaWater::kNormalScale,1.f,MoanaWater::kNormalScale));
+            }
+#endif
             obj.normals.emplace_back(n.x,n.y,n.z);
         }
         for (auto& t:mesh.triangles) {
@@ -150,6 +221,9 @@ static void addObject(PbrtScene& db,PbrtObject& src,uint32_t matBase, bool ocean
     static_assert(sizeof(pb::Point3f)==12);
     rtcSetSharedGeometryBuffer(geo,RTC_BUFFER_TYPE_VERTEX,0,RTC_FORMAT_FLOAT3,obj.mesh.p,0,12,nv);
     rtcSetSharedGeometryBuffer(geo,RTC_BUFFER_TYPE_INDEX,0,RTC_FORMAT_UINT3,obj.mesh.vertexIndices,0,12,nt);
+#if defined(MOANA_WATER)
+    if (waterD && ocean) rtcSetGeometryIntersectFilterFunction(geo,waterBoundaryFilter);
+#endif
     rtcCommitGeometry(geo);
     rtcAttachGeometry(obj.scene,geo);
     rtcReleaseGeometry(geo);
@@ -176,6 +250,9 @@ static void addObject(PbrtScene& db,PbrtObject& src,uint32_t matBase, bool ocean
     totalTris+=nt; totalPlacements+=obj.instances.size();
     placedTris+=nt*obj.instances.size();
     meshInstances+=src.shapes.size()*obj.instances.size();
+#if defined(MOANA_WATER)
+    if (waterD && ocean) waterObjects.push_back(&obj);
+#endif
     objects.push_back(std::move(ptr));
 }
 
@@ -187,6 +264,9 @@ pb::Primitive load() {
     }
 #endif
     const char* path=std::getenv("MOANA_ENTRIES");
+#if defined(MOANA_WATER)
+    configureWater();
+#endif
     const char* root=std::getenv("MOANA_PBRT");
     if(!path||!root) throw std::runtime_error("Missing Moana entry list or asset root");
     std::ifstream list(path);
@@ -206,13 +286,13 @@ pb::Primitive load() {
         bool ocean=false;
 #if defined(MOANA_COAST)
         ocean=std::filesystem::path(file).parent_path().filename()=="osOcean";
-        if (ocean) std::cout<<"PBRT water dielectric eta=1.1"<<std::endl;
+        if (ocean) std::cout<<"PBRT water dielectric eta="<<waterIor<<std::endl;
 #endif
         for(const auto& m:db.geometry.materials) {
             if (ocean) {
                 auto smooth=new pb::FloatConstantTexture(0.f);
                 materials.push_back(new pb::DielectricMaterial(
-                    smooth,smooth,new pb::ConstantSpectrum(1.1f),nullptr,nullptr,true));
+                    smooth,smooth,new pb::ConstantSpectrum(waterIor),nullptr,nullptr,true));
                 continue;
             }
             auto c=glm::clamp(m.baseColor,Vec(0),Vec(1));
@@ -224,6 +304,9 @@ pb::Primitive load() {
                  <<" mesh instances "<<meshInstances<<" placed triangles "<<placedTris<<std::endl;
     }
     if(objects.empty()) throw std::runtime_error("Empty scene");
+#if defined(MOANA_WATER)
+    if (waterD && waterObjects.empty()) throw std::runtime_error("Water D requires osOcean in MOANA_ENTRIES");
+#endif
     std::cout<<"Building top-level BVH"<<std::endl;
     rtcCommitScene(world);
     check();
@@ -244,6 +327,58 @@ static RTCRay makeRay(const pb::Ray& r,float tMax) {
     ray.tnear=0;ray.tfar=tMax;ray.mask=~0u;
     return ray;
 }
+#if defined(MOANA_WATER)
+pb::SampledSpectrum WaterPath::transmittance(const pb::Ray& ray, float limit,
+                                             const pb::SampledWavelengths& lambda) const {
+    float length = distance;
+    if (submerged) {
+        // Preserve the existing opaque occlusion test. This second query only
+        // traverses the water meshes and never changes the light direction.
+        RTCRay shadow = makeRay(ray, limit);
+        shadow.id = kSubmergedRay;
+        for (const Object* o : waterObjects) {
+            for (const auto& instance : o->instances) {
+                RTCRayHit hit{};
+                hit.ray = instance.local(shadow);
+                hit.hit.geomID = RTC_INVALID_GEOMETRY_ID;
+                RTCIntersectContext ctx;
+                rtcInitIntersectContext(&ctx);
+                rtcIntersect1(o->scene,&ctx,&hit);
+                if (hit.hit.geomID != RTC_INVALID_GEOMETRY_ID) shadow.tfar = hit.ray.tfar;
+            }
+        }
+        length += shadow.tfar * pb::Length(ray.d);
+    }
+    if (length == 0.f) return pb::SampledSpectrum(1.f);
+    if (!std::isfinite(length)) return pb::SampledSpectrum(0.f);
+    // Evaluate the RGB Beer law for the entire optical path before converting
+    // it once to PBRT's sampled spectrum, for either MIS strategy.
+    float exponent = length / referenceDistance;
+    pb::RGB rgb(std::pow(MoanaWater::kRed, exponent), std::pow(MoanaWater::kGreen, exponent),
+                std::pow(MoanaWater::kBlue, exponent));
+    return pb::RGBAlbedoSpectrum(*pb::RGBColorSpace::sRGB, rgb).Sample(lambda);
+}
+
+// Match the geometric hemisphere safeguards in Ocean.slang. The specular
+// branch must stay on its original side, and the refracted ray must cross.
+static void checkWaterNormal(pb::SurfaceInteraction& si, const RTCHit& hit) {
+    // PBRT may orient the geometric normal to the interpolated one. For a
+    // water boundary the geometric normal must instead determine the side.
+    si.n = pb::Normalize(pb::Normal3f(hit.Ng_x,hit.Ng_y,hit.Ng_z));
+    si.shading.n = pb::FaceForward(si.shading.n,si.n);
+    const pb::Vector3f wo = pb::Normalize(si.wo);
+    const auto ns = si.shading.n;
+    const auto ng = pb::FaceForward(si.n,wo);
+    pb::Vector3f wt;
+    if (pb::Dot(wo,ns) * pb::Dot(wo,si.n) <= 0.f ||
+        pb::Dot(ng,pb::Reflect(wo,pb::Vector3f(ns))) <= 0.f ||
+        (pb::Refract(wo,ns,waterIor,nullptr,&wt) && pb::Dot(ng,wt) >= 0.f)) {
+        pb::Vector3f s,t;
+        pb::CoordinateSystem(pb::Vector3f(si.n), &s, &t);
+        si.SetShadingGeometry(si.n,s,t,{}, {},false);
+    }
+}
+#endif
 bool blocked(const pb::Ray& r,float tMax) {
     auto ray=makeRay(r,tMax);
     RTCIntersectContext ctx;
@@ -251,9 +386,12 @@ bool blocked(const pb::Ray& r,float tMax) {
     rtcOccluded1(world,&ctx,&ray);
     return ray.tfar<0;
 }
-pstd::optional<pb::ShapeIntersection> hit(const pb::Ray& r,float tMax) {
+pstd::optional<pb::ShapeIntersection> hit(const pb::Ray& r,float tMax,bool submerged=false) {
     RTCRayHit ray{};
     ray.ray=makeRay(r,tMax);
+#if defined(MOANA_WATER)
+    if (submerged) ray.ray.id = kSubmergedRay;
+#endif
     ray.hit.geomID=RTC_INVALID_GEOMETRY_ID;
     RTCIntersectContext ctx;
     rtcInitIntersectContext(&ctx);
@@ -265,6 +403,9 @@ pstd::optional<pb::ShapeIntersection> hit(const pb::Ray& r,float tMax) {
     const unsigned idx=ray.hit.primID;
     const float u=ray.hit.u,v=ray.hit.v,t=ray.ray.tfar;
     auto interaction=pb::Triangle::InteractionFromIntersection(&o.mesh,idx,{1-u-v,u,v,t},r.time,x.ApplyInverse(-r.d));
+#if defined(MOANA_WATER)
+    if (waterD && o.ocean) checkWaterNormal(interaction,ray.hit);
+#endif
     interaction.SetIntersectionProperties(materials[o.material[idx]],nullptr,nullptr,r.medium);
     return pb::ShapeIntersection{x(interaction),t};
 }
