@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lenticular Weave · 褶面印花的方向性</title>
+<style>
+:root{--ink:#101c32;--paper:#f7f5ee;--mint:#59e4be;--teal:#007568;--pink:#e24b35;--muted:#59647a;--line:#d7dad8}
+*{box-sizing:border-box} body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+main,header>div{max-width:1300px;padding:0 4vw;margin:auto}header{background:#101c32;color:white;padding:35px 0 34px}
+h1{font-size:clamp(29px,4vw,46px);letter-spacing:-.04em;margin:7px 0;line-height:1.3}h2{font-size:23px;margin:32px 0 8px}p{margin:5px 0 13px}
+.eyebrow{font:bold 12px/1.4 Consolas,monospace;color:var(--mint);letter-spacing:.17em}
+nav,.bar,.tabs,.slide,.legend{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+nav{justify-content:space-between;gap:22px;margin:24px 0 16px}.tabs{gap:2px;background:#263349;border-radius:10px;padding:4px}
+button,select{border:none;border-radius:7px;padding:8px 13px;background:#263349;color:white;font:inherit;font-weight:500;cursor:pointer}
+button:hover{background:#354764}button[aria-pressed=true]{background:#e7fff5;color:#0a4841;font-weight:bold}button:disabled{opacity:.42;cursor:auto}
+select{width:100%;font-size:14px;padding-left:0;background:#101c32}option{color:white;background:#101c32}
+.row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px}figure{margin:0;min-width:0}
+figure img{display:block;width:100%;background:black;border-radius:5px;aspect-ratio:1.6}figcaption{display:flex;height:44px;align-items:center;font-size:14px}
+small{display:block;color:#c2cedd;margin-top:8px;font:13px/1.45 Consolas,"Microsoft YaHei",sans-serif}
+figcaption i,.legend i{display:inline-block;width:10px;height:10px;background:currentColor;border-radius:50%;margin-right:7px;flex-shrink:0}
+.slide{margin:26px 0 0;flex-wrap:nowrap;gap:18px}.slide output{font:600 22px Consolas,monospace;color:var(--mint);text-align:right;min-width:80px}
+input{flex:1;min-width:50px;accent-color:var(--mint);cursor:pointer}.ticks{font-size:14px;color:#c2cedd}
+#note{font-size:13px;color:#c2cedd;margin:10px 0 0}.legend{font-size:13px;margin-bottom:4px;gap:24px}
+.grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:38px;margin-top:7px}
+.card{background:white;padding:20px 22px 12px;border-radius:10px;border:1px solid var(--line)}
+svg{width:100%;display:block;overflow:visible}svg text{font:13px Consolas,"Segoe UI",sans-serif;fill:#414961}
+.stat{display:flex;align-items:baseline;gap:13px;border-bottom:1px solid var(--line);padding:8px 0 15px;margin-bottom:14px}
+.stat b{font:600 34px/1.3 Consolas,monospace;color:var(--teal)}.stat span{font-size:14px}
+.muted,footer{font-size:13px;color:var(--muted)}.wide{overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:14px;background:white;white-space:nowrap;font-variant-numeric:tabular-nums}
+td,th{text-align:right;padding:9px 13px;border-bottom:1px solid #e0e3df}td:first-child,th:first-child{text-align:left}td:first-child{font-weight:500}
+th{background:#dde3e7;font-size:13px}tr.hi{background:#dcf6ed}tr.alt{background:#ffeadf}tr:hover{background:#edf0f3}
+tr.group td{border-top:2px solid #9ba9ba}.wide{border:1px solid var(--line);border-radius:8px;margin:12px 0}
+details{border-top:1px solid var(--line);margin-top:26px;padding:20px 0}summary{font-size:18px;font-weight:600;cursor:pointer}
+code{font:14px Consolas,monospace;color:#11423e;white-space:normal}footer{padding:16px 0 40px}
+@media(max-width:850px){.grid{grid-template-columns:1fr;gap:0}.row{grid-template-columns:1fr 1fr}figure:first-child{grid-column:1/-1;width:58%;margin:auto}
+.slide{gap:8px;flex-wrap:wrap}.slide output{min-width:60px}.ticks{display:none}header{padding:20px 0}
+button,select{font-size:13px;padding:7px}.card{padding:12px}.stat b{font-size:27px}td,th{padding:7px}}
+.close{display:grid;grid-template-columns:1fr 1fr;gap:16px}.close img{width:100%;border-radius:6px;display:block}
+.close a{color:var(--ink);text-decoration:none;font-weight:600}.close span{display:block;margin:5px 0}
+#profile{margin:16px 0 3px;max-height:143px;background:#fff;border-radius:7px}
+@media(max-width:650px){.close{grid-template-columns:1fr}}
+</style>
+<header><div>
+<div class="eyebrow">FALCOR &nbsp;/&nbsp; LATTICE GPIS &nbsp; + &nbsp; MACROFACET</div>
+<h1>一块织物，两幅图案</h1>
+<p id="intro"></p>
+<nav><div class="tabs" id="slopes"></div><div class="tabs">
+<button id="alb" aria-pressed="true">首碰反照率</button><button id="sun">顶光直射</button></div></nav>
+<div class="row">
+<figure><figcaption><i style="color:white"></i><span id="ref"></span></figcaption><img id="im0" alt="网格参考"><small id="m0"></small></figure>
+<figure><figcaption><i style="color:#59e4be"></i><select id="sel1" aria-label="对照方法一"></select></figcaption><img id="im1" alt="对照方法一"><small id="m1"></small></figure>
+<figure><figcaption><i style="color:#ff9378"></i><select id="sel2" aria-label="对照方法二"></select></figcaption><img id="im2" alt="对照方法二"><small id="m2"></small></figure>
+</div>
+<div class="slide"><button id="prev" aria-label="上一个视角">←</button><span class="ticks" id="lo"></span>
+<input id="angle" type="range" min="0" max="8" value="1" step="1" aria-label="观察角度"><span class="ticks" id="hi"></span>
+<button id="next" aria-label="下一个视角">→</button><output id="readout"></output><button id="along">沿褶皱看</button></div>
+<p id="note"></p></div></header>
+<main><div class="grid">
+<section><h2>视角改变了多少印花</h2>
+<div class="card"><div class="legend" id="legend"></div><svg viewBox="0 0 614 290" id="chart" role="img" aria-label="九个观察角下闭眼图案的占比"></svg></div>
+<p class="muted">纵轴为闭眼图案 B 的等效占比。图上各点均来自单独渲染，连线用于读图。沿褶皱方向的控制视角单列在表中。</p></section>
+<section><h2>如何判读</h2><div class="stat"><b id="contrast"></b><span>网格在 ±45° 的图案对比度</span></div>
+<p id="why"></p><p id="conclusion"></p><p class="muted" id="meshCheck"></p></section>
+</div>
+<h2>放大网格，看印花跟随哪一层几何</h2>
+<div class="close">
+<a id="zoom1" download="surface.png"><img id="detail" alt="网格表面细棱"><span>表面 · 同一面上有多条细棱</span></a>
+<a id="zoom2" download="edge.png"><img id="edge" alt="褶皱截面"><span>边缘 · 侧边的轮廓显示每道主褶皱</span></a>
+</div>
+<svg viewBox="0 0 920 150" id="profile" role="img" aria-label="四个周期的网格截面，颜色表示主褶皱上的两套印花"></svg>
+<p class="muted">上方为网格 PT 局部特写，64 spp、最多两次表面反弹。下方取四个周期的真实截面，虚线标出主坡，蓝色和红色分别对应印花 A 和 B。改变细起伏强度可以看到同一印花内的局部坡度翻转。</p>
+<h2>同一块布的消融对照</h2>
+<p>误差使用九个横向视角，对比度与串色取两侧 45°。绿色、橙色分别标出上方两个选项。串色应接近网格的数值，过低也意味着切换过强。</p>
+<div class="wide"><table><thead><tr><th>几何与材质</th><th>RGB MAE ↓</th><th>占比 MAE ↓</th><th>±45° 对比度</th><th>±45° 串色</th><th>沿褶皱 B</th><th>毫秒 / 帧</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p id="timing" class="muted"></p>
+<p id="repeat"></p>
+<details open><summary>从首碰到图案</summary>
+<p id="fit"></p>
+<p><b>软切换</b>　每个首碰点读取两套线性颜色 A、B，取 <code>A + sigmoid(βd) (B − A)</code>。d 是总残差或主褶皱残差沿横向的梯度，除以网格的主坡度。β 固定为 9。视角通过遮挡与首碰梯度影响颜色。</p>
+<p><b>Logit 回归</b>　两套印花的 logit 中点给出截距，半差给出主坡度系数。用总坡度回归时，系数还要乘主坡度占总梯度方差的比例。每个 RGB 通道分别解码。</p>
+<p><b>网格与观察窗口</b>　未受光照的网格参考沿截面排列可见区间，在区间内积分印花和像素帐篷滤波核。GBufferRT 提供独立三角形首碰验证。所有方法都使用同样的投影，统计区从平均平面的全覆盖区域向内缩四个像素，排除侧边和背板。</p>
+<p><b>等效占比</b>　设 A、B 是平均平面上分别只印一幅图案时的滤波图像，C 是待测图像。计算 <code>p = ⟨C−A, B−A⟩ / ‖B−A‖²</code>，在统计区所有像素和通道上求和。对比度为 <code>p(+45°)−p(−45°)</code>，串色为 <code>[1−对比度]/2</code>。它是图案投影指标，Logit 路径还可能有偏色，需同时看 RGB 误差。</p>
+<p><b>适用范围</b>　生成器已知褶皱方向、接缝与两幅印花。只对几何做降采样，两幅图案各保留 800 × 500 纹理。结果只验证这个程序化样本上的方向性与串色。</p>
+</details>
+<footer>Falcor · Lenticular Weave &nbsp; / &nbsp; 所有图像与数据保存在本页，可离线查看。</footer></main>
+<script>
+const payload=/*DATA*/null
+if(payload) (function show(payload) {
+    const {data, names, lit, angles} = payload
+    const $ = id => document.getElementById(id)
+    const pc = x => (Math.abs(x)<.0005 ? 0 : 100*x).toFixed(1)+'%'
+    const set = (el, active) => el.setAttribute('aria-pressed', String(active))
+    const label = t => (t[0]==='z' ? 'Z ' : '') + (Number(t.slice(1)) > 0 ? '+' : '') + Number(t.slice(1)) + '°'
+    const xs = angles.filter(t => t[0]==='x')
+    const sunXs = ['x-45','x+00','x+45']
+    let index=0, sun=false, tag='x-45'
+    const selected = [['switchTotal','switch2'],['lit-switchTotal','lit-switch2']]
+    const buttons = data.map((run,i) => {
+        const item = document.createElement('button')
+        item.textContent = '细起伏 × ' + (+run.info.slope_s.toFixed(3))
+        item.onclick = () => { index=i; redraw() }
+        $('slopes').appendChild(item)
+        return item
+    })
+    function selections(){
+        const list = sun ? lit : names
+        ;[1,2].forEach(i=>{
+            const sel=$('sel'+i)
+            sel.replaceChildren()
+            Object.entries(list).forEach(([k,v])=>sel.add(new Option(v,k)))
+            sel.value=selected[+sun][i-1]
+            sel.onchange=()=>{selected[+sun][i-1]=sel.value; redraw()}
+        })
+    }
+    function lighting(enabled){
+        if(sun===enabled) return
+        sun=enabled
+        if(sun && !sunXs.includes(tag)) tag=tag==='z+45' ? 'x+00' :
+            sunXs.reduce((a,b)=>Math.abs(+a.slice(1)-(+tag.slice(1))) < Math.abs(+b.slice(1)-(+tag.slice(1))) ? a : b)
+        selections()
+        redraw()
+    }
+    $('sun').onclick=()=>lighting(true)
+    $('alb').onclick=()=>lighting(false)
+    $('along').onclick=()=>{tag=tag==='z+45'?'x+45':'z+45'; redraw()}
+    $('angle').oninput=e=>{tag=(sun?sunXs:xs)[+e.target.value]; redraw()}
+    function move(dir) {
+        const list=sun?sunXs:xs
+        tag=list[Math.max(0,Math.min(list.length-1,list.indexOf(tag==='z+45'?'x+45':tag)+dir))]
+        redraw()
+    }
+    $('prev').onclick=()=>move(-1)
+    $('next').onclick=()=>move(1)
+    function plot(run,keys) {
+        const colors=['#17223a','#00826e','#d24e2e']
+        let x=i=>54+i*66, y=p=>245-217*p
+        let svg=''
+        for(let j=0;j<=4;j++){
+            const p=j/4
+            svg+=`<path d="M54 ${y(p)} H582" stroke="#dae0e6"/><text x="45" y="${y(p)+5}" text-anchor="end">${j*25}%</text>`
+        }
+        xs.forEach((t,i)=>{
+            svg+=`<text x="${x(i)}" y="271" text-anchor="middle">${label(t)}</text>`
+            if(t===tag)svg+=`<path d="M${x(i)} 18 V247" stroke="#65758b" stroke-dasharray="4 4"/>`
+        })
+        keys.forEach((k,j)=>{
+            const pts=xs.map((t,i)=>[x(i),y(run.views[t].methods[k].b)])
+            svg+=`<polyline points="${pts.join(' ')}" fill="none" stroke="${colors[j]}" stroke-width="${j?2.4:3.6}" stroke-linejoin="round"/>`
+            for(const [i,[cx,cy]] of pts.entries()) {
+                const active = tag===xs[i]
+                svg+=`<circle data-angle="${xs[i]}" cx="${cx}" cy="${cy}" r="${active?6:3.8}" fill="${colors[j]}" stroke="white" stroke-width="1.3" style="cursor:pointer"><title>${names[k]} ${label(xs[i])} · ${pc(run.views[xs[i]].methods[k].b)}</title></circle>`
+            }
+        })
+        $('chart').innerHTML=svg
+        $('chart').querySelectorAll('circle').forEach(c=>c.onclick=()=>{ if (sun)lighting(false); tag=c.dataset.angle; redraw() })
+        $('legend').innerHTML=keys.map((k,i)=>`<span><i style="color:${colors[i]}"></i>${names[k]}</span>`).join('')
+    }
+    function profile(info) {
+        const n=info.yarns, step=108/n
+        let dashed='', color=''
+        for(let i=0;i<=8*n;i++) {
+            const j=i%(2*n), x=28+i*step
+            const base=75+108*info.slope_l*(Math.abs(j/n-1)-.5)
+            const y=base+step*info.slope_s*(.5-i%2)
+            dashed+=(i?'L':'M')+x+' '+base+' '
+            if (i<8*n) {
+                const main=j<n ? -info.slope_l : info.slope_l
+                const dy=step*(main+info.slope_s*(i%2?1:-1))
+                color+='<path d="M'+x+' '+y+' l'+step+' '+dy+'" stroke="'+(j<n?'#2455d9':'#ed5237')+'" stroke-width="4" stroke-linecap="round"/>'
+            }
+        }
+        $('profile').innerHTML='<path d="'+dashed+'" stroke="#9ca7b5" fill="none" stroke-width="2" stroke-dasharray="4 3"/>'+color
+    }
+    function redraw() {
+        const run=data[index], info=run.info, rows=run.summary, v=run.views[tag]
+        const keys=[sun?'lit-pt':'integrated', ...selected[+sun]]
+        const lines=keys.map(k=>k==='lit-pt'?'integrated':k.replace('lit-',''))
+        const list=sun?sunXs:xs, along=tag==='z+45'
+        $('intro').textContent=`${info.folds} 道主褶皱，每道叠加 ${info.yarns} 条细棱。正视时一个像素约覆盖 ${(info.folds*1.4/(info.height*2)).toFixed(1)} 个周期。移动滑杆，从左侧的睁眼与圆点切换到右侧的闭眼与条纹。`
+        buttons.forEach((b,i)=>set(b,i===index))
+        if ($('detail').getAttribute('src')!==run.images.geometry.detail) {
+            $('zoom1').href=$('detail').src=run.images.geometry.detail
+            $('zoom2').href=$('edge').src=run.images.geometry.edge
+            profile(info)
+        }
+        set($('alb'),!sun); set($('sun'),sun); set($('along'),along)
+        $('along').disabled=sun
+        $('along').textContent=along?'横跨褶皱看':'沿褶皱看'
+        $('angle').max=list.length-1
+        $('angle').value=along?list.indexOf('x+45'):list.indexOf(tag)
+        $('readout').textContent=label(tag)
+        $('lo').textContent=label(list[0])
+        $('hi').textContent=label(list.at(-1))
+        $('ref').textContent=(sun?lit:names)[keys[0]]
+        keys.forEach((k,i)=>{
+            $('im'+i).src=run.images[tag][k]
+            const m=v.methods[lines[i]]
+            $('m'+i).textContent=sun?(i===0?`PT · ${info.pt_spp} spp`:`Lambert · ${m.spp} spp`):
+                `图案 B ${pc(m.b)}  ·  `+(i?`RGB MAE ${m.mae.toFixed(4)}`:`几何可见率 ${pc(v.mesh_visibility)}`)
+        })
+        $('note').textContent=sun?'对照使用同一盏顶光，只计算直接光。PT 使用 OBJ 的标准材质，GPIS 使用 Lambert，亮度仅作定性参考。下方指标来自首碰反照率。':
+            `原始像素 ${info.width} × ${info.height}　·　GPIS ${v.methods.single.spp} spp　·　Δ = 0.5 ℓ　·　3σ 八叉树　·　选择下拉框可对照其余方案。`
+        plot(run,lines)
+        $('contrast').textContent=pc(rows.integrated.contrast45)
+        const rep=run.repeat
+        $('repeat').textContent=rep.switchTotal ?
+            `独立复测使用 ${rep.switchTotal.spp} spp。双核总坡度与主坡度的软切换误差分别为 ${rep.switchTotal.mae.toFixed(4)} 和 ${rep.switch2.mae.toFixed(4)}，对应的 Macrofacet 误差为 ${rep.macroSwitchTotal.mae.toFixed(4)} 和 ${rep.macroSwitch.mae.toFixed(4)}。` : ''
+        $('why').textContent=info.slope_s<info.slope_l ?
+            '细起伏比主褶皱缓。网格上的总坡度与主坡度始终同号，因此总坡度仍能辨认印花。' :
+            '细起伏能让局部坡度反向。同一块印花里的相邻小面可能朝向相反，按总坡度切换容易高估图案的变化。'
+        const a=rows.switchTotal.mae, b=rows.switch2.mae
+        $('conclusion').textContent=`固定双核几何和软切换材质。总坡度的 RGB MAE 为 ${a.toFixed(4)}，主坡度为 ${b.toFixed(4)}。本组${a<b?'总坡度':'主坡度'}的误差更小。`
+        $('meshCheck').textContent=`在 ${v.methods.mesh.spp} spp 下，GBufferRT 与网格积分的占比平均相差 ${(100*rows.mesh.delta_b).toFixed(2)} 个百分点。`
+        $('rows').innerHTML=Object.entries(rows).map(([k,r])=>`<tr class="${k===lines[1]?'hi':k===lines[2]?'alt':''} ${['flat','switch1','macroTotal'].includes(k)?'group':''}"><td>${names[k]}</td><td>${r.mae.toFixed(4)}</td><td>${pc(r.delta_b)}</td><td>${pc(r.contrast45)}</td><td>${pc(r.leak45)}</td><td>${pc(r.along_b)}</td><td>${r.ms?r.ms.toFixed(2):'—'}</td></tr>`).join('')
+        $('timing').textContent='RGB MAE 与占比 MAE 对九个横向视角等权平均。耗时为 RTX 4060 Laptop 上九个视角每帧墙钟耗时的中位数，含 Falcor 调度、每帧 1 spp、累积和末帧读回，排除首次编译。Macrofacet 全部使用固定上界纯 Delta。'
+        $('fit').textContent=`主褶皱沿 Z 延伸。沿 X 积分高度和坡度二阶矩得到 σ = ${info.sigma.toExponential(3)}，主、细相关长度分别为 ${info.ell_l.toExponential(3)} 和 ${info.ell_s.toExponential(3)}。细起伏占 ${pc(info.short_variance)} 的高度方差和 ${pc(1-info.fold_fraction)} 的横向梯度方差。单核匹配相同的两种总方差。`
+    }
+    selections()
+    redraw()
+})(payload)
+else document.getElementById('intro').textContent='运行 Report.py 后打开 build/LenticularWeave/report.html'
+</script></html>

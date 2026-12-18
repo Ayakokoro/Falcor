@@ -21,6 +21,14 @@ public:
         return nodes ? nodes->getElementCount() : 0;
     }
     bool hasLinearProfiles() const { return mLinearProfiles; }
+    bool hasWeave() const { return bool(mpWeaveAtlas); }
+    bool hasJointGrid() const { return bool(mpJointPages); }
+    void bindJoint(const Falcor::ShaderVar& root, uint32_t materialMode) const;
+    void bindJointSpacing(const Falcor::ShaderVar& root, bool directional) const;
+    bool editJoint(Falcor::Gui::Widgets& w, uint32_t& materialMode) const;
+    float octreeBandLimit() const { return hasJointGrid() ? mJoint.band : 32.f; }
+    void bindWeave(const Falcor::ShaderVar& root, uint32_t mode, bool dual) const;
+    static bool editWeave(Falcor::Gui::Widgets& w, uint32_t& mode, bool& dual);
     // Constant or one-axis length profiles only. Test the steepest segment
     // across all objects, including joins between compressed slabs.
     bool supportsKnotCache(float stepInMinEll) const
@@ -39,6 +47,12 @@ private:
     };
 
     TabulatedFormat::FileHeader mHeader;
+    TabulatedFormat::WeaveHeader mWeave = {};
+    TabulatedFormat::JointHeader mJoint = {};
+    Falcor::float4 mJointMaxQ[3] = {}; // Componentwise maxima of the absolute precision entries.
+    Falcor::ref<Falcor::Buffer> mpJointPages, mpJointGeometry, mpJointMaterial;
+    void bindJointGeometry(const Falcor::ShaderVar& root) const;
+    Falcor::ref<Falcor::Texture> mpWeaveAtlas;
     Object mObjects[2];
     Falcor::AABB mBounds;
     float mMaxEll = 0.f;

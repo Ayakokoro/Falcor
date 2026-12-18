@@ -1,11 +1,19 @@
 #pragma once
 #include "DensityGridUtils.h"
 #include <map>
+#include <iosfwd>
 
 class MeshDistanceField;
 
 namespace MeshMaterial
 {
+/** Stream JSM1 observations in deterministic order. Each record contains world position,
+    outward unit normal, linear RGB and world area. No per-vertex or air samples. */
+void writeJointSamples(
+    std::ostream& out, const MeshDistanceField& mesh, const openvdb::Vec3d& origin, double width,
+    int cells, int samplesPerCell, const std::filesystem::path& albedo
+);
+
 /** Unnormalized moments of the residual on the original triangle surface.
     weight is world area times the trilinear basis at this node. first and second
     accumulate d and d d^T for d = outward face normal - gradient of the mean.

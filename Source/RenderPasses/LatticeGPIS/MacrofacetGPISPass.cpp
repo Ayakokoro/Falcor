@@ -78,6 +78,16 @@ void MacrofacetGPISPass::applyOptions(Options options, bool reload)
         }
     }
     auto& field = replacement ? *replacement : *mpField;
+    FALCOR_CHECK(options.weaveMode <= 4, "Expected weaveMode in [0, 4].");
+    FALCOR_CHECK(options.jointMaterialMode <= 2, "Expected jointMaterialMode in [0, 2].");
+    if (field.tabulated() && field.tabulated()->hasJointGrid())
+    {
+        options.tracking = "fixed";
+        options.phase = "lambert";
+    }
+    if (field.tabulated() && field.tabulated()->hasWeave())
+        FALCOR_CHECK(options.tracking == "fixed" && options.phase == "lambert",
+                     "The lenticular sheet requires tracking='fixed' and phase='lambert'.");
     if (options.tabulatedOctree && field.tabulated())
         field.tabulated()->prepareOctree(mpDevice, options.tabulatedOctreeSigma, options.tabulatedOctreeLeafSize);
     // The bounds depend only on the decoded grids, not the camera or octree band.
@@ -157,6 +167,8 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
         if (firstHit) defines.add("MACRO_FIRST_HIT", "1");
         if (visibilityPair) defines.add("GPIS_VISIBILITY_PAIR", "1");
         if (!mpField->tabulated()) defines.add("MACRO_VDB", "1");
+        else if (mpField->tabulated()->hasWeave()) defines.add("GPIS_WEAVE", "1");
+        else if (mpField->tabulated()->hasJointGrid()) defines.add("GPIS_JOINT", "1");
         if (!mpField->tabulated() && mpField->level(mpDevice, true)->hasSignedPhase())
             defines.add("GPIS_SIGNED_PHASE", "1");
         if (delta) defines.add("MACRO_DELTA", "1");
@@ -182,7 +194,14 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
     const auto& camera = mpScene->getCamera()->getData();
     uint2 dims(output->getWidth(), output->getHeight());
     auto root = mpTrace->getRootVar();
-    if (mpField->tabulated()) mpField->bind(root["gField"]);
+    if (mpField->tabulated())
+    {
+        mpField->bind(root["gField"]);
+        if (mpField->tabulated()->hasWeave())
+            mpField->tabulated()->bindWeave(root, mOptions.weaveMode, mOptions.weaveDual);
+        if (mpField->tabulated()->hasJointGrid())
+            mpField->tabulated()->bindJoint(root, mOptions.jointMaterialMode);
+    }
     else
     {
         mpField->level(mpDevice, true)->bind(root["gField"]);
@@ -233,7 +252,10 @@ void MacrofacetGPISPass::renderUI(Gui::Widgets& w)
     w.text(o.sdfFile.filename().string());
     static const Gui::DropdownList phases = {{0, "Conductor"}, {1, "GGX"}, {2, "Lambert"}, {3, "GGX (fixed)"}};
     uint32_t phase = phaseIndex(o.phase);
-    bool changed = w.dropdown("Phase", phases, phase);
+    const bool weave = mpField->tabulated() && mpField->tabulated()->hasWeave();
+    const bool joint = mpField->tabulated() && mpField->tabulated()->hasJointGrid();
+    bool changed = joint ? mpField->tabulated()->editJoint(w, o.jointMaterialMode) :
+                   weave ? TabulatedGPIS::editWeave(w, o.weaveMode, o.weaveDual) : w.dropdown("Phase", phases, phase);
     o.phase = kPhases[phase];
     if (o.phase == "ggx" || o.phase == "ggxFixed")
         changed |= w.checkbox("Frostbite diffuse", o.sdfFrostbiteDiffuse);
@@ -249,7 +271,8 @@ void MacrofacetGPISPass::renderUI(Gui::Widgets& w)
         changed = true;
     }
     if (fixedAlbedo) changed |= w.rgbColor("Fixed albedo", o.sdfFixedAlbedo);
-    if (mpField->tabulated())
+    if (weave || joint) w.text("Lambert / Pure delta (fixed 4x4x4)");
+    else if (mpField->tabulated())
     {
         static const Gui::DropdownList trackers = {{0, "Optical depth integral"}, {1, "Delta / ratio tracking"}, {2, "Pure delta (fixed 4x4x4)"}};
         uint32_t tracking = o.tracking == "fixed" ? 2u : uint32_t(o.tracking == "delta");
@@ -266,7 +289,8 @@ void MacrofacetGPISPass::renderUI(Gui::Widgets& w)
     {
         static const Gui::DropdownList leaves = {{1, "1 x 1 x 1"}, {4, "4 x 4 x 4"}};
         changed |= w.dropdown("Minimum leaf", leaves, o.tabulatedOctreeLeafSize);
-        changed |= w.var("Octree band (sigma)", o.tabulatedOctreeSigma, 1.f, 32.f, .5f);
+        const float maxBand = mpField->tabulated()->octreeBandLimit();
+        changed |= w.var("Octree band (sigma)", o.tabulatedOctreeSigma, std::min(1.f, maxBand), maxBand, .5f);
         w.tooltip("Changing the cutoff rebuilds the octree. Smaller values can discard more optical depth.");
     }
     changed |= w.checkbox("Directional sunlight", o.sdfSunEnabled);

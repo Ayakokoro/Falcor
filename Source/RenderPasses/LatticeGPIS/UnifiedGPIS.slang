@@ -16,6 +16,9 @@ RWTexture2D<uint4> gTraversalStats;
 struct UnifiedFieldSample
 {
     float4 value, dx, dy, dz;
+#ifdef GPIS_JOINT
+    float4 angle; // mixing angle and its three index-space derivatives
+#endif
 
     float4 rayDerivative(float3 indexDir)
     {
@@ -43,6 +46,9 @@ struct UnifiedFieldSample
 struct UnifiedFieldCell
 {
     float4 nodes[8];
+#ifdef GPIS_JOINT
+    float angles[8];
+#endif
 #ifdef GPIS_LINEAR_PROFILES
     // The two profiles can vary on different axes. Keep their one-sided
     // slopes explicitly, without expanding them into eight copies per cell.
@@ -77,6 +83,24 @@ struct UnifiedFieldCell
                     lerp(nodes[5] - nodes[4], nodes[7] - nodes[6], f.y), f.z);
         s.dy = lerp(x10 - x00, x11 - x01, f.z);
         s.dz = xy1 - xy0;
+#ifdef GPIS_JOINT
+        float4 a = float4(angles[0], angles[2], angles[4], angles[6]);
+        float4 b = float4(angles[1], angles[3], angles[5], angles[7]);
+        float4 x = lerp(a, b, f.x);
+        float2 xy = lerp(x.xz, x.yw, f.y);
+        float4 diff = b - a;
+        s.angle = float4(lerp(xy.x, xy.y, f.z),
+                         lerp(lerp(diff.x, diff.y, f.y), lerp(diff.z, diff.w, f.y), f.z),
+                         lerp(x.y - x.x, x.w - x.z, f.z), xy.y - xy.x);
+        // Interpolate the two precisions before projecting them into lengths.
+        // d^T Q d is linear in the six independent entries of Q.
+        float2 ell = rsqrt(max(s.value.zw, 1.e-30f));
+        float2 dEll = -.5f * ell * ell * ell;
+        s.value.zw = ell;
+        s.dx.zw *= dEll;
+        s.dy.zw *= dEll;
+        s.dz.zw *= dEll;
+#endif
 #ifdef GPIS_LINEAR_PROFILES
         s.value.yz = profiles + float2(dot(sigmaAxis, f), dot(ellAxis, f)) * slopes;
         s.dx.yz = float2(sigmaAxis.x, ellAxis.x) * slopes;
@@ -111,7 +135,15 @@ struct UnifiedFieldCell
 
 UnifiedFieldCell loadUnifiedCell(ClipRayGrid grid, bool secondComponent = false)
 {
-#ifdef GPIS_LINEAR_PROFILES
+#ifdef GPIS_JOINT
+    UnifiedFieldCell cell;
+    [unroll] for (int j = 0; j < 8; ++j)
+    {
+        JointGeometry p = jointNode(grid.cell + jointCorner(j));
+        cell.nodes[j] = float4(p.field.xy, jointProject(p, grid.indexDir * grid.voxelWidth));
+        cell.angles[j] = p.field.z;
+    }
+#elif defined(GPIS_LINEAR_PROFILES)
     UnifiedFieldCell cell;
     int id = grid.level;
     int3 s = -gField.sigmaMask[id].xyz;
@@ -780,6 +812,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     MultiscaleFlight flight = {};
     flight.fast = initial;
     flight.slow = initial;
+#ifdef GPIS_JOINT
+    float2 sourceSpacing = jointSourceSpacing(direction);
+    flight.fast.spacing = sourceSpacing.x;
+    flight.slow.spacing = sourceSpacing.y;
+#endif
 #if GPIS_CLOUD_PAIR_SPACING > 0
     flight.slow.spacing = CB.gLatticeSpacingInEll * gField.octreeMaxLength;
 #endif
@@ -805,6 +842,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
     float cachedT = -1.f;
     float2 cachedParameters = 0.f;
     float4 cachedKernel = 0.f;
+#ifdef GPIS_JOINT
+    float2 cachedAngle = 0.f;
+    float4 cachedLong = 0.f;
+    float cachedFaceValue = 0.f;
+#endif
 #if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
     float2 cachedSplit = 0.f;
 #endif
@@ -867,7 +909,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
         traversalWork.x++;
 #endif
         UnifiedFieldCell cell = loadUnifiedCell(grid, path.secondComponent);
-#if GPIS_FIXED_CLOUD_GRID
+#ifdef GPIS_JOINT
+        // The sparse sign mask is conservative only at the baked band.
+        // The octree already tested that band, including both shell sides.
+        float side = 0.f;
+#elif GPIS_FIXED_CLOUD_GRID
         // Compare the single and two-scale grids using the same prior band.
         // Rotation of the two unit priors preserves the total amplitude.
         // Initialize Renewal+ before taking any statistical shortcut.
@@ -900,6 +946,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
             float3 f = saturate(base + (t - grid.begin) * grid.indexDir);
             UnifiedFieldSample p = cell.evaluate(f);
             float2 left;
+#ifdef GPIS_JOINT
+            float2 longLeft;
+#endif
 #ifdef GPIS_ADAPTIVE_STEPS
             float2 leftUnit = 0.f;
             AdaptivePending pending = {};
@@ -915,6 +964,12 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                 float2 target = float2(-p.value.x, outgoingSlope - p.rayDerivative(grid.indexDir).x);
 #if GPIS_MULTISCALE_ACF
                 birthEnd = flight.condition(p, grid.indexDir, target);
+#ifdef GPIS_JOINT
+                LatticeProfile a, b;
+                jointProfiles(p, grid.indexDir, false, a, b);
+                VaryingLatticeSample y = flight.slow.sampleProfile(t, b);
+                longLeft = float2(y.value, y.slope);
+#endif
 #elif GPIS_SIGNED_PHASE
                 flight.conditionSigned(p, grid.indexDir, target);
                 // The shared correction has no finite support. Keep it active
@@ -939,6 +994,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
             else
             {
                 bool reuse = t == cachedT && all(p.value.yz == cachedParameters);
+#ifdef GPIS_JOINT
+                reuse = reuse && p.angle.x == cachedAngle.x;
+#endif
 #if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
                 reuse = reuse && p.value.w == cachedSplit.x;
 #endif
@@ -952,6 +1010,12 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
 #endif
 #if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
                     left.y += cachedSplit.y * d.w;
+#ifdef GPIS_JOINT
+                    left.y += cachedAngle.y * dot(p.angle.yzw, grid.indexDir);
+                    LatticeProfile a, b;
+                    jointProfiles(p, grid.indexDir, false, a, b);
+                    longLeft = float2(cachedLong.x, cachedLong.y + dot(cachedLong.zw, b.gradientY));
+#endif
 #endif
                 }
                 else
@@ -960,11 +1024,26 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     flight.prepareLong(t);
 #endif
                     VaryingLatticeSample startNoise = flight.noiseAt(t, p, grid.indexDir);
+#ifdef GPIS_JOINT
+                    longLeft = startNoise.longJet;
+#endif
                     left = float2(p.value.x + startNoise.value, p.rayDerivative(grid.indexDir).x + startNoise.slope);
 #ifdef GPIS_ADAPTIVE_STEPS
                     leftUnit = adaptiveUnitJet(p.value.y, startNoise.parameterResponse.x, startNoise.fixedSlope, spacing);
 #endif
                 }
+#ifdef GPIS_JOINT
+                // Adjacent cells own different derivatives, but share one
+                // endpoint value. Reconstructing the same face in two local
+                // coordinate systems can round a near-zero value across zero.
+                // Carry the previous cubic's exact endpoint even if parameter
+                // roundoff required recomputing the one-sided slopes.
+                if (t == cachedT)
+                {
+                    left.x = cachedFaceValue;
+                    longLeft.x = cachedLong.x;
+                }
+#endif
                 if (t == 0.f) orientation = left.x < 0.f ? -1.f : 1.f;
             }
 #ifdef GPIS_ADAPTIVE_NODES
@@ -999,6 +1078,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
             {
 #if GPIS_LATTICE_MODE
                 LatticeProfile a = p.rayProfile(grid.indexDir);
+#ifdef GPIS_WEAVE
+                TwoLevelBlend blend = weaveBlend(direction);
+#else
                 float ellSide = a.gradientY.y;
                 if (!linearEll && ellSide == 0.f && lo.z != hi.z)
                 {
@@ -1011,6 +1093,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     ellSide = quadratic != 0.f ? quadratic : delta;
                 }
                 TwoLevelBlend blend = twoLevelBlend(a.ell, flight.baseEll, ellSide);
+#endif
                 float4 d = p.rayDerivative(grid.indexDir);
                 if (t == 0.f && conditioned)
                 {
@@ -1029,6 +1112,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                 }
                 float3 g = saturate(base + (end - grid.begin) * grid.indexDir);
                 UnifiedFieldSample q = cell.evaluate(g);
+#ifdef GPIS_WEAVE
+                TwoLevelBlend rb = blend;
+#else
                 float2 cut = float2(1.f, q.value.z);
                 if (lo.z < blend.ell.x || hi.z > blend.ell.y)
                     cut = twoLevelScaleCut(a, q.rayProfile(grid.indexDir), end - t, blend.ell, linearEll);
@@ -1043,6 +1129,7 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     q.value.z = cut.y;
                 }
                 TwoLevelBlend rb = twoLevelWeights(q.value.z, blend.level, blend.ell);
+#endif
                 VaryingLatticeSample rightNoise = flight.noiseAt(end, q.rayProfile(grid.indexDir), rb);
 #elif defined(GPIS_KNOT_SUBDIVISIONS)
                 flight.prepareJets(t, grid);
@@ -1133,7 +1220,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     float3 hitLocal = lerp(f, g, u);
                     UnifiedFieldSample h = cell.evaluate(hitLocal);
 #if GPIS_LATTICE_MODE
+#ifdef GPIS_WEAVE
+                    TwoLevelBlend hb = blend;
+#else
                     TwoLevelBlend hb = twoLevelWeights(h.value.z, blend.level, blend.ell);
+#endif
                     VaryingLatticeSample n = flight.noiseAt(at, h.rayProfile(grid.indexDir), hb);
 #else
                     VaryingLatticeSample n = flight.noiseAt(at, h, grid.indexDir);
@@ -1179,7 +1270,42 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     }
                     else
 #endif
-#if GPIS_LATTICE_MODE
+#ifdef GPIS_JOINT
+                    // Hermite interpolation is linear in the endpoint jets.
+                    // Evaluate only the long component at this root. The short
+                    // component is the difference from the same total cubic.
+                    float2 scale = float2(1.f, width);
+                    float4 longPoly = latticeHermite(longLeft * scale, rightNoise.longJet * scale);
+                    float2 longJet = latticePolynomialJet(longPoly, u) / scale;
+                    float3 muGrad = float3(h.dx.x, h.dy.x, h.dz.x) / grid.voxelWidth;
+                    float3 angleGrad = h.angle.yzw / grid.voxelWidth;
+                    grad += n.angleResponse * angleGrad;
+                    float sn, cs;
+                    sincos(h.angle.x, sn, cs);
+                    float3 longDrift = (sn * float3(h.dx.y, h.dy.y, h.dz.y) * n.longResponse.x +
+                                        float3(h.dx.w, h.dy.w, h.dz.w) * n.longResponse.y) / grid.voxelWidth +
+                                       (max(0.f, cs) * h.value.y * n.longResponse.x) * angleGrad;
+                    JointGeometry params = jointInterpolate(grid.cell, hitLocal);
+                    float3 longGrad = latticeConditionedGradient(direction, longDrift, longJet.y, n.longVariance,
+                        params.longQ.xyz, float3(params.longQ.w, params.crossQ.zw),
+                        latticeGaussianPair(0, latticeHash(seed ^ 0xa81f85b5u)));
+                    float3 shortGrad = latticeConditionedGradient(direction, grad - muGrad - longDrift,
+                        axial - dot(muGrad, direction) - longJet.y, max(0.f, n.variance - n.longVariance),
+                        params.shortQ.xyz, float3(params.shortQ.w, params.crossQ.xy),
+                        latticeGaussianPair(0, latticeHash(seed ^ 0x7c8a3579u)));
+                    raw = muGrad + shortGrad + longGrad;
+                    raw += direction * (axial - dot(raw, direction));
+                    materialHit.longValue = longJet.x;
+                    materialHit.longGradient = longGrad;
+#elif defined(GPIS_WEAVE)
+                    float3 folds = weavePieceGradient(flight.high, at, hb.ell.y, h.value.y * hb.w.y, direction, twoLevelSeed(seed, 1));
+                    raw = grad + folds;
+                    if (hb.w.x > 0.f)
+                        raw += weavePieceGradient(flight.low, at, hb.ell.x, h.value.y * hb.w.x, direction, twoLevelSeed(seed, 0));
+                    // Correct only the accumulated roundoff of the two Hermite pieces.
+                    raw += (axial - dot(raw, direction)) * direction;
+                    materialHit.foldSlope = folds.x;
+#elif GPIS_LATTICE_MODE
                         raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, flight.transverseSD(at, h.value.y, hb), seed);
 #elif GPIS_FIXED_CLOUD_PAIR
                         raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.transverseVariance), seed);
@@ -1218,6 +1344,14 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     cachedT = end;
                     cachedParameters = q.value.yz;
                     cachedKernel = float4(rightNoise.value, rightNoise.fixedSlope, rightNoise.parameterResponse);
+#ifdef GPIS_JOINT
+                    cachedFaceValue = right.x;
+                    cachedAngle = float2(q.angle.x, rightNoise.angleResponse);
+                    LatticeProfile a, b;
+                    jointProfiles(q, grid.indexDir, false, a, b);
+                    cachedLong = float4(rightNoise.longJet.x, rightNoise.longJet.y - dot(rightNoise.longResponse, b.gradientY),
+                                        rightNoise.longResponse);
+#endif
 #if GPIS_MULTISCALE_ACF || GPIS_SIGNED_PHASE
                     cachedSplit = float2(q.value.w, rightNoise.splitResponse);
 #endif
@@ -1225,6 +1359,9 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                 t = end;
                 f = g;
                 left = right;
+#ifdef GPIS_JOINT
+                longLeft = rightNoise.longJet;
+#endif
                 if (end == knotEnd) ++nextKnot;
 #endif
             }

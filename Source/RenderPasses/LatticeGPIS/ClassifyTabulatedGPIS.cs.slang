@@ -1,6 +1,10 @@
 // Classify eight adjacent 4^3-cell bricks per group. Each brick includes
 // all 5^3 nodes, including shared boundary planes and partial edge bricks.
+#ifdef GPIS_JOINT
+#include "JointGrid.slang"
+#else
 Texture3D<float> gMean, gSigma;
+#endif
 uniform uint3 gCells, gBlockCount;
 uniform int4 gSigmaMask;
 uniform float gBand;
@@ -10,8 +14,13 @@ groupshared uint sSigns;
 
 uint cornerSign(int3 node)
 {
+#ifdef GPIS_JOINT
+    float2 value = jointNode(node).field.xy;
+    float mu = value.x, sigma = value.y;
+#else
     float mu = gMean[node];
     float sigma = gSigma[node & gSigmaMask.xyz];
+#endif
     // Both channels interpolate with the same nonnegative trilinear weights.
     float threshold = gBand * sigma + 1.1e-5f * abs(mu);
     return mu > threshold ? 1u : (mu < -threshold ? 2u : 0u);

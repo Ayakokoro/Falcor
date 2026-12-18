@@ -1,7 +1,57 @@
-// One cached, direction-independent rate for each 4^3 brick.
-StructuredBuffer<float> gMajorants;
+// Cached, direction-independent rates for each 4^3 brick.
+#ifdef GPIS_JOINT
+typedef float4 BrickRates;
 
-float brickRate(int id, int3 cell)
+int jointTier(float2 p, float guard)
+{
+    float3 d = p.x - kJointCuts * p.y;
+    return d.z > guard ? 3 : (d.y > guard ? 2 : (d.x > guard ? 1 : 0));
+}
+
+// Select one of four precomputed constants. No optical-depth integral or
+// runtime estimate of the extinction. Each of mu - cut*sigma is cubic on
+// this cell chord. Its Bernstein controls certify a lower bound on q.
+// Split only to tighten this bound. An ambiguous interval always uses
+// the larger majorant, even at the subdivision or floating-point limit.
+float jointBrickRate(float4 rates, UnifiedFieldCell cell, ClipRayGrid grid, float t, inout float end)
+{
+    if (rates.x == rates.w) return rates.x;
+    float3 base = grid.p - float3(grid.cell);
+    float3 f = saturate(base + t * grid.indexDir);
+    float3 g = saturate(base + end * grid.indexDir);
+    UnifiedFieldSample p = cell.evaluate(f), r = cell.evaluate(g);
+    float2 a = p.value.xy, d = r.value.xy;
+    float2 b = a + p.rayDerivative(g-f).xy / 3.f;
+    float2 c = d - r.rayDerivative(g-f).xy / 3.f;
+    float4 lo, hi;
+    cell.channelRange(lo, hi);
+    float3 distanceInCells = abs(end * grid.indexDir);
+    float cells = max(distanceInCells.x, max(distanceInCells.y, distanceInCells.z));
+    float guard = (1.e-5f + 1.e-6f * cells) * (max(abs(lo.x),abs(hi.x)) + 8.f * hi.y);
+    int start = jointTier(a, guard);
+    [loop] for (uint depth = 0; ; ++depth)
+    {
+        int first = min(start, jointTier(b, guard));
+        int last = min(jointTier(c, guard), jointTier(d, guard));
+        int tier = min(first, last);
+        float mid = t + .5f * (end - t);
+        if (tier == start || depth == 12u || !(mid > t && mid < end)) return rates[tier];
+        // Use the rounded cut time in de Casteljau as well. Far from
+        // the ray origin the midpoint need not be exactly half a chord.
+        float u = (mid - t) / (end - t);
+        float2 ab = lerp(a,b,u), bc = lerp(b,c,u), cd = lerp(c,d,u);
+        b = ab;
+        c = lerp(ab,bc,u);
+        d = lerp(c,lerp(bc,cd,u),u);
+        end = mid;
+    }
+}
+#else
+typedef float BrickRates;
+#endif
+StructuredBuffer<BrickRates> gMajorants;
+
+BrickRates brickRate(int id, int3 cell)
 {
     int3 dims = (clipCellCount(id) + 3) >> 2;
     int3 b = cell >> 2;
@@ -47,6 +97,11 @@ bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout
                 }
             }
 
+#ifdef GPIS_JOINT
+            float4 bounds = brickRate(id, grid.cell);
+            UnifiedFieldCell cell = loadUnifiedCell(grid);
+            float3 edges = grid.nextFaces();
+#else
             float rate = brickRate(id,grid.cell);
 #ifdef MACRO_FIXED_DELTA
             const bool integrate = false;
@@ -59,10 +114,14 @@ bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout
             // Integrate one cell at a time only in flagged bricks.
             if (!integrate) last.cell = lower + max(grid.step,0)*(upper-lower);
             float3 edges = last.nextFaces();
+#endif
             float end = min(lengthInBox,min(edges.x,min(edges.y,edges.z)));
             // The octree may now split a majorant brick into smaller regions.
             // Do not step over the start of a culled positive subregion.
             if (useTree && nextQuery > t) end = min(end, nextQuery);
+#ifdef GPIS_JOINT
+            float rate = jointBrickRate(bounds, cell, grid, t, end);
+#endif
             float budget = rate * (end-t);
 #ifdef MACRO_FIXED_DELTA
             if (!(end > t) || !(rate >= 0.f) || !isfinite(budget))
@@ -73,15 +132,30 @@ bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout
             [loop] while (target < budget)
             {
                 float candidate = t + target/rate;
+#ifndef GPIS_JOINT
                 grid.cell = clamp(unifiedCellAfterJump(grid,candidate),lower,upper);
                 UnifiedFieldCell cell = loadUnifiedCell(grid);
+#endif
                 float3 f = saturate(grid.p-float3(grid.cell)+candidate*grid.indexDir);
                 UnifiedFieldSample p = cell.evaluate(f);
                 float sigma = p.value.y, ell = p.value.z, q = p.value.x/sigma;
                 float2 deriv = p.rayDerivative(grid.indexDir).xy;
-                float u = (q*deriv.y-deriv.x)*(ell/sigma);
+#ifdef GPIS_JOINT
+                float sn, cs;
+                sincos(p.angle.x, sn, cs);
+                float rot = dot(p.angle.yzw, grid.indexDir);
+                float rayEll = rsqrt(cs*cs/(ell*ell) + sn*sn/(p.value.w*p.value.w) + rot*rot);
+#elif defined(GPIS_WEAVE)
+                // The directional slope variance is reduced by |Dd|^2.
+                // The isotropic positive-part expectation still bounds it
+                // by convexity because all singular values of D are <= 1.
+                float rayEll = ell / length(weaveMetric() * direction);
+#else
+                float rayEll = ell;
+#endif
+                float u = (q*deriv.y-deriv.x)*(rayEll/sigma);
                 float area = u < -2.5f ? statTailMoments(u).x : u*statCdf(u)+statPdf(u);
-                float probability = (statHazard(q)*area/ell)/rate;
+                float probability = (statHazard(q)*area/rayEll)/rate;
                 if (!(probability >= 0.f && probability <= 1.f))
                 {
                     transmittance = asfloat(0x7fc00000u);
@@ -99,6 +173,18 @@ bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout
                     event.material.objectIndex = id;
                     event.material.indexPoint = grid.p + candidate*grid.indexDir;
                     event.material.localEll = ell;
+#ifdef GPIS_JOINT
+                    event.m = ((dMu-q*dSigma)/grid.voxelWidth)*(rayEll/sigma);
+                    event.material.mean = p.value.x;
+                    event.material.meanGradient = dMu / grid.voxelWidth;
+                    event.material.localEll = rayEll;
+                    event.angleGrad = p.angle.yzw / grid.voxelWidth;
+                    event.sigmaGrad = dSigma / grid.voxelWidth;
+                    event.lengths = p.value.zw;
+#elif defined(GPIS_WEAVE)
+                    event.material.mean = p.value.x;
+                    event.material.meanGradient = dMu / grid.voxelWidth;
+#endif
                     return true;
                 }
                 target -= log(draw(state));

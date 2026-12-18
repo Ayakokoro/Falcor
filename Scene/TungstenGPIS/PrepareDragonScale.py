@@ -30,13 +30,13 @@ def decode(stream, dll, shape, dtype):
     return a
 
 
-def encode_sigma(sigma, dll):
+def encode_sigma(sigma, dll, *, threads=4):
     # Same compression settings as Bake.cpp.
     dll.blosc_compress_ctx.argtypes = (ct.c_int, ct.c_int, ct.c_size_t, ct.c_size_t, ct.c_void_p,
                                        ct.c_void_p, ct.c_size_t, ct.c_char_p, ct.c_size_t, ct.c_int)
     buf = ct.create_string_buffer(sigma.nbytes + 16)
     n = dll.blosc_compress_ctx(4, 1, sigma.itemsize, sigma.nbytes, sigma.ctypes.data,
-                               buf, len(buf), b"lz4", 0, 4)
+                               buf, len(buf), b"lz4", 0, threads)
     require(n > 0, "Blosc encode failed")
     return SIZE.pack(n) + buf.raw[:n]
 

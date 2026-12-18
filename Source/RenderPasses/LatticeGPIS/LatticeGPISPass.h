@@ -101,6 +101,10 @@ private:
         float latticeSpacingInEll = 0.5f;
         uint32_t cloudPairSpacing = 2; // .cloudpair only: shared, independent, independent with long-knot cache.
         uint32_t latticeMode = 0; // Tabulated fields: 0 varying, 1 two-level, 2 gradient-matched two-level.
+        uint32_t weaveMode = 2;
+        bool weaveDual = true;
+        uint32_t jointMaterialMode = 1; // 0 area mean, 1 joint, 2 joint with RGB residuals.
+        bool jointRaySpacing = false; // Bound the shortest correlation length along the current ray.
         float2 latticeBaseEll = float2(0.f); // Per object, zero selects the field's minimum length.
         uint32_t latticePairCapacity = 16; // Gaussian pairs per ray in the unified field shader.
         uint32_t latticeKnotSubdivisions = 0; // 1 or 2 reuses noise jets across voxels, 0 evaluates every face.

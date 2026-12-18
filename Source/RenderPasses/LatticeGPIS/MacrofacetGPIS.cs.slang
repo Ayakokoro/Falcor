@@ -8,6 +8,9 @@
 #endif
 #define GPIS_SDF_LOD 1
 #define GPIS_BAKED_MATERIAL 1
+#ifdef GPIS_JOINT
+#define GPIS_GRADIENT_MOMENTS 1
+#endif
 import Utils.Color.ColorHelpers;
 import Utils.Math.MathHelpers;
 #ifdef MACRO_ENV
@@ -16,6 +19,10 @@ ParameterBlock<EnvMap> gSceneEnvMap;
 #endif
 #include "GPISCameraRay.slang"
 #include "SdfField.slang"
+#ifdef GPIS_JOINT
+// Only Box-Muller and the local Gaussian gradient conditioner are used.
+#include "LatticeNoise.slang"
+#endif
 #include "Intersection.slang"
 #include "UnifiedGPIS.slang"
 #include "GPISBSDF.slang"
@@ -102,6 +109,10 @@ float3 visibleNormal(float3 m, float3 v, inout uint state)
 
 struct Collision
 {
+#ifdef GPIS_JOINT
+    float3 angleGrad, sigmaGrad;
+    float2 lengths;
+#endif
     float distance;
     float3 m;
 #if GPIS_SIGNED_PHASE
@@ -110,6 +121,60 @@ struct Collision
     float area;
     SdfMaterialHit material;
 };
+
+#ifdef GPIS_JOINT
+// Local Gaussian law at F=0. Rotate two unit field values into the constrained
+// total (-mu/sigma) and one independent scalar. Size bias only their combined
+// projected gradient, then draw each conditional transverse pair once.
+float3 sampleJointNormal(inout Collision hit, float3 v, inout uint state)
+{
+    int3 cell = clamp(int3(floor(hit.material.indexPoint)), 0, int3(gJointShape) - 2);
+    JointGeometry p = jointInterpolate(cell, saturate(hit.material.indexPoint - float3(cell)));
+    float sn, cs;
+    sincos(p.field.z, sn, cs);
+    cs = max(0.f, cs);
+    float sigma = p.field.y;
+    float q = hit.material.mean / sigma;
+    float3 axis = normalize(float3(cs/hit.lengths.x, sn/hit.lengths.y, dot(hit.angleGrad, v)));
+    float u = dot(hit.m, v);
+    float visible = visibleAxis(u, state);
+    float2 a = normalPair(state);
+    float3 z = float3(a, normalPair(state).x);
+    z += axis * (visible - u - dot(axis, z));
+    float2 unit = -q * float2(cs, sn) + z.z * float2(-sn, cs);
+    float3 ds = latticeConditionedGradient(v, 0.f, z.x / hit.lengths.x, 1.f, p.shortQ.xyz,
+                                           float3(p.shortQ.w, p.crossQ.xy), normalPair(state));
+    float3 dl = latticeConditionedGradient(v, 0.f, z.y / hit.lengths.y, 1.f, p.longQ.xyz,
+                                           float3(p.longQ.w, p.crossQ.zw), normalPair(state));
+    hit.material.longValue = sigma * sn * unit.y;
+    hit.material.longGradient = sigma * sn * dl + unit.y * (sn * hit.sigmaGrad + sigma * cs * hit.angleGrad);
+    hit.material.residualGradient = -q * hit.sigmaGrad + sigma * (cs * ds + sn * dl + z.z * hit.angleGrad);
+    return normalize(hit.material.meanGradient + hit.material.residualGradient);
+}
+#elif defined(GPIS_WEAVE)
+// The visible-normal density includes the positive projected area. Draw
+// the total gradient once, then sample the fold component conditioned on
+// that total. The area factor depends only on the total and cancels in
+// the conditional distribution. The two kernels have the same D.
+float3 sampleWeaveNormal(inout Collision hit, float3 view, inout uint state)
+{
+    float3 q = weaveMetric() * view;
+    float m = length(q);
+    q /= m;
+    float3 t, b;
+    branchlessONB(q, t, b);
+    float u = dot(hit.m, view) / m;
+    float x = visibleAxis(u, state);
+    float2 z = normalPair(state);
+    float sd = gField.sigma0.Load(int4(0)) / hit.material.localEll;
+    float3 g = sd * weaveMetric() * ((x - u) * q + z.x * t + z.y * b);
+    float f = gWeave.dual != 0u ? weaveFoldFraction() : 1.f;
+    uint aux = latticeHash(state ^ 0x6b09836bu);
+    hit.material.residualGradient = g;
+    hit.material.foldSlope = f * g.x + sd * sqrt(f * (1.f - f)) * normalPair(aux).x;
+    return normalize(hit.material.meanGradient + g);
+}
+#endif
 
 float3 sampleVisibleNormal(Collision hit, float3 view, inout uint state)
 {
@@ -354,6 +419,11 @@ void main(uint3 tid : SV_DispatchThreadID)
         if (volume)
         {
             float2 rm = float2(.5f, 0.f);
+#ifdef GPIS_WEAVE
+            float3 weaveNormal = sampleWeaveNormal(hit, v, state);
+#elif defined(GPIS_JOINT)
+            float3 jointNormal = sampleJointNormal(hit, v, state);
+#endif
             float3 albedo = sdfHitAlbedo(hit.material,GPIS_TABULATED != 0,state,rm);
             // Override the surface only, preserving the same free flight and ground.
             if (CB.gSdfFixedAlbedo.x >= 0.f) albedo = CB.gSdfFixedAlbedo;
@@ -400,7 +470,13 @@ void main(uint3 tid : SV_DispatchThreadID)
             else if (CB.gPhase == 2u)
             {
                 // The same visible normal is used for the direct light and continuation.
+#ifdef GPIS_WEAVE
+                float3 n = weaveNormal;
+#elif defined(GPIS_JOINT)
+                float3 n = jointNormal;
+#else
                 float3 n = sampleVisibleNormal(hit,v,state);
+#endif
 #ifdef GPIS_VISIBILITY_PAIR
                 probeNormal = n;
 #endif

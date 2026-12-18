@@ -110,15 +110,23 @@ struct TwoLevelFlight
             level = b.level;
         }
         float2 h = b.ell * CB.gLatticeSpacingInEll;
-        float t0 = low.prepare(t, h.x, twoLevelSeed(seed, level), correction(level));
         float t1 = high.prepare(t, h.y, twoLevelSeed(seed, level + 1), correction(level + 1));
+#ifdef GPIS_WEAVE
+        if (b.w.x == 0.f) return t1;
+#endif
+        float t0 = low.prepare(t, h.x, twoLevelSeed(seed, level), correction(level));
         return min(t0, t1);
     }
 
     VaryingLatticeSample noiseAt(float t, LatticeProfile p, TwoLevelBlend b)
     {
         float2 h = b.ell * CB.gLatticeSpacingInEll;
-        float2 a = low.jet(t, h.x), c = high.jet(t, h.y);
+        float2 c = high.jet(t, h.y);
+#ifdef GPIS_WEAVE
+        float2 a = b.w.x == 0.f ? float2(0.f) : low.jet(t, h.x);
+#else
+        float2 a = low.jet(t, h.x);
+#endif
         float2 values = float2(a.x, c.x);
         VaryingLatticeSample n = {};
         n.parameterResponse = float2(dot(b.w, values), p.sigma * dot(b.dw, values));
@@ -139,6 +147,34 @@ struct TwoLevelFlight
         return sigma * length(float2(a, c));
     }
 };
+
+#ifdef GPIS_WEAVE
+// For K_i(x,y) = sigma_i^2 exp(-|D(x-y)|^2/(2 ell_i^2)), the restriction
+// to a ray of direction d has length ell_i/|Dd|. Each piece ends at the
+// earlier of the two next knots, so the summed interpolant remains cubic.
+TwoLevelBlend weaveBlend(float3 direction)
+{
+    TwoLevelBlend b = {};
+    float m = length(weaveMetric() * direction);
+    float w = gWeave.dual != 0u ? gWeave.shortVariance : 0.f;
+    b.ell = (w > 0.f ? gWeave.ell : float2(gWeave.effectiveEll)) / m;
+    b.w = sqrt(float2(w, 1.f - w));
+    return b;
+}
+
+// Preserve the already realized derivative of each piece along the ray.
+// In transformed space the transverse pair is isotropic. D^T maps it back.
+float3 weavePieceGradient(StationaryPiece piece, float at, float ellRay, float amplitude, float3 direction, uint seed)
+{
+    LatticeKernel k = twoLevelKernel();
+    float h = ellRay * k.latticeSpacingInEll;
+    float3 q = weaveMetric() * direction;
+    float m = length(q);
+    float axial = amplitude * piece.jet(at, h).y / m;
+    float sd = stationaryTransverseSD(piece.coordinate(at, h), amplitude / (ellRay * m), k);
+    return weaveMetric() * latticeRawSurfaceGradient(q / m, 0.f, axial, 0.f, sd, seed);
+}
+#endif
 
 // The width field is trilinear. Along one ray it may exit and re-enter the
 // same pair before reaching the other face. Cull with the Bezier controls,

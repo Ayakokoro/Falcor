@@ -9,7 +9,8 @@ int main(int argc, char** argv)
     args::ArgumentParser parser("Bake a closed triangle mesh to a full-domain OpenVDB float grid named sdf (negative inside).");
     args::HelpFlag help(parser, "help", "Show usage.", {'h', "help"});
     args::Positional<std::string> mesh(parser, "mesh", "Input triangle mesh.", args::Options::Required);
-    args::Positional<std::string> output(parser, "output.vdb", "Output OpenVDB file.", args::Options::Required);
+    args::Positional<std::string> output(parser, "output", "Output OpenVDB file or joint sample file (.jsm).", args::Options::Required);
+    args::Flag joint(parser, "", "Export fine SDF and clipped albedo observations for scripts/JointGPIS.py.", {"joint-samples"});
     args::ValueFlag<int> resolution(parser, "N", "Number of grid samples per axis, e.g. 256 or 512.", {'r', "resolution"}, 0, args::Options::Required);
     args::ValueFlag<double> padding(parser, "fraction", "Padding on each side as a fraction of the longest mesh dimension (default 0.02).",
                                     {"padding-fraction"}, MeshSDF::kDefaultPaddingFraction);
@@ -37,7 +38,8 @@ int main(int argc, char** argv)
         const int n = args::get(resolution);
         const auto start = std::chrono::steady_clock::now();
         MeshSDF::BakeOptions options;
-        if (material)
+        options.jointSamples = bool(joint);
+        if (material || joint)
         {
             auto& mat = options.material.emplace();
             mat.noise = bool(materialNoise);

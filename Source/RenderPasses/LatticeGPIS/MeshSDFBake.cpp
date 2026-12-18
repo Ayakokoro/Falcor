@@ -8,6 +8,7 @@
 #include "Core/Platform/OS.h"
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <tbb/parallel_for.h>
 
@@ -99,7 +100,13 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
     const uint64_t plane = uint64_t(n) * n;
     FALCOR_CHECK(plane <= std::numeric_limits<size_t>::max() / sizeof(float) / n, "SDF sample count exceeds addressable memory.");
     FALCOR_CHECK(std::isfinite(paddingFraction) && paddingFraction >= 0., "SDF padding must be finite and nonnegative.");
-    FALCOR_CHECK(Falcor::hasExtension(output, "vdb"), "Expected an OpenVDB output file (.vdb).");
+    if (options.jointSamples)
+    {
+        FALCOR_CHECK(material && !options.lod && !material->noise && material->roughnessMap.empty() &&
+                     material->metallicMap.empty() && material->layerAxis == "none" && Falcor::hasExtension(output, "jsm"),
+                     "Joint sample export requires albedo and a .jsm output. Fit the LODs with scripts/JointGPIS.py.");
+    }
+    else FALCOR_CHECK(Falcor::hasExtension(output, "vdb"), "Expected an OpenVDB output file (.vdb).");
     FALCOR_CHECK(!std::filesystem::exists(output) ||
                  (std::filesystem::is_regular_file(output) && !std::filesystem::equivalent(meshPath, output)),
                  "SDF output must be a file separate from the input mesh.");
@@ -148,6 +155,19 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
                      "SDF grid exceeds float coordinate precision. Recenter the mesh or reduce the resolution.");
     }
 
+    std::ofstream samples;
+    if (options.jointSamples)
+    {
+        const auto& texture = material->albedo.empty() ? mesh.getBaseColorTexturePath() : material->albedo;
+        FALCOR_CHECK(!std::filesystem::exists(output) || !std::filesystem::equivalent(output, texture),
+                     "Joint sample output must be separate from the input texture.");
+        samples.open(output, std::ios::binary);
+        const float domain[] = {origin.x, origin.y, origin.z, h};
+        const uint32_t size = uint32_t(n);
+        samples.write("JSM1", 4).write(reinterpret_cast<const char*>(&size), sizeof(size))
+               .write(reinterpret_cast<const char*>(domain), sizeof(domain));
+        FALCOR_CHECK(samples.good(), "Cannot write '{}'.", output);
+    }
     openvdb::initialize();
     auto grid = openvdb::FloatGrid::create(background);
     grid->setName("sdf");
@@ -168,7 +188,21 @@ float bake(const std::filesystem::path& meshPath, const std::filesystem::path& o
             const int y = int(row % n), zi = z + int(row / n);
             mesh.sampleRow(Falcor::float3(origin.x, origin.y + y * h, origin.z + zi * h), h, n, values + row * n);
         });
-        openvdb::tools::copyFromDense(slab, *grid, 0.f);
+        if (options.jointSamples)
+        {
+            samples.write(reinterpret_cast<const char*>(values), plane * depth * sizeof(float));
+            FALCOR_CHECK(samples.good(), "Cannot write joint samples to '{}'.", output);
+        }
+        else openvdb::tools::copyFromDense(slab, *grid, 0.f);
+    }
+    if (options.jointSamples)
+    {
+        const auto& texture = material->albedo.empty() ? mesh.getBaseColorTexturePath() : material->albedo;
+        MeshMaterial::writeJointSamples(samples, mesh, grid->indexToWorld(openvdb::Coord(0)),
+            double(h) * (n - 1) / materialResolution, materialResolution, material->samplesPerCell, texture);
+        samples.close();
+        FALCOR_CHECK(samples.good(), "Cannot finish writing '{}'.", output);
+        return h;
     }
     openvdb::GridPtrVec grids{grid};
     if (material)

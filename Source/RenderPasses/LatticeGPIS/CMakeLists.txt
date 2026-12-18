@@ -34,6 +34,9 @@ add_library(GPISDensityStorage STATIC
     UnifiedGPISField.h
     StationaryCloudLUT.inl
     SdfField.slang
+    LenticularWeave.slang
+    JointGrid.slang
+    JointMaterial.slang
     GPISCameraRay.slang
     MeshSurfaceUV.slang
     SunriseLighting.slang
@@ -68,6 +71,9 @@ target_sources(LatticeGPISPass PRIVATE
     MacrofacetGPIS.cs.slang
     MacrofacetGPISPass.h
     MacrofacetGPISPass.cpp
+    FlatWeavePass.h
+    FlatWeavePass.cpp
+    FlatWeave.cs.slang
     GPISBSDF.slang
     BakedGPISPass.cpp
     BakedGPISPass.h

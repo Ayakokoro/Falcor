@@ -40,6 +40,8 @@ struct BakeOptions
 {
     std::optional<MaterialOptions> material;
     std::optional<LODOptions> lod;
+    // Export signed distances and the shared area quadrature for scripts/JointGPIS.py.
+    bool jointSamples = false;
 };
 
 /** Bake a closed mesh as N^3 signed world-distance samples in an OpenVDB float grid named "sdf".

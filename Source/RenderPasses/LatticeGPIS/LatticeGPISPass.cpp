@@ -1,6 +1,7 @@
 #include "LatticeGPISPass.h"
 #include "BakedGPISPass.h"
 #include "MacrofacetGPISPass.h"
+#include "FlatWeavePass.h"
 #include "MeshSDFBake.h"
 #include "MountainGPISBake.h"
 #include "Core/AssetResolver.h"
@@ -93,6 +94,7 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
     registry.registerClass<RenderPass, LatticeGPISPass>();
     registry.registerClass<RenderPass, BakedGPISPass>();
     registry.registerClass<RenderPass, MacrofacetGPISPass>();
+    registry.registerClass<RenderPass, FlatWeavePass>();
     ScriptBindings::registerBinding([](pybind11::module& m) {
         m.def("read_mesh_acf_stats", &MeshSDF::readAcfStats, pybind11::arg("path"),
               "Read the pair-weighted training and held-out lag errors of a multiscale SDF bake.");
@@ -252,6 +254,10 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("heightRange", options.heightRange);
     props.getTo("latticeSpacingInEll", options.latticeSpacingInEll);
     props.getTo("latticeMode", options.latticeMode);
+    props.getTo("weaveMode", options.weaveMode);
+    props.getTo("weaveDual", options.weaveDual);
+    props.getTo("jointMaterialMode", options.jointMaterialMode);
+    props.getTo("jointRaySpacing", options.jointRaySpacing);
     props.getTo("latticeBaseEll", options.latticeBaseEll);
     props.getTo("latticePairCapacity", options.latticePairCapacity);
     props.getTo("latticeKnotSubdivisions", options.latticeKnotSubdivisions);
@@ -374,7 +380,23 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
     auto* field = useMesh || baked ? nullptr : (newField ? newField.get() : mpField.get());
     const bool hasLevels = field && field->hasLevels();
     const bool tabulated = field && field->tabulated();
-    if (!tabulated && !props.has("latticeMode")) options.latticeMode = 0;
+    const bool weave = tabulated && field->tabulated()->hasWeave();
+    const bool joint = tabulated && field->tabulated()->hasJointGrid();
+    const bool wasJoint = mpField && mpField->tabulated() && mpField->tabulated()->hasJointGrid();
+    FALCOR_CHECK(options.jointMaterialMode <= 2, "Expected jointMaterialMode in [0, 2].");
+    const bool wasWeave = mpField && mpField->tabulated() && mpField->tabulated()->hasWeave();
+    FALCOR_CHECK(options.weaveMode <= 4, "Expected weaveMode in [0, 4].");
+    // Use the stationary piece evaluator. The sheet supplies its own pair
+    // of lengths, independent of the ordinary two-level scale ladder.
+    if (joint)
+    {
+        // Both full tensors vary within a cell. Single-kernel interval
+        // predictors, cached knot jets and the stationary ladder do not apply.
+        options.latticeMode = options.latticeKnotSubdivisions = options.latticeAdaptiveSteps = 0;
+        options.latticeNodeSigma = 0.f;
+    }
+    else if (weave) options.latticeMode = 2;
+    else if ((!tabulated || wasWeave) && !props.has("latticeMode")) options.latticeMode = 0;
     FALCOR_CHECK(options.latticeKnotSubdivisions <= 2, "latticeKnotSubdivisions must be 0, 1 or 2.");
     FALCOR_CHECK(options.cloudPairSpacing <= 2, "cloudPairSpacing must be 0 (shared), 1 (separate) or 2 (cached).");
     FALCOR_CHECK(options.latticeAdaptiveSteps == 0 || options.latticeAdaptiveSteps == 2 || options.latticeAdaptiveSteps == 4,
@@ -490,7 +512,7 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
                                 (newVolume && mpFixedVolume && (newVolume->hasSpatialFit() != mpFixedVolume->hasSpatialFit() ||
                                   newVolume->isFixedCloudGrid() != mpFixedVolume->isFixedCloudGrid() ||
                                   newVolume->hasCloudPair() != mpFixedVolume->hasCloudPair()));
-    if (modeChanged || spatialChanged || tabulated != bool(mpField && mpField->tabulated()) ||
+    if (modeChanged || spatialChanged || weave != wasWeave || joint != wasJoint || tabulated != bool(mpField && mpField->tabulated()) ||
         options.sdfTransverseMode != mOptions.sdfTransverseMode ||
         localChannels != mLocalChannels ||
         options.latticeMode != mOptions.latticeMode || options.latticePairCapacity != mOptions.latticePairCapacity ||
@@ -776,6 +798,10 @@ Properties LatticeGPISPass::getProperties() const
     props["heightRange"] = mOptions.heightRange;
     props["latticeSpacingInEll"] = mOptions.latticeSpacingInEll;
     props["latticeMode"] = mOptions.latticeMode;
+    props["weaveMode"] = mOptions.weaveMode;
+    props["weaveDual"] = mOptions.weaveDual;
+    props["jointMaterialMode"] = mOptions.jointMaterialMode;
+    props["jointRaySpacing"] = mOptions.jointRaySpacing;
     props["latticeBaseEll"] = mOptions.latticeBaseEll;
     props["latticePairCapacity"] = mOptions.latticePairCapacity;
     props["latticeKnotSubdivisions"] = mOptions.latticeKnotSubdivisions;
@@ -1001,6 +1027,13 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         if (tabulated)
         {
             defines.add("GPIS_TABULATED", "1");
+            if (mpField->tabulated()->hasWeave()) defines.add("GPIS_WEAVE", "1");
+            if (mpField->tabulated()->hasJointGrid())
+            {
+                defines.add("GPIS_JOINT", "1");
+                defines.add("GPIS_MULTISCALE_ACF", "1");
+                defines.add("GPIS_GRADIENT_MOMENTS", "1");
+            }
             defines.add("GPIS_LATTICE_MODE", std::to_string(mOptions.latticeMode));
             if (mpAdaptiveKernels) defines.add("GPIS_ADAPTIVE_STEPS", std::to_string(mOptions.latticeAdaptiveSteps));
             if (mActiveKnotSubdivisions)
@@ -1213,6 +1246,13 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
                              bakedCloud || mOptions.sdfDirectionalKernel, mOptions.multiscaleACF);
     else if (mpClipmap) mpClipmap->bind(root["gField"]);
     else mpField->bind(root["gField"]);
+    if (tabulated && mpField->tabulated()->hasWeave())
+        mpField->tabulated()->bindWeave(root, mOptions.weaveMode, mOptions.weaveDual);
+    if (tabulated && mpField->tabulated()->hasJointGrid())
+    {
+        mpField->tabulated()->bindJoint(root, mOptions.jointMaterialMode);
+        mpField->tabulated()->bindJointSpacing(root, mOptions.jointRaySpacing);
+    }
     if (mpClipmap && mOptions.usesUnifiedField())
         root["gField"]["octreeMaxLength"] = std::max(mOptions.correlationLength, mOptions.cloudCorrelationLength);
     if (mpBaseColor && !mOptions.showsClipmapVoxels())
@@ -1425,7 +1465,8 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         {
             static const Gui::DropdownList leaves = {{1, "1 x 1 x 1"}, {4, "4 x 4 x 4"}};
             changed |= widget.dropdown("Minimum leaf", leaves, options.tabulatedOctreeLeafSize);
-            changed |= widget.var("Octree band (sigma)", options.tabulatedOctreeSigma, 1.f, 32.f, 0.5f);
+            const float maxBand = mpField->tabulated()->octreeBandLimit();
+            changed |= widget.var("Octree band (sigma)", options.tabulatedOctreeSigma, std::min(1.f, maxBand), maxBand, 0.5f);
             widget.tooltip("Smaller widths can miss more crossings. Changing this value rebuilds the tree.");
             widget.text(fmt::format("Octree words: {}", mpField->tabulated()->octreeNodeCount()));
         }
@@ -1441,15 +1482,28 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         changed |= widget.checkbox("Primary distance", options.sdfPrimaryDistance);
         changed |= widget.checkbox("Primary normals and depth", options.sdfPrimaryNormals);
         static const Gui::DropdownList modes = {{0, "Single level"}, {1, "Two levels (Tungsten)"}, {2, "Two levels (gradient matched)"}};
-        changed |= widget.dropdown("Lattice mode", modes, options.latticeMode);
-        widget.tooltip("Two independent stationary lattices per ray segment. Gradient matching targets local slope variance.");
         changed |= widget.var("Lattice spacing (in ell)", options.latticeSpacingInEll, .1f, 2.f, .05f);
-        if (options.latticeMode)
+        if (mpField->tabulated()->hasWeave())
+            changed |= TabulatedGPIS::editWeave(widget, options.weaveMode, options.weaveDual);
+        else if (mpField->tabulated()->hasJointGrid())
         {
-            changed |= widget.var("Base ell per object", options.latticeBaseEll, 0.f, std::numeric_limits<float>::max(), .001f);
-            widget.tooltip("Reference lengths for the 2.5x scale ladder. Zero uses the object's minimum ell.");
+            widget.text("Sparse 3D grid / two spatial kernels");
+            changed |= mpField->tabulated()->editJoint(widget, options.jointMaterialMode);
+            changed |= widget.checkbox("Directional spacing bound", options.jointRaySpacing);
+            widget.tooltip("Scale each fixed lattice by a lower bound on length along the ray. Changes the discrete realization.");
+            changed |= editPairCapacity(options);
         }
         else
+        {
+            changed |= widget.dropdown("Lattice mode", modes, options.latticeMode);
+            widget.tooltip("Two independent stationary lattices per ray segment. Gradient matching targets local slope variance.");
+            if (options.latticeMode)
+            {
+                changed |= widget.var("Base ell per object", options.latticeBaseEll, 0.f, std::numeric_limits<float>::max(), .001f);
+                widget.tooltip("Reference lengths for the 2.5x scale ladder. Zero uses the object's minimum ell.");
+            }
+        }
+        if (!options.latticeMode && !mpField->tabulated()->hasJointGrid())
         {
             changed |= editPairCapacity(options);
             static const Gui::DropdownList cache = {{0, "Every voxel face"}, {1, "Knot cache"}, {2, "Half-step cache"}};

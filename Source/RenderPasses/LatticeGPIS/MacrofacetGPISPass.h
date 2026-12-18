@@ -52,6 +52,9 @@ private:
         float3 sdfGroundAlbedo = float3(.33f, .305f, .255f);
         float sdfGroundHalfExtent = 600.f;
         bool sdfPrimaryAlbedo = false;
+        uint32_t weaveMode = 2;
+        bool weaveDual = true;
+        uint32_t jointMaterialMode = 1;
         bool sdfPrimaryDistance = false;
         bool sdfDirectOnly = false;
         bool useRussianRoulette = true;
@@ -84,6 +87,9 @@ private:
             ar("sdfGroundAlbedo", sdfGroundAlbedo);
             ar("sdfGroundHalfExtent", sdfGroundHalfExtent);
             ar("sdfPrimaryAlbedo", sdfPrimaryAlbedo);
+            ar("weaveMode", weaveMode);
+            ar("weaveDual", weaveDual);
+            ar("jointMaterialMode", jointMaterialMode);
             ar("sdfPrimaryDistance", sdfPrimaryDistance);
             ar("sdfDirectOnly", sdfDirectOnly);
             ar("useRussianRoulette", useRussianRoulette);

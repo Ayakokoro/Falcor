@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <ostream>
 #include <tbb/parallel_for.h>
 #include <type_traits>
 
@@ -685,6 +686,41 @@ void sampleMomentTile(
     });
 }
 } // namespace
+
+void writeJointSamples(std::ostream& out, const MeshDistanceField& mesh, const V3& origin, double width,
+                       int cells, int samplesPerCell, const std::filesystem::path& albedo)
+{
+    const Texture<false> texture(albedo);
+    std::vector<Face> faces;
+    const auto tiles = makeTiles(mesh, origin, width, cells, faces);
+    FALCOR_CHECK(!tiles.empty(), "No surface samples in the joint GPIS domain.");
+    using Record = std::array<float, 10>;
+    // Bound temporary memory independently of the number of occupied cells. TBB
+    // scheduling cannot change the order of the records or the stratification.
+    for (size_t first = 0; first < tiles.size(); first += 32)
+    {
+        const size_t end = std::min(first + 32, tiles.size());
+        std::vector<std::vector<Record>> batches(end - first);
+        tbb::parallel_for(first, end, [&](size_t i)
+        {
+            visitTileCells(tiles[i], faces, cells, [&](const Coord& cell, const std::vector<Piece>& pieces)
+            {
+                sampleCell(cell, pieces, samplesPerCell, [&](const Piece& piece, const V3& p, double b, double c, double weight)
+                {
+                    const V2 uv = piece.a.uv + (piece.b.uv - piece.a.uv) * b + (piece.c.uv - piece.a.uv) * c;
+                    const V3 rgb = texture.sample(uv), pos = origin + p * width;
+                    const V3& n = piece.normal;
+                    batches[i - first].push_back({float(pos.x()), float(pos.y()), float(pos.z()),
+                        float(n.x()), float(n.y()), float(n.z()), float(rgb.x()), float(rgb.y()), float(rgb.z()),
+                        float(weight * width * width)});
+                });
+            });
+        });
+        for (const auto& batch : batches)
+            if (!batch.empty()) out.write(reinterpret_cast<const char*>(batch.data()), batch.size() * sizeof(Record));
+        FALCOR_CHECK(out.good(), "Failed to write joint GPIS surface records.");
+    }
+}
 
 SurfaceMomentMap collectSurfaceMoments(const MeshDistanceField& mesh, const openvdb::FloatGrid& mean, int samplesPerCell)
 {

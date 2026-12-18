@@ -1,6 +1,9 @@
 #ifndef GPIS_TABULATED
 #define GPIS_TABULATED 0
 #endif
+#ifdef GPIS_JOINT
+#include "JointGrid.slang"
+#endif
 #ifndef GPIS_MESH_CLIPMAP
 #define GPIS_MESH_CLIPMAP 0
 #endif
@@ -350,11 +353,25 @@ struct SdfMaterialHit
     float mean;
     float3 meanGradient; // World derivative of the rendered mean before normalization.
     float3 residualGradient;
+#ifdef GPIS_JOINT
+    float longValue;
+    float3 longGradient;
+#endif
+#ifdef GPIS_WEAVE
+    float foldSlope; // dG_long/dx, in world units, before normalizing the normal.
+#endif
 #if GPIS_TABULATED
     int objectIndex;
     float localEll;
 #endif
 };
+
+#ifdef GPIS_WEAVE
+#include "LenticularWeave.slang"
+#endif
+#ifdef GPIS_JOINT
+#include "JointMaterial.slang"
+#endif
 
 #if GPIS_TABULATED
 // Adapted from Tungsten's SdfFunctions.cpp and GPFunctions.cpp, for the two
@@ -435,6 +452,11 @@ float3 sdfHitAlbedo(SdfMaterialHit hit, bool useParameters, uint flightSeed, ino
     int material = gField.objectCells[id].w;
     float4 tint = gField.objectColor[id];
     if (useParameters) rm = float2(tint.w, gField.objectParams[id].y);
+#ifdef GPIS_WEAVE
+    return weaveAlbedo(hit);
+#elif defined(GPIS_JOINT)
+    return jointAlbedo(hit, flightSeed);
+#else
     // The original cup uses two mirror phases separated by the same variance
     // threshold as its two length scales. Classify the interpolated length.
     if (material == 1 && hit.localEll >= .5f * (gField.objectParams[id].x + gField.objectParams[id].z))
@@ -454,6 +476,7 @@ float3 sdfHitAlbedo(SdfMaterialHit hit, bool useParameters, uint flightSeed, ino
         return tint.rgb * lerp(float3(.278f, .212f, .141f), float3(1.f), smoothstep(.4f, .6f, a));
     }
     return tint.rgb;
+#endif
 }
 #else
 struct SdfMaterial

@@ -173,6 +173,13 @@ float4 varyingWeight(float distance, float spacing, float radiusInEll, LatticePr
 
 struct VaryingLatticeSample
 {
+#ifdef GPIS_JOINT
+    // Only the combined noise returned by MultiscaleFlight uses these.
+    float angleResponse;
+    float2 longJet;
+    float2 longResponse;
+    float longVariance;
+#endif
     float value;
     float slope;   // per world distance along this flight
     float fixedSlope; // axial derivative holding local sigma and ell fixed

@@ -1,33 +1,66 @@
-// One rate per 4^3 brick of tabulated GPIS cells. Work in voxel units until
-// the final store. All differences are taken on the actual decoded textures.
+// Fixed bounds per 4^3 brick of tabulated GPIS cells. Work in voxel units
+// until the final store. Use the actual decoded values throughout.
 #ifdef MACRO_FIXED_DELTA
 #define MACRO_RATES_ONLY
 #include "Macrofacet.slang"
 #endif
+#ifdef GPIS_JOINT
+#include "JointGrid.slang"
+#else
 Texture3D<float> gMean, gSigma, gEll;
+#endif
 uniform int4 gSigmaMask, gEllMask;
 uniform uint3 gCells, gBricks;
 uniform uint gOffset;
 uniform float gVoxel;
-RWStructuredBuffer<float> gMajorants;
-groupshared float3 nodes[125];
+#ifdef GPIS_JOINT
+typedef float4 Majorant;
+groupshared uint4 peak;
+groupshared float angles[125];
+#else
+typedef float Majorant;
 groupshared uint peak;
+#endif
+RWStructuredBuffer<Majorant> gMajorants;
+groupshared float3 nodes[125];
 
 float2 maxEdge(float3 a, float3 b, float3 c, float3 d, float3 e, float3 f, float3 g, float3 h)
 {
     return max(max(abs(a.xy-b.xy), abs(c.xy-d.xy)), max(abs(e.xy-f.xy), abs(g.xy-h.xy)));
 }
 
-float cellRate(uint idx)
+#ifdef GPIS_JOINT
+// Fixed upper bound on the subset q = mu/sigma >= lower. H(q) = pdf(q)/cdf(q)
+// decreases. For q<0, |q|H(q) <= |lower|H(lower). For q>=0, qH(q) <= 2q pdf(q),
+// whose maximum is at q=1. The positive part of a Gaussian is bounded in
+// expectation by |drift| + sd/sqrt(2*pi). All distances here are voxel units.
+float jointRateBound(float lower, float2 edgeOverSigma, float invEll)
+{
+    float hazard = statHazard(lower);
+    float positive = max(1.f, lower);
+    float weighted = max(-lower * hazard, 2.f * positive * statPdf(positive));
+    return hazard * (edgeOverSigma.x + .398943f*invEll) + weighted * edgeOverSigma.y;
+}
+#endif
+
+Majorant cellRate(uint idx)
 {
     float3 a[8];
     float sigmaMin = 3.4e38f, ellMin = 3.4e38f;
     float muMin = 3.4e38f, sigmaMax = 0.f;
     float lo = 3.4e38f, hi = -3.4e38f;
+#ifdef GPIS_JOINT
+    float angleMin = 1.6f, angleMax = 0.f;
+#endif
     [unroll] for (uint k = 0; k < 8; ++k)
     {
         float3 p = nodes[idx + (k & 1u) + 5u*((k>>1)&1u) + 25u*(k>>2)];
         a[k] = p;
+#ifdef GPIS_JOINT
+        float theta = angles[idx + (k & 1u) + 5u*((k>>1)&1u) + 25u*(k>>2)];
+        angleMin = min(angleMin, theta);
+        angleMax = max(angleMax, theta);
+#endif
         sigmaMin = min(sigmaMin, p.y);
         muMin = min(muMin, p.x);
         sigmaMax = max(sigmaMax, p.y);
@@ -54,8 +87,27 @@ float cellRate(uint idx)
     // in the entire cell and the smallest corner ratio. The extra 0.3%
     // covers the float CDF approximation and interpolation roundoff.
     float drift = length(grad);
+#ifdef GPIS_JOINT
+    // At F=0 the independent amplitude rotation adds grad(theta) grad(theta)^T.
+    // Each of its three index-space partials is bounded by the corner range.
+    float rotation = (angleMax - angleMin) / gVoxel;
+    ellMin = rsqrt(1.f/(ellMin * ellMin) + 3.f*rotation*rotation);
+#endif
     float u = drift * ellMin / gVoxel;
-    return 1.003f * statHazard(lo) * (drift * statCdf(u) + statPdf(u) * gVoxel / ellMin);
+    float rate = statHazard(lo) * (drift * statCdf(u) + statPdf(u) * gVoxel / ellMin);
+#ifdef GPIS_JOINT
+    // A nearly deterministic interior can have a rate five orders of
+    // magnitude above the exterior. Keep four constants per 4^3 brick.
+    float2 edge = float2(length(float3(x.x, y.x, z.x)), length(float3(x.y, y.y, z.y))) / sigmaMin;
+    float invEll = gVoxel / ellMin;
+    float4 bounds = float4(jointRateBound(lo, edge, invEll),
+                           jointRateBound(max(lo, kJointCuts.x), edge, invEll),
+                           jointRateBound(max(lo, kJointCuts.y), edge, invEll),
+                           jointRateBound(max(lo, kJointCuts.z), edge, invEll));
+    return 1.003f * min(rate, bounds);
+#else
+    return 1.003f * rate;
+#endif
 #else
     // The integral pass extrapolates linearly from the segment midpoint.
     // A half chord spans at most 0.5 voxel on each axis.
@@ -76,19 +128,33 @@ float cellRate(uint idx)
 void main(uint3 brick : SV_GroupID, uint3 lane : SV_GroupThreadID, uint tid : SV_GroupIndex)
 {
     int3 p = int3(min(brick*4u+lane,gCells));
+#ifdef GPIS_JOINT
+    float4 field = jointNode(p).field;
+    nodes[tid] = field.xyw;
+    angles[tid] = field.z;
+#else
     nodes[tid] = float3(gMean[p], gSigma[p & gSigmaMask.xyz], gEll[p & gEllMask.xyz]);
+#endif
     if (tid == 0) peak = 0;
     GroupMemoryBarrierWithGroupSync();
-    float rate = 0.f;
+    Majorant rate = 0.f;
     if (all(lane < 4u) && all(brick*4u+lane < gCells))
         rate = cellRate(tid);
+#ifdef GPIS_JOINT
+    uint4 largest = WaveActiveMax(asuint(rate));
+    if (WaveIsFirstLane())
+    {
+        [unroll] for (uint j = 0; j < 4; ++j) InterlockedMax(peak[j], largest[j]);
+    }
+#else
     uint largest = WaveActiveMax(asuint(rate));
     if (WaveIsFirstLane()) InterlockedMax(peak,largest);
+#endif
     GroupMemoryBarrierWithGroupSync();
     if (tid == 0)
     {
         uint i = gOffset + brick.x + gBricks.x*(brick.y+gBricks.y*brick.z);
-        float m = asfloat(peak);
+        Majorant m = asfloat(peak);
 #ifdef MACRO_FIXED_DELTA
         gMajorants[i] = m / gVoxel;
 #else

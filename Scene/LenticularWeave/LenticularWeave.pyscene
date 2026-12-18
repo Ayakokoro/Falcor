@@ -1,0 +1,16 @@
+sceneBuilder.importScene("LenticularWeave.obj")
+
+# +X across the pleats. Screen down is +Z. The sun is above the fabric.
+sun = DirectionalLight("Sun")
+sun.direction = float3(0, -1, 0)
+sun.intensity = float3(4, 4, 4)
+sceneBuilder.addLight(sun)
+
+camera = Camera()
+camera.position = float3(-14.142136, 14.142136, 0)
+camera.target = float3(0, 0, 0)
+camera.up = float3(0, 0, -1)
+camera.frameHeight = 24.
+camera.focalLength = 342.857143
+camera.aspectRatio = 1.6
+sceneBuilder.addCamera(camera)

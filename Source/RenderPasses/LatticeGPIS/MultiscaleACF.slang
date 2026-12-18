@@ -2,7 +2,44 @@
 // can also use independent spacings. Only one final cubic is intersected.
 // In the ACF model the two precisions are q * (1 + 2.5 b) and q * (1 - b).
 // For a kernel pair the two independent tensors project to separate lengths.
-#if GPIS_FIXED_CLOUD_PAIR
+#ifdef GPIS_JOINT
+uniform uint gJointRaySpacing;
+uniform float4 gJointMaxQ[3];
+
+float2 jointSourceSpacing(float3 direction)
+{
+    float2 lower = gJointMinLength;
+    if (gJointRaySpacing != 0u)
+    {
+        // For every node and trilinear interpolation, d^T Q d is at
+        // most |d|^T (max_nodes |Q|) |d|. The bound is constant over the
+        // entire flight, including octree jumps and the birth constraint.
+        JointGeometry upper = {};
+        upper.shortQ = gJointMaxQ[0];
+        upper.longQ = gJointMaxQ[1];
+        upper.crossQ = gJointMaxQ[2];
+        lower = max(lower, .999f * rsqrt(jointProject(upper, abs(direction))));
+    }
+    return CB.gLatticeSpacingInEll * lower;
+}
+
+float2 jointProfiles(UnifiedFieldSample p, float3 indexDir, bool center, out LatticeProfile a, out LatticeProfile b)
+{
+    float sn, cs;
+    sincos(p.angle.x, sn, cs);
+    cs = max(0.f, cs);
+    float4 d = p.rayDerivative(indexDir);
+    if (center) d.y = 0.f; // the common amplitude is eliminated from the slope row
+    float theta = dot(p.angle.yzw, indexDir);
+    a.sigma = p.value.y * cs;
+    b.sigma = p.value.y * sn;
+    a.ell = p.value.z;
+    b.ell = p.value.w;
+    a.gradientY = float2(cs * d.y - b.sigma * theta, d.z);
+    b.gradientY = float2(sn * d.y + a.sigma * theta, d.w);
+    return float2(cs, sn);
+}
+#elif GPIS_FIXED_CLOUD_PAIR
 // Interpolate the angle rather than sqrt(w) to keep both amplitude
 // derivatives finite when one component vanishes. d is the ray derivative
 // of the trilinear parameters, optionally centered for the birth constraint.
@@ -61,8 +98,15 @@ struct MultiscaleFlight
 {
     UnifiedFlight fast, slow;
 
+#ifdef GPIS_JOINT
+    // Source spacing and cubic subdivision are distinct. The denser of
+    // the two lattices bounds the width of a piece of the combined field.
+    float knotTime(int knot) { return fast.spacing <= slow.spacing ? fast.knotTime(knot) : slow.knotTime(knot); }
+    int firstKnotAfter(float t) { return fast.spacing <= slow.spacing ? fast.firstKnotAfter(t) : slow.firstKnotAfter(t); }
+#else
     float knotTime(int knot) { return fast.knotTime(knot); }
     int firstKnotAfter(float t) { return fast.firstKnotAfter(t); }
+#endif
 
 #if GPIS_CLOUD_PAIR_SPACING == 2
     // The long length is fixed across the whole box. Cache only the
@@ -132,7 +176,11 @@ struct MultiscaleFlight
     // two multipliers from the joint observation Gram matrix.
     [mutating] float condition(UnifiedFieldSample p, float3 indexDir, float2 target)
     {
-#if GPIS_FIXED_CLOUD_PAIR
+#ifdef GPIS_JOINT
+        target.y -= (p.rayDerivative(indexDir).y / p.value.y) * target.x;
+        LatticeProfile a, b;
+        jointProfiles(p, indexDir, true, a, b);
+#elif GPIS_FIXED_CLOUD_PAIR
         // Center only the common amplitude. Angular drift rotates the two
         // independent rows and must remain in both the Gram and correction.
         float4 d = p.rayDerivative(indexDir);
@@ -180,7 +228,7 @@ struct MultiscaleFlight
         return fast.radiusInEll * (max(a.ell, b.ell) + gField.octreeMaxLength) + max(fast.spacing, slow.spacing);
     }
 
-#if !GPIS_FIXED_CLOUD_PAIR
+#if !GPIS_FIXED_CLOUD_PAIR && !defined(GPIS_JOINT)
     float cellSign(UnifiedFieldCell cell, float t, float cellEnd)
     {
         float4 lo, hi;
@@ -218,7 +266,12 @@ struct MultiscaleFlight
 
     [mutating] VaryingLatticeSample noiseAt(float t, UnifiedFieldSample p, float3 indexDir)
     {
-#if GPIS_FIXED_CLOUD_PAIR
+#ifdef GPIS_JOINT
+        LatticeProfile a, b;
+        float2 scales = jointProfiles(p, indexDir, false, a, b);
+        VaryingLatticeSample x = fast.sampleProfile(t, a);
+        VaryingLatticeSample y = slow.sampleProfile(t, b);
+#elif GPIS_FIXED_CLOUD_PAIR
         LatticeProfile a, b;
         float2 scales = cloudPairProfiles(p, p.rayDerivative(indexDir), a, b);
         VaryingLatticeSample x = fast.sampleProfile(t, a);
@@ -248,7 +301,15 @@ struct MultiscaleFlight
         n.slope = x.slope + y.slope;
         n.fixedSlope = x.fixedSlope + y.fixedSlope;
         n.dY = x.dY + y.dY;
-#if GPIS_FIXED_CLOUD_PAIR
+#ifdef GPIS_JOINT
+        float2 unit = float2(x.parameterResponse.x, y.parameterResponse.x);
+        n.parameterResponse = float2(dot(scales, unit), x.parameterResponse.y);
+        n.angleResponse = a.sigma * unit.y - b.sigma * unit.x;
+        n.splitResponse = y.parameterResponse.y;
+        n.longJet = float2(y.value, y.slope);
+        n.longResponse = y.parameterResponse;
+        n.longVariance = y.variance;
+#elif GPIS_FIXED_CLOUD_PAIR
         // Use the unscaled responses even at zero amplitude, so a one-sided
         // derivative at a voxel face may activate the other component.
         float2 unit = float2(x.parameterResponse.x, y.parameterResponse.x);
