@@ -6,12 +6,20 @@
 import Rendering.Materials.StandardMaterial;
 import Utils.Sampling.UniformSampleGenerator;
 
+// 0: original traversal, 1: per-instance acceptance, 2: ordered validation.
+#ifndef STOCHASTIC_TRAVERSAL
+#define STOCHASTIC_TRAVERSAL 0
+#endif
+#if STOCHASTIC_TRAVERSAL
+import Utils.Math.HashUtils;
+#endif
+
 #ifndef MAX_BOUNCE
 #define MAX_BOUNCE 3
 #endif
 
 #ifndef MAX_OCTREE_DEPTH
-#define MAX_OCTREE_DEPTH 12
+#define MAX_OCTREE_DEPTH 23
 #endif
 
 #ifndef RAY_MARCHING_BUFFER_COUNT
@@ -29,11 +37,15 @@ StructuredBuffer<uint> visibilityMaskBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<ProjectionAreaFunc> totalProjectedAreaBuffer[RAY_MARCHING_BUFFER_COUNT];
 StructuredBuffer<Ellipsoid> pBuffer[RAY_MARCHING_BUFFER_COUNT];
 #if VOXEL_INSTANCED_SCENE
-#define LOCAL_OCTREE prototypeOctrees[NonUniformResourceIndex(job.prototypeID)]
+#if SHARED_OCTREE_BUFFER
+#define READ_NODE(i) prototypeOctrees[0][job.nodeBase + (i)]
+#else
+#define READ_NODE(i) prototypeOctrees[NonUniformResourceIndex(job.prototypeID)][i]
+#endif
 #define LOCAL_BRICKS prototypeBricks[NonUniformResourceIndex(job.prototypeID)]
 #else
 StructuredBuffer<OctreeNode> octreeBuffer;
-#define LOCAL_OCTREE octreeBuffer
+#define READ_NODE(i) octreeBuffer[i]
 #define LOCAL_BRICKS leafBricks
 #if USE_LEAF_BRICKS
 // At LOD 2 each record spans two octree levels (64 leaves in Morton order).
@@ -148,6 +160,26 @@ struct HitResult
 #define INITIAL_PLACEMENT
 #endif
 
+#if STOCHASTIC_TRAVERSAL
+// Per-invocation state. DXR can enumerate candidates in any order, including
+// instances behind the eventual winner. No candidate advances the path RNG.
+static uint segmentSeed;
+static uint rejectionBound;
+static bool orderedTraversal;
+
+bool acceptVoxel(HitResult hit, uint instanceID, float coverage)
+{
+    if (coverage >= 1.f) return true;
+    // Distinct spatial nodes may share a material record. Use the node's
+    // coordinates and level, independent of resident buffer packing.
+    uint3 cell = uint3(hit.nodeMinCell);
+    uint seed = jenkinsHash(segmentSeed ^ instanceID);
+    uint node = cell.x * 0x8da6b343u ^ cell.y * 0xd8163841u ^ cell.z * 0xcb1ab31fu;
+    uint bits = jenkinsHash(seed ^ node ^ (hit.nodeSize * 0x9e3779b9u));
+    return (bits >> 8) * 0x1p-24 < coverage;
+}
+#endif
+
 struct PsOut
 {
     float4 color : SV_Target0;
@@ -253,7 +285,8 @@ HitResult rayHitTE(Ellipsoid ellipsoid, float3 cell, float3 direction, int3 cell
     // Ellipsoid is defined in node-local [0,1]³ space (fitted over the entire node),
     // but the incoming coordinates are in LOD-0 cell space.
     // Convert to node-local space, intersect, then convert back to LOD-0.
-    int3 nodeMinCell = (cellInt / int3((int)nodeSize)) * int3((int)nodeSize);
+    // In-grid indices are nonnegative and every node side is a power of two.
+    int3 nodeMinCell = cellInt & -int(nodeSize);
     float3 localOrigin = (cell - float3(nodeMinCell)) / float(nodeSize);
     // Direction in node-local space: a step of 1 LOD-0 cell = step of 1/nodeSize in node-local
     float3 nodeDir = direction / float(nodeSize);
@@ -282,7 +315,7 @@ HitResult rayHitTE(Ellipsoid ellipsoid, float3 cell, float3 direction, int3 cell
 HitResult rayHitVoxel(float3 cell, float3 direction, int3 cellInt, VoxelPayloadAddress address, uint nodeSize)
 {
 #if !CHECK_ELLIPSOID
-    return { true, cellInt, cellInt + 0.5f, address, nodeSize, 0.0f, (cellInt / int(nodeSize)) * int(nodeSize), 0 INITIAL_PLACEMENT };
+    return { true, cellInt, cellInt + 0.5f, address, nodeSize, 0.0f, cellInt & -int(nodeSize), 0 INITIAL_PLACEMENT };
 #else
     Ellipsoid ellipsoid = loadPBuffer(address);
     HitResult hit = rayHitTE(ellipsoid, cell, direction, cellInt, address, nodeSize);
@@ -296,7 +329,7 @@ HitResult rayHitVoxel(float3 cell, float3 direction, int3 cellInt, VoxelPayloadA
 // Follows the Revelles 2000 parametric approach: axes are mirrored so that
 // the ray always travels in the negative direction (d < 0 everywhere).
 // Coordinate space: normalized to [1,2]³.
-// Stack stores one entry per octree level, not per node.
+// S_MAX is the number of mantissa bits used by the DDA, independent of tree depth.
 #define S_MAX 23
 #define EPSILON exp2(-float(S_MAX))
 
@@ -343,15 +376,20 @@ HitResult traceOctree(
 #if ONE_SPLIT_PER_PROTOTYPE
     const uint firstBuffer = job.prototypeID;
 #elif VOXEL_INSTANCED_SCENE
-    const uint firstBuffer = resolveGlobalPayload(payloadBase).bufferIndex;
+    const uint firstBuffer = job.firstBuffer;
 #else
     const uint firstBuffer = 0;
 #endif
 #if RAY_MARCHING_BUFFER_COUNT > 1 && !ONE_SPLIT_PER_PROTOTYPE
-    const uint firstSplitSize = gbSplits[firstBuffer] - payloadBase;
+#if VOXEL_INSTANCED_SCENE
+    const uint firstSplitSize = job.firstSplitSize;
+#else
+    const uint firstSplitSize = gbSplits[0];
+#endif
 #endif
     coverage = 0.0f;
     HitResult firstHit = {};
+    if (octreeMaxDepth == 0) return firstHit;
     const bool adaptiveReflection = fixedLod < 0 && ignoreNodeSize > 0;
     // A manual selection, including LOD 0, takes precedence over automatic
     // traversal. Each prototype can have its own smaller set of valid levels.
@@ -458,9 +496,10 @@ HitResult traceOctree(
     }
 #endif
     // ===== Phase 4: initialize state machine =====
-    int2 stack[S_MAX + 1];
-
-    uint parent = 0;
+    // The root is depth 0. At depth d we inspect a child and save its parent
+    // in slot d-1 only when descending further. A 1024^3 grid has D=10,
+    // uses slots 0..8, and reserves 10 for the deepest tree in that scene.
+    uint3 stack[MAX_OCTREE_DEPTH];
     precise float3 pos = float3(1.0f, 1.0f, 1.0f);
     int scale = S_MAX - 1;
     precise float scale_exp2 = 0.5f;
@@ -486,7 +525,7 @@ HitResult traceOctree(
         if (all(p > lower + faceMargin) && all(p < lower + extent - faceMargin))
         {
             insideCachedParent = true;
-            parent = hitParent = transmissionParent;
+            hitParent = transmissionParent;
             scale = subtreeScale - 1;
             scale_exp2 = extent * 0.5f;
             pos = float3(d.x > 0 ? 3.0f - lower.x - extent : lower.x,
@@ -504,18 +543,24 @@ HitResult traceOctree(
     bool useLeafBricks = straightThrough && fixedLod == 0 && forcedLOD <= 0 && subtreeLod >= 2 && firstBrick != 0xffffffffu;
     uint3 brick = uint3(0);
     if (useLeafBricks && insideCachedParent && subtreeLod == 2)
-        brick = LOCAL_BRICKS[parent - firstBrick];
+        brick = LOCAL_BRICKS[hitParent - firstBrick];
 #endif
 
     // ===== Phase 5: main traversal loop (INTERSECT → PUSH | ADVANCE → POP) =====
     // At level d a line crosses at most 3 * 2^d cells. Summing all
     // levels bounds the full coverage walk, including internal nodes.
+    OctreeNode parent = READ_NODE(hitParent);
+#if STOCHASTIC_TRAVERSAL
+    // Ordered replays can revisit every rejected event before the next hit.
+    uint maxIter = rootSize * 6u + 64u;
+#else
     uint maxIter = rootSize * (query == OctreeQuery::FirstHit ? 3u : 6u) + 64u;
+#endif
     uint iter = 0;
 
     while (scale < S_MAX)
     {
-        if (++iter > maxIter) break;
+        if (++iter > maxIter || t_min > rootExit) break;
 
         precise float3 t_corner = pos * coef - bias;
         precise float tc_max = min(min(t_corner.x, t_corner.y), t_corner.z);
@@ -531,14 +576,14 @@ HitResult traceOctree(
         {
             // At LOD 1 the octant selects a byte. The LOD 0 parent stored on
             // descent is that byte's octant, so no bottom-level node fetch is needed.
-            uint group = nodeLOD == 1 ? child_shift : parent;
+            uint group = nodeLOD == 1 ? child_shift : parent.childBase;
             uint word = group < 4 ? brick.x : brick.y;
             uint shift = (group & 3u) * 8u;
             if (nodeLOD == 1)
             {
                 childNode.childMask = (word >> shift) & 255u;
                 childExists = childNode.childMask != 0;
-                childgbIdx = group;
+                childNode.childBase = group; // Synthetic parent for the last descent.
             }
             else
             {
@@ -551,12 +596,11 @@ HitResult traceOctree(
         else
 #endif
         {
-            OctreeNode node = LOCAL_OCTREE[parent];
-            childExists = (node.childMask & (1u << child_shift)) != 0;
+            childExists = (parent.childMask & (1u << child_shift)) != 0;
             if (childExists && t_min <= t_max)
             {
-                childgbIdx = node.childBase + countbits(node.childMask & ((1u << child_shift) - 1));
-                childNode = LOCAL_OCTREE[childgbIdx];
+                childgbIdx = parent.childBase + countbits(parent.childMask & ((1u << child_shift) - 1));
+                childNode = READ_NODE(childgbIdx);
             }
         }
 
@@ -652,12 +696,26 @@ HitResult traceOctree(
 #endif
                         hit.lodLevel = log2(max(footprint, 1.0f));
                         if (nodeLOD < subtreeLod) hit.transmissionParent = hitParent;
-                        if (query == OctreeQuery::FirstHit) return hit;
-
-                        VisibleMaterialRecord material = loadGBuffer(address);
-                        if (query == OctreeQuery::Shadow)
+                        if (query == OctreeQuery::FirstHit)
                         {
-                            float c = material.thresholdedCoverage(-direction, transmittanceThreshold, coverageBlend);
+#if STOCHASTIC_TRAVERSAL
+                            if (orderedTraversal) return hit;
+                            float c = loadGBuffer(address).thresholdedCoverage(job.view, transmittanceThreshold, coverageBlend);
+                            if (acceptVoxel(hit, job.instanceID, c)) return hit;
+
+                            // Follow the same cursor and inherited LOD as an ordered
+                            // restart, but keep this DDA and its ancestor stack live.
+                            job.cursorT = hit.placement.t;
+                            job.cursorInstance = job.instanceID;
+                            job.cursorPayload = address;
+                            if (++rejectionBound > maxTransmission) return firstHit;
+#else
+                            return hit;
+#endif
+                        }
+                        else if (query == OctreeQuery::Shadow)
+                        {
+                            float c = loadGBuffer(address).thresholdedCoverage(-direction, transmittanceThreshold, coverageBlend);
                             coverage += (1.0f - coverage) * c;
                             // One uniform threshold samples the first blocker along the whole connection.
                             if (shadowSample < coverage) return hit;
@@ -665,7 +723,7 @@ HitResult traceOctree(
                         else
                         {
                             if (!firstHit.hit) firstHit = hit;
-                            float c = material.calcCoverage(-direction, coverageBlend);
+                            float c = loadGBuffer(address).calcCoverage(-direction, coverageBlend);
                             coverage += (1.0f - coverage) * c;
                             if (coverage >= 1.0f) return firstHit;
                         }
@@ -682,7 +740,7 @@ HitResult traceOctree(
             // Unavailable internal nodes also come through this path because
             // forcedStop requires a valid material. Dynamic-stop nodes that miss
             // the ellipsoid likewise continue descending.
-            bool wantPush = (!isLeaf && !forcedStop) && (t_min <= tv_max)
+            bool wantPush = nodeLOD > 0 && !isLeaf && !forcedStop && (t_min <= tv_max)
                          && (exhaustedParent == 0 || nodeLOD != subtreeLod || childgbIdx != exhaustedParent);
 
 #if USE_LEAF_BRICKS
@@ -695,13 +753,14 @@ HitResult traceOctree(
             {
                 if (tc_max < h)
                 {
-                    stack[scale] = int2(parent, asint(t_max));
+                    // Restore both child links on POP without fetching the parent again.
+                    stack[octreeDepth - 1] = uint3(parent.childBase, parent.childMask, asuint(t_max));
                 }
 
                 h = tc_max;
 
-                parent = childgbIdx;
-                if (nodeLOD == subtreeLod) hitParent = parent;
+                parent = childNode;
+                if (nodeLOD == subtreeLod) hitParent = childgbIdx;
                 scale--;
                 scale_exp2 = half_scale;
 
@@ -733,14 +792,16 @@ HitResult traceOctree(
             if ((step_mask & 4) != 0) differing_bits |= asuint(pos.z) ^ asuint(pos.z + scale_exp2);
 
             scale = firstbithigh(differing_bits);
-            if (scale >= S_MAX) break;
+            uint slot = uint(S_MAX - 1 - scale);
+            if (slot >= MAX_OCTREE_DEPTH) break; // Includes leaving the root and firstbithigh(0).
             if (insideCachedParent && scale >= subtreeScale)
             {
                 // Reconstruct missing outer stack entries with the same split and
                 // edge/corner tie decisions as a root walk. Skip the tested subtree.
                 insideCachedParent = false;
                 exhaustedParent = transmissionParent;
-                parent = hitParent = 0;
+                hitParent = 0;
+                parent = READ_NODE(0);
                 scale = S_MAX - 1;
                 scale_exp2 = 0.5f;
                 pos = float3(1.0f);
@@ -752,9 +813,10 @@ HitResult traceOctree(
             }
             scale_exp2 = asfloat((scale - S_MAX + 127) << 23);
 
-            int2 stackEntry = stack[scale];
-            parent = (uint)stackEntry.x;
-            t_max = asfloat(stackEntry.y);
+            uint3 stackEntry = stack[slot];
+            parent.childBase = stackEntry.x;
+            parent.childMask = stackEntry.y;
+            t_max = asfloat(stackEntry.z);
 
             uint shx = asuint(pos.x) >> scale;
             uint shy = asuint(pos.y) >> scale;
@@ -790,7 +852,8 @@ HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool s
                        straightThrough ? hit.transmissionParent : 0, hit.nodeMinCell, straightThrough);
 }
 
-float calcLightVisibility(HitResult hit, float3 direction, float3 mainNormal, float distance, RayCone cone, inout UniformSampleGenerator shadowSg)
+float calcLightVisibility(HitResult hit, float3 direction, float3 mainNormal, float distance, RayCone cone,
+                          inout UniformSampleGenerator shadowSg, bool lit = true)
 {
     float ignoreDistance = 2;
     distance /= voxelSize.x;
@@ -805,9 +868,14 @@ float calcLightVisibility(HitResult hit, float3 direction, float3 mainNormal, fl
     }
     int lod = (int)firstbithigh(hit.nodeSize);
 #if CHECK_COVERAGE
+    float sample = sampleNext1D(shadowSg);
+#endif
+    // Keep the shadow RNG aligned for later bounces, even for a dark surface.
+    if (!lit) return 0.f;
+#if CHECK_COVERAGE
     float coverage;
     HitResult blocker = traceOctree(from, direction, maxDistance, hit.nodeSize, cone, 0, lod,
-                                    OctreeQuery::Shadow, coverage, sampleNext1D(shadowSg));
+                                    OctreeQuery::Shadow, coverage, sample);
 #else
     HitResult blocker = rayMarching(from, direction, maxDistance, hit.nodeSize, cone, 0, lod);
 #endif
@@ -971,7 +1039,27 @@ float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout 
         return 0;
 
     ls.pdf = max(ls.pdf, minPdf);
-    float3 mainNormal = surface.getMainNormal(ls.l, v);
+    // Earlier bounces must consume the same shadow samples for later lighting.
+    // At the final surface we can skip the entire query for a zero response.
+    float3 mainNormal;
+    bool lit = true;
+    if (reflectionCount >= MAX_BOUNCE)
+    {
+#if USE_COAST_MESH
+        if (hit.placement.instanceID == kCoastInstance)
+        {
+            // Coast shading uses the interpolated normal without view weighting.
+            mainNormal = surface.lobes[0].n;
+            if (dot(mainNormal, ls.l) <= 0.f) return 0;
+        }
+        else
+#endif
+        if (!surface.tryGetLitNormal(ls.l, v, mainNormal)) return 0;
+    }
+    else
+    {
+        mainNormal = surface.getMainNormal(ls.l, v, lit);
+    }
 #if USE_OCEAN_MESH && MAX_BOUNCE > 0
     // If path continuation can sample voxel -> water -> sky, exclude that
     // interface from straight-line environment sampling to avoid counting it twice.
@@ -986,7 +1074,7 @@ float3 shadingDirect(HitResult hit, RayMarchingSurface surface, float3 v, inout 
         if (intersectBoundary(shadow, kWaterMask, absorbing).t > 0) return 0;
     }
 #endif
-    float visibility = calcLightVisibility(hit, ls.l, mainNormal, ls.distance, cone, shadowSg);
+    float visibility = calcLightVisibility(hit, ls.l, mainNormal, ls.distance, cone, shadowSg, lit);
 
     if (visibility <= 0) return 0;
     float3 response = evalVisibleSurface(surface, hit, ls.l, v, ls.h);
@@ -1074,11 +1162,19 @@ float4 shadingGlobal(HitResult hit, float3 v, inout UniformSampleGenerator sg, R
 #endif
         {
             material = loadGBuffer(hit.payload);
-            coverage = material.thresholdedCoverage(localDirection(hit,v), transmittanceThreshold, coverageBlend);
+#if STOCHASTIC_TRAVERSAL
+            if (orderedTraversal)
+#endif
+                coverage = material.thresholdedCoverage(localDirection(hit,v), transmittanceThreshold, coverageBlend);
         }
 
+#if STOCHASTIC_TRAVERSAL
+        // Fast hits are already accepted. Mesh hits have unit coverage.
+        bool passThrough = orderedTraversal && !acceptVoxel(hit, hit.placement.instanceID, coverage);
+#else
         float coverageSample;
         bool passThrough = sampleNullEvent(coverage, sg, coverageSample);
+#endif
 
         float3 l, h;
         RayCone nextCone = cone;
@@ -1235,7 +1331,7 @@ float3 lambertShading(HitResult hit, float3 v, inout UniformSampleGenerator sg, 
     return ambient + diffuse;
 }
 
-PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
+PsOut renderPixel(float2 texCoord)
 {
     PsOut psOut = {};
     uint2 pixel = uint2(texCoord * pixelCount);
@@ -1401,4 +1497,27 @@ PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
         psOut.color = float4(color, 1);
     }
     return psOut;
+}
+
+PsOut main(float2 texCoord: TEXCOORD, float4 pos: SV_POSITION)
+{
+#if STOCHASTIC_TRAVERSAL
+    UniformSampleGenerator coverageRng = UniformSampleGenerator(uint2(texCoord * pixelCount), frameIndex ^ 0x40000000u);
+    uint seed = coverageRng.next();
+    PsOut output = {};
+    // Rejections behind the nearest accepted hit make the count an upper
+    // bound. Only on possible overflow, replay the same keyed decisions in
+    // distance order to enforce the path-wide cap without drawing new samples.
+    [loop] for (uint attempt = 0; attempt < 2; ++attempt)
+    {
+        segmentSeed = seed;
+        rejectionBound = 0;
+        orderedTraversal = STOCHASTIC_TRAVERSAL == 2 || attempt != 0;
+        output = renderPixel(texCoord);
+        if (rejectionBound <= maxTransmission) break;
+    }
+    return output;
+#else
+    return renderPixel(texCoord);
+#endif
 }

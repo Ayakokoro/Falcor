@@ -20,6 +20,29 @@ python scripts/moana_comparison/water_reference.py --views forest frame90 overhe
 
 两个渲染器都假设相机在空气里，最多跟踪 8 次理想水面反射或折射。水下表面的直射阴影沿直线累计至首个出口或光源，未模拟折射焦散与水体散射。PBRT 对 RGB 透射率进行光谱重建，Falcor 逐通道计算，颜色可能略有差别。
 
+## 八叉树内随机接受
+
+在新开的 Mogwai 里加载 `open_water_d_stochastic.py`，或在已加载的实例场景中勾选 **Stochastic octree traversal**。原有脚本默认关闭。切换时会重置累积，无需重新烘焙。
+
+每个实例沿原射线段按 Coverage 决定是否接受当前体素。拒绝后沿用该实例的 LOD 和遍历栈继续前进。不同实例之间按世界空间距离取最近的接受命中，并保留三角形地形和水面的距离限制。若候选遍历的拒绝次数可能超过整条路径的穿透预算，就用同一组随机数按距离顺序重放该像素。
+
+启用后，**Ordered reference (same samples)** 可切到使用相同随机数的顺序遍历，便于用相同帧号核对结果。原版的随机序列不同，应比较收敛后的亮度和误差。控制台也可以使用以下命令。
+
+```python
+ray = m.activeGraph.get_pass("Ray")
+ray.set_properties({"stochasticTraversal": True, "stochasticTraversalReference": False})
+```
+
+适用范围为开启 Coverage 和椭球求交的实例场景正常着色。使用单网格文件、Debug 拾取、足迹输出、其他可视化模式、直行穿透俄罗斯轮盘或将 `maxTransmission` 设为 0 时，自动使用原路径。穿透上限默认为 128，范围为 0 到 1024。
+
+## 检查八叉树的深度和存储
+
+加载后，RayMarchingPass 面板显示整份清单的最大树深和节点缓冲区数量。控制台还会输出 `Octree traversal: maxDepth=10, stackSlots=10, buffers=1`。当前整岛的 80 个原型中，第一棵树深度为 7，最深的 9 棵树深度为 10。
+
+1024³ 网格从根节点（深度 0）到叶节点（深度 10）共 11 层。只有继续向下遍历时才保存父节点，最多使用槽 0 至 8。着色器按清单中最大树深预留 10 个槽。换成更深的网格会重新确定栈大小，烘焙的材质 LOD 数、相机和切换阈值都不影响这个上限。
+
+加载器将各原型的节点连续上传到一块 GPU 缓冲区，保留各自的坐标、子节点索引和 LOD。整岛共 25,621,924 个节点，节点缓冲区约占 293 MiB，材质、可见性和加速结构另计。节点合计超过 1 GiB 时自动改用每个原型独立的缓冲区。现有烘焙文件和启动脚本无需修改。
+
 ## MountainA 和 MountainB 实例化实验
 
 在新开的 Release Mogwai 中通过 File → Load Script 加载本目录中的脚本。全实例版可以在 Scene → Selected Camera 中切换 `Frame 90` 和 `M1 - Forest coast 1 to 1`。换清单时重新打开 Mogwai。

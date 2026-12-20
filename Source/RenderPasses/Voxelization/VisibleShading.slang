@@ -198,27 +198,36 @@ struct VisibleSurfaceBRDF
         return pdf;
     }
 
-    // Choose the dominant lobe that is both visible from v and light-facing.
-    // This normal also controls the shadow-ray origin bias.
-    float3 getMainNormal(float3 direction, float3 v)
+    // The direct response is zero unless the same lobe faces both v and the light.
+    // Keep the original score and tie order for the shadow-ray origin bias.
+    bool tryGetLitNormal(float3 direction, float3 v, out float3 best)
     {
-        float3 best = 0;
-        float maxWeight = 0;
+        best = 0;
+        float maxWeight = -1.0f;
         for (int i = 0; i < lobeCount; i++)
         {
-            float score = projectedWeight(i, v) * max(0.0f, dot(lobes[i].n, direction));
-            if (score > maxWeight)
+            float projected = projectedWeight(i, v);
+            float cosine = dot(lobes[i].n, direction);
+            float score = projected * cosine;
+            if (projected > 0.0f && cosine > 0.0f && score > maxWeight)
             {
                 best = lobes[i].n;
                 maxWeight = score;
             }
         }
-        if (maxWeight > 0.0f)
+        return maxWeight >= 0.0f;
+    }
+
+    float3 getMainNormal(float3 direction, float3 v, out bool lit)
+    {
+        float3 best;
+        lit = tryGetLitNormal(direction, v, best);
+        if (lit)
             return best;
 
         // No lobe is lit. Prefer one visible from the current view, then
         // retain the old direction-facing fallback for degenerate data.
-        maxWeight = 0;
+        float maxWeight = 0;
         for (int i = 0; i < lobeCount; i++)
         {
             float score = projectedWeight(i, v);
@@ -242,6 +251,12 @@ struct VisibleSurfaceBRDF
         if (dot(best, direction) < 0)
             best = -best;
         return best;
+    }
+
+    float3 getMainNormal(float3 direction, float3 v)
+    {
+        bool unused;
+        return getMainNormal(direction, v, unused);
     }
 #endif
 };

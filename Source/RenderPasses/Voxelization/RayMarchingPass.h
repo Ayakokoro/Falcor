@@ -31,7 +31,8 @@ public:
     virtual bool onMouseEvent(const MouseEvent& mouseEvent) override;
 
 private:
-    VoxelGridAsset loadGrid(const std::filesystem::path& binaryPath, RenderContext* context, ref<Buffer>& staging);
+    std::vector<uint32_t> readOctreeCounts(std::ifstream& f, size_t& offset, size_t fileSize);
+    void loadGrid(const std::filesystem::path& binaryPath, RenderContext* context, ref<Buffer>& staging, VoxelGridAsset& asset);
     void loadSelection(RenderContext* context);
     void readFileRange(std::ifstream& f, size_t& offset, size_t bytes, void* dst, size_t fileSize);
     bool useTransmissionRoulette() const { return mTransmissionRoulette && mTransmissionRouletteSurvival < 1.f; }
@@ -116,6 +117,8 @@ private:
     bool mProjectedAreasAvailable = false;
     std::vector<ref<Buffer>> mProjectedAreaBuffers;
     uint32_t mMaxTransmission = 128;
+    bool mStochasticTraversal = false;
+    bool mStochasticTraversalReference = false; // Same samples, ordered traversal for validation.
     bool mTransmissionRoulette = false;
     uint32_t mTransmissionRouletteStart = 5;
     float mTransmissionRouletteSurvival = 0.75f;

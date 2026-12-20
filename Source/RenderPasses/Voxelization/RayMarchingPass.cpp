@@ -14,6 +14,7 @@
 #include <fstream>
 #include <filesystem>
 #include <limits>
+#include <numeric>
 
 namespace
 {
@@ -223,6 +224,9 @@ Properties RayMarchingPass::getProperties() const
     props["forcedLOD"] = mForcedLOD;
     props["useSceneMeshes"] = mUseSceneMeshes;
     props["lambertDiffuse"] = mLambertDiffuse;
+    props["stochasticTraversal"] = mStochasticTraversal;
+    props["stochasticTraversalReference"] = mStochasticTraversalReference;
+    props["maxTransmission"] = mMaxTransmission;
     props["internalVisibilityMode"] = mInternalVisibilityMode;
     props["waterD"] = mWaterD;
     props["waterDistance"] = mWaterDistance;
@@ -240,6 +244,10 @@ void RayMarchingPass::setProperties(const Properties& props)
     FALCOR_CHECK(forcedLod >= -1, "forcedLOD must be -1 (automatic) or a nonnegative level.");
     const bool sceneMeshes = props.get("useSceneMeshes", mUseSceneMeshes);
     const bool lambert = props.get("lambertDiffuse", mLambertDiffuse);
+    const bool stochastic = props.get("stochasticTraversal", mStochasticTraversal);
+    const bool reference = props.get("stochasticTraversalReference", mStochasticTraversalReference);
+    const uint32_t maxTransmission = props.get("maxTransmission", mMaxTransmission);
+    FALCOR_CHECK(maxTransmission <= 1024u, "maxTransmission must be in [0, 1024].");
     const bool waterD = props.get("waterD", mWaterD);
     const float waterDistance = props.get("waterDistance", mWaterDistance);
     FALCOR_CHECK(std::isfinite(waterDistance) && waterDistance > 0.f, "waterDistance must be finite and positive.");
@@ -262,6 +270,11 @@ void RayMarchingPass::setProperties(const Properties& props)
     mWaterDistance = waterDistance;
     mOptionsChanged |= visibility != mInternalVisibilityMode;
     mInternalVisibilityMode = visibility;
+    mOptionsChanged |= stochastic != mStochasticTraversal || reference != mStochasticTraversalReference ||
+                       maxTransmission != mMaxTransmission;
+    mStochasticTraversal = stochastic;
+    mStochasticTraversalReference = reference;
+    mMaxTransmission = maxTransmission;
     mLambertDiffuse = lambert;
     mOutputVoxelFootprint = footprint;
     mRenderBackGround = showEnvironment;
@@ -279,7 +292,17 @@ RenderPassReflection RayMarchingPass::reflect(const CompileData& compileData)
     return reflector;
 }
 
-VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath, RenderContext* context, ref<Buffer>& staging)
+std::vector<uint32_t> RayMarchingPass::readOctreeCounts(std::ifstream& f, size_t& offset, size_t fileSize)
+{
+    uint32_t maxDepth = 0;
+    readFileRange(f, offset, sizeof(uint32_t), &maxDepth, fileSize);
+    FALCOR_CHECK(maxDepth <= 23, "Octree exceeds the ray traversal's maximum depth.");
+    std::vector<uint32_t> counts(maxDepth + 1);
+    readFileRange(f, offset, counts.size() * sizeof(uint32_t), counts.data(), fileSize);
+    return counts;
+}
+
+void RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath, RenderContext* context, ref<Buffer>& staging, VoxelGridAsset& asset)
 {
     GridData gd{};
 
@@ -293,13 +316,9 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
     // Read GridData header
     readFileRange(f, offset, sizeof(GridData), &gd, fileSize);
 
-    // Read octree header
-    uint32_t maxDepth = 0;
-    readFileRange(f, offset, sizeof(uint32_t), &maxDepth, fileSize);
-    FALCOR_CHECK(maxDepth <= 23, "Octree exceeds the ray traversal's maximum depth.");
-
-    std::vector<uint32_t> nodeCounts(maxDepth + 1);
-    readFileRange(f, offset, nodeCounts.size() * sizeof(uint32_t), nodeCounts.data(), fileSize);
+    auto nodeCounts = readOctreeCounts(f, offset, fileSize);
+    FALCOR_CHECK(!asset.octree || asset.nodeCounts == nodeCounts, "Octree changed while loading {}", binaryPath.string());
+    const auto maxDepth = uint32_t(nodeCounts.size() - 1);
 
     std::vector<uint32_t> levelStart(nodeCounts.size() + 1, 0);
     for (size_t i = 0; i < nodeCounts.size(); ++i)
@@ -368,21 +387,25 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
 
     // DeviceLocal initializers use frame-lifetime upload storage. Loading all
     // prototypes in one frame would keep a second copy of the entire island.
-    const auto upload = [&](uint32_t stride, uint32_t count, ResourceBindFlags flags, const void* data)
+    const auto upload = [&](uint32_t stride, uint32_t count, ResourceBindFlags flags, const void* data,
+                            ref<Buffer> buffer = nullptr, size_t destOffset = 0)
     {
         const size_t bytes = size_t(stride) * count;
+        if (!buffer) buffer = mpDevice->createStructuredBuffer(stride, count, flags);
         if (bytes < (1u << 20))
-            return mpDevice->createStructuredBuffer(stride, count, flags, MemoryType::DeviceLocal, data);
+        {
+            context->updateBuffer(buffer.get(), data, destOffset, bytes);
+            return buffer;
+        }
 
         constexpr size_t chunkSize = 64u << 20;
         if (!staging)
             staging = mpDevice->createBuffer(chunkSize, ResourceBindFlags::None, MemoryType::Upload);
-        auto buffer = mpDevice->createStructuredBuffer(stride, count, flags);
         for (size_t offset = 0; offset < bytes; offset += chunkSize)
         {
             const size_t size = std::min(chunkSize, bytes - offset);
             staging->setBlob(static_cast<const std::byte*>(data) + offset, 0, size);
-            context->copyBufferRegion(buffer.get(), offset, staging.get(), 0, size);
+            context->copyBufferRegion(buffer.get(), destOffset + offset, staging.get(), 0, size);
             context->submit(true); // Finish reading the staging buffer before reusing it.
         }
         return buffer;
@@ -390,9 +413,9 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
 
     // Fully clipped scenes still traverse an empty root and return the background.
     const OctreeNode emptyRoot{};
-    auto pOctreeBuffer = upload(
+    asset.octree = upload(
         sizeof(OctreeNode), std::max(1u, totalNodes), ResourceBindFlags::ShaderResource,
-        totalNodes ? octreeNodes.data() : &emptyRoot
+        totalNodes ? octreeNodes.data() : &emptyRoot, asset.octree, size_t(asset.nodeBase) * sizeof(OctreeNode)
     );
 
     ref<Buffer> leafBrickBuffer;
@@ -526,7 +549,6 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
                   << std::endl;
     }
 
-    VoxelGridAsset asset;
     asset.grid = gd;
     asset.formatVersion = metadata.version;
     asset.lodMode = std::move(metadata.lodMode);
@@ -540,11 +562,9 @@ VoxelGridAsset RayMarchingPass::loadGrid(const std::filesystem::path& binaryPath
     asset.ellipsoids = std::move(pBuffers);
     asset.masks = std::move(maskBuffers);
     asset.splitEnds = std::move(splits);
-    asset.octree = std::move(pOctreeBuffer);
     asset.bricks = std::move(leafBrickBuffer);
     asset.firstBrickNode = asset.bricks ? levelStart[maxDepth - 2] : UINT32_MAX;
     asset.nodeCounts = std::move(nodeCounts);
-    return asset;
 }
 
 void RayMarchingPass::loadSelection(RenderContext* context)
@@ -561,17 +581,46 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     std::unique_ptr<OceanMesh> ocean;
     if (!manifest.oceanDirectory.empty())
         ocean = std::make_unique<OceanMesh>(mpDevice, context, manifest.oceanDirectory, manifest.coastSurfaces, mWaterD);
-    std::vector<VoxelGridAsset> assets;
+    std::vector<VoxelGridAsset> assets(manifest.prototypes.size());
+    if (assets.size() > 1)
+    {
+        // Size the pool from the small binary headers. Upload directly into it
+        // so the GPU never holds a second copy of all the prototype trees.
+        constexpr size_t capacity = kRayMarchingBufferByteLimit / sizeof(OctreeNode);
+        uint64_t total = 0;
+        for (size_t i = 0; i < assets.size(); ++i)
+        {
+            const auto& file = manifest.prototypes[i].file;
+            std::ifstream f(file, std::ios::binary);
+            FALCOR_CHECK(f, "Cannot open voxel file: {}", file.string());
+            size_t offset = sizeof(GridData);
+            auto& asset = assets[i];
+            asset.nodeCounts = readOctreeCounts(f, offset, std::filesystem::file_size(file));
+            asset.nodeBase = uint32_t(total);
+            total += std::max<uint64_t>(1, std::accumulate(asset.nodeCounts.begin(), asset.nodeCounts.end(), uint64_t(0)));
+            if (total > capacity) break;
+        }
+        if (total <= capacity)
+        {
+            auto pool = mpDevice->createStructuredBuffer(sizeof(OctreeNode), uint32_t(total), ResourceBindFlags::ShaderResource);
+            for (auto& asset : assets) asset.octree = pool;
+        }
+        else
+        {
+            // Large scenes retain one separately bound buffer per prototype.
+            for (auto& asset : assets) asset.nodeBase = 0;
+        }
+    }
     ref<Buffer> staging;
-    for (const auto& prototype : manifest.prototypes)
-        assets.push_back(loadGrid(prototype.file, context, staging));
+    for (size_t i = 0; i < assets.size(); ++i)
+        loadGrid(manifest.prototypes[i].file, context, staging, assets[i]);
     auto instances = instanced ? std::make_unique<VoxelInstanceScene>(mpDevice, context, assets, manifest) : nullptr;
     if (!instanced) context->submit(true);
 
     // Upload and validate the entire selection before replacing any resident resources.
     std::vector<ref<Buffer>> materials, lobes, ellipsoids, masks, projectedAreas;
     std::vector<uint32_t> splitEnds;
-    uint32_t maxLod = 0;
+    uint32_t maxLod = 0, maxDepth = 0;
     bool anyMasks = false;
     bool allProjectedAreas = true;
     for (const auto& asset : assets)
@@ -587,6 +636,7 @@ void RayMarchingPass::loadSelection(RenderContext* context)
         allProjectedAreas &= asset.hasProjectedAreas;
         anyMasks |= asset.hasMasks;
         maxLod = std::max(maxLod, asset.availableLODs);
+        maxDepth = std::max(maxDepth, uint32_t(asset.nodeCounts.size() - 1));
     }
     FALCOR_CHECK(allProjectedAreas || mInternalVisibilityMode != 3 || !mGBuffers.empty(),
         "Projected area ratio requires a .vpa for every grid. Bake with --projected-area-visibility.");
@@ -600,7 +650,7 @@ void RayMarchingPass::loadSelection(RenderContext* context)
     mLeafBrickBuffer = first.bricks;
     mFirstBrickNode = first.firstBrickNode;
     mOctreeNodeCounts = first.nodeCounts;
-    mOctreeMaxDepth = uint32_t(first.nodeCounts.size() - 1);
+    mOctreeMaxDepth = maxDepth;
     mAvailableLODLevels = maxLod;
     mVisibilityMasksAvailable = anyMasks;
     mHasVoxelMetadata = true;
@@ -621,6 +671,8 @@ void RayMarchingPass::loadSelection(RenderContext* context)
                                 : (anyMasks ? "Visible material + paired masks" : "Visible material");
     if (allProjectedAreas) mExtensionStatus += " + projected areas";
     std::cout << mExtensionStatus << std::endl;
+    std::cout << "Octree traversal: maxDepth=" << mOctreeMaxDepth << ", stackSlots=" << std::max(1u, mOctreeMaxDepth)
+              << ", buffers=" << (mpVoxelInstances ? mpVoxelInstances->octrees.size() : 1) << std::endl;
     if (mpOcean)
         std::cout << "Ocean mesh: " << mpOcean->triangleCount << " triangles, eta=" << (mWaterD ? MoanaWater::kIor : mOceanIor)
                   << (mWaterD ? ", Water D" : "") << std::endl;
@@ -748,6 +800,7 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             if (!canTraceMeshes) desc.addTypeConformances(mpScene->getTypeConformances());
             DefineList defines = mpScene->getSceneDefines();
             defines.add(kBufferCountDefine, std::to_string(mBufferCount));
+            defines.add("MAX_OCTREE_DEPTH", std::to_string(std::max(1u, mOctreeMaxDepth)));
             const bool bricks = mpVoxelInstances ? mpVoxelInstances->hasBricks : bool(mLeafBrickBuffer);
             defines.add("USE_LEAF_BRICKS", bricks ? "1" : "0");
             defines.add("USE_SCENE_MESH", traceMeshes ? "1" : "0");
@@ -756,13 +809,19 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             if (mpVoxelInstances)
             {
                 defines.add("VOXEL_INSTANCED_SCENE", "1");
-                defines.add("VOXEL_PROTOTYPE_COUNT", std::to_string(mpVoxelInstances->octrees.size()));
+                defines.add("VOXEL_PROTOTYPE_COUNT", std::to_string(mpVoxelInstances->prototypeCount));
+                defines.add("SHARED_OCTREE_BUFFER", mpVoxelInstances->hasSharedOctree() ? "1" : "0");
             }
             defines.add("USE_TRANSMISSION_ROULETTE", useTransmissionRoulette() ? "1" : "0");
             mpFullScreenPass = FullScreenPass::create(mpDevice, desc, defines);
         }
         if (mDebug) pRenderContext->clearUAV(mSelectedVoxel->getUAV().get(), uint4(0));
 
+        // Picking and diagnostics need geometric first hits. Roulette needs ordered null events.
+        const bool stochastic = mStochasticTraversal && mpVoxelInstances && mCheckCoverage && mCheckEllipsoid &&
+            !mDebug && !mOutputVoxelFootprint && mDrawMode == static_cast<uint32_t>(ABSDFDrawMode::Default) &&
+            mMaxTransmission > 0 && !useTransmissionRoulette();
+        mpFullScreenPass->addDefine("STOCHASTIC_TRAVERSAL", stochastic ? (mStochasticTraversalReference ? "2" : "1") : "0");
         mpFullScreenPass->addDefine("CHECK_ELLIPSOID", mCheckEllipsoid ? "1" : "0");
         mpFullScreenPass->addDefine("USE_SCENE_MESH", traceMeshes ? "1" : "0");
         mpFullScreenPass->addDefine("CHECK_VISIBILITY", mCheckVisibility ? "1" : "0");
@@ -1010,7 +1069,10 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
     if (mGBuffers.empty()) widget.text("Select a voxel file and press Read to load it.");
 
     if (mpVoxelInstances)
-        widget.text(fmt::format("Instance scene: {} prototypes, {} placements", mpVoxelInstances->octrees.size(), mpVoxelInstances->instanceCount));
+    {
+        widget.text(fmt::format("Instance scene: {} prototypes, {} placements", mpVoxelInstances->prototypeCount, mpVoxelInstances->instanceCount));
+        widget.text(fmt::format("Octree max depth: {} ({} buffers)", mOctreeMaxDepth, mpVoxelInstances->octrees.size()));
+    }
     else
     {
         widget.text("Voxel Size: " + ToString(gridData.voxelSize));
@@ -1060,6 +1122,17 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         Gui::DropdownList modes = {{1, "Bitmask"}, {2, "Off"}};
         if (mProjectedAreasAvailable) modes.push_back({3, "Projected area ratio"});
         if (widget.dropdown("Internal visibility", modes, mInternalVisibilityMode)) mOptionsChanged = true;
+        if (mpVoxelInstances)
+        {
+            mOptionsChanged |= widget.checkbox("Stochastic octree traversal", mStochasticTraversal);
+            widget.tooltip("Test coverage inside each instance octree. Requires default shading, coverage, ellipsoids, "
+                           "a positive transmission limit, and no picking, footprint output or transmission roulette.");
+            if (mStochasticTraversal)
+            {
+                mOptionsChanged |= widget.checkbox("Ordered reference (same samples)", mStochasticTraversalReference);
+                widget.tooltip("Validate the fast traversal by processing the same random decisions in distance order.");
+            }
+        }
         std::string maxTransmissionText = std::to_string(mMaxTransmission);
         if (widget.textbox("Max null transmissions", maxTransmissionText))
         {

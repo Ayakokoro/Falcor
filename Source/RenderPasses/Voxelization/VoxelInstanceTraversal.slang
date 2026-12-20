@@ -28,6 +28,12 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
 {
     HitResult best = {};
     coverage = 0.0f;
+#if STOCHASTIC_TRAVERSAL
+    // Null events stay on the same segment. Water and scattered rays need
+    // fresh decisions even if their reflection counters are identical.
+    if (mode == OctreeQuery::FirstHit && !cursor.hit)
+        segmentSeed = jenkinsHash(segmentSeed + 1u);
+#endif
     RayDesc desc;
     desc.Origin = ray.origin;
     desc.Direction = ray.direction;
@@ -128,17 +134,17 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
         LocalGridQuery job = {};
         job.instanceID = id;
         job.prototypeID = assetID;
+        job.firstBuffer = inst.metadata.y;
+        job.firstSplitSize = inst.metadata.z;
+        job.nodeBase = inst.metadata.w;
         job.anchorCell = start;
         job.cellsPerWorldUnit = rate;
         job.cursorT = cursor.hit ? cursor.placement.t : -1.0f;
         job.cursorInstance = cursor.placement.instanceID;
         job.cursorPayload = cursor.payload;
-        float radialRate = instanceRadialRate(inst, ray.direction, pitch);
-        RayCone localCone = { cone.tanHalfAngle * radialRate / rate,
-                              (ray.radius + entryT*cone.tanHalfAngle) * radialRate };
-        // Camera and specular ocean segments have no originating voxel.
-        if (ray.sourceSize == 0)
-            localCone = primaryLodCone(localCone);
+#if STOCHASTIC_TRAVERSAL
+        job.view = normalize(inst.toLocal(-ray.direction, 0));
+#endif
         float localCoverage;
         float threshold = mode == OctreeQuery::Shadow ? saturate((shadowSample-coverage)/max(1.0f-coverage,1e-30f)) : 0.0f;
         // -1 is the single-tree unlimited-distance convention.
@@ -148,8 +154,21 @@ HitResult traceInstanceScene(InstanceRay ray, float limit, HitResult cursor, Ray
             localLod = 0;
         else if (ray.inheritedWidth > 0)
             localLod = clamp(int(round(log2(rate*ray.inheritedWidth))),0,int(asset.resources.y));
+        // Fixed and inherited LODs need no transverse footprint calculation.
+        RayCone localCone = {};
+        if (localLod < 0 && forcedLOD < 0)
+        {
+            float radialRate = instanceRadialRate(inst, ray.direction, pitch);
+            localCone.tanHalfAngle = cone.tanHalfAngle * radialRate / rate;
+            localCone.bias = (ray.radius + entryT*cone.tanHalfAngle) * radialRate;
+            // Camera and specular ocean segments have no originating voxel.
+            if (ray.sourceSize == 0) localCone = primaryLodCone(localCone);
+        }
         HitResult hit = traceOctree(job, from,direction,localLimit,source ? ray.sourceSize : 0,localCone,0,localLod,
                                     mode,localCoverage,threshold,0,ray.sourceMin,cursor.hit);
+#if STOCHASTIC_TRAVERSAL
+        if (mode == OctreeQuery::FirstHit && rejectionBound > maxTransmission) return (HitResult)0;
+#endif
         if (mode != OctreeQuery::FirstHit)
             coverage += (1.0f-coverage) * localCoverage;
         if (hit.hit)
@@ -242,13 +261,20 @@ HitResult traceNextSurface(HitResult hit, float3 direction, RayCone cone, bool s
     return traceInstanceScene(ray,-1.0f,straightThrough ? hit : (HitResult)0,cone,-1,OctreeQuery::FirstHit,0,unused,submerged);
 }
 
-float calcLightVisibility(HitResult hit,float3 direction,float3 normal,float distance,RayCone cone,inout UniformSampleGenerator sg)
+float calcLightVisibility(HitResult hit, float3 direction, float3 normal, float distance, RayCone cone,
+                          inout UniformSampleGenerator sg, bool lit = true)
 {
     float3 biasW = normal*shadowBias;
     InstanceRay ray = outgoingInstanceRay(hit,direction,biasW,cone.bias);
 #if USE_COAST_MESH
     if (hit.placement.instanceID == kCoastInstance)
-        biasW = ray.origin - coastPoint(hit.placement.ocean, -hit.placement.segment.direction).p;
+    {
+        CoastPoint pt = coastPoint(hit.placement.ocean, -hit.placement.segment.direction);
+        biasW = ray.origin - pt.p;
+        // Mirror the coast evaluator. Smooth normals can face below the geometric horizon.
+        if (drawMode == ABSDFDrawMode::Default)
+            lit = dot(pt.ng, direction) > 0.f && dot(pt.ns, direction) > 0.f;
+    }
 #elif USE_SCENE_MESH
     if (hit.placement.instanceID == kSceneMeshInstance)
         biasW = ray.origin - gScene.getVertexData(hit.placement.mesh.triangle).posW;
@@ -265,6 +291,9 @@ float calcLightVisibility(HitResult hit,float3 direction,float3 normal,float dis
 #if CHECK_COVERAGE
     sample = sampleNext1D(sg);
 #endif
+    // Reject only after the finite-light checks and the original coverage draw.
+    // Later bounces must see the same shadow samples.
+    if (!lit) return 0.f;
     // Mesh hits have nodeSize == 0. Use cone-based LOD for those shadow rays.
     int lod = hit.nodeSize > 0 ? (int)firstbithigh(hit.nodeSize) : -1;
     HitResult blocker = traceInstanceScene(ray,limit,(HitResult)0,cone,lod,

@@ -9,6 +9,7 @@ struct VoxelGridAsset
     std::vector<ref<Buffer>> materials, lobes, ellipsoids, masks, projectedAreas;
     std::vector<uint32_t> splitEnds, nodeCounts;
     ref<Buffer> octree, bricks;
+    uint32_t nodeBase = 0; // First node in the shared buffer. Child indices stay local.
     uint32_t firstBrickNode = UINT32_MAX;
     uint32_t availableLODs = 0, formatVersion = 0;
     bool hasMasks = false;
@@ -46,8 +47,9 @@ struct VoxelInstanceScene
     std::vector<ref<RtAccelerationStructure>> bottomLevels;
     ref<RtAccelerationStructure> topLevel;
     ref<Buffer> prototypeBuffer, instanceBuffer;
-    uint32_t instanceCount = 0;
+    uint32_t prototypeCount = 0, instanceCount = 0;
     bool hasBricks = false;
+    bool hasSharedOctree() const { return octrees.size() == 1; }
 
     VoxelInstanceScene(ref<Device> device, RenderContext* context, const std::vector<VoxelGridAsset>& assets,
                        const VoxelSceneManifest& manifest);

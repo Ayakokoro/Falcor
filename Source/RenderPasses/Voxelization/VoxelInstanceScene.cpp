@@ -153,9 +153,11 @@ VoxelInstanceScene::VoxelInstanceScene(ref<Device> device, RenderContext* contex
     FALCOR_CHECK(device->isFeatureSupported(Device::SupportedFeatures::RaytracingTier1_1),
                  "Voxel instances require inline ray queries (ray tracing tier 1.1).");
     std::vector<GpuPrototype> prototypes;
+    std::vector<uint4> metadata;
     std::vector<RtAABB> bounds;
-    uint32_t payloadBase = 0;
+    uint32_t payloadBase = 0, firstBuffer = 0;
     FALCOR_CHECK(assets.size() == manifest.prototypes.size(), "Voxel asset count does not match the scene manifest.");
+    prototypeCount = uint32_t(assets.size());
     for (size_t i = 0; i < assets.size(); ++i)
     {
         const auto& asset = assets[i];
@@ -172,9 +174,12 @@ VoxelInstanceScene::VoxelInstanceScene(ref<Device> device, RenderContext* contex
         const uint32_t maxLod = std::min(asset.availableLODs, manifest.prototypes[i].maxLODLevel);
         prototypes.push_back({float4(g.gridMin, g.voxelSize.x), uint4(g.voxelCount, uint32_t(asset.nodeCounts.size() - 1)),
                               uint4(payloadBase, maxLod, asset.hasMasks ? 1u : 0u, asset.firstBrickNode)});
+        // Reuse the unused instance lanes for the first payload split and local tree base.
+        metadata.emplace_back(uint32_t(i), firstBuffer, asset.splitEnds.front(), asset.nodeBase);
+        firstBuffer += uint32_t(asset.splitEnds.size());
         payloadBase += asset.splitEnds.back();
         bounds.push_back(box);
-        octrees.push_back(asset.octree);
+        if (asset.nodeBase == 0) octrees.push_back(asset.octree);
         bricks.push_back(asset.bricks);
         hasBricks |= bool(asset.bricks);
     }
@@ -221,7 +226,7 @@ VoxelInstanceScene::VoxelInstanceScene(ref<Device> device, RenderContext* contex
             instance.worldFromLocal[row] = placement.worldFromLocal[row];
             instance.localFromWorld[row] = placement.localFromWorld[row];
         }
-        instance.metadata.x = placement.prototype;
+        instance.metadata = metadata[placement.prototype];
         gpuInstances.push_back(instance);
     }
     instanceCount = uint32_t(descriptions.size());
@@ -245,8 +250,7 @@ void VoxelInstanceScene::bind(const ShaderVar& root) const
     root["voxelPrototypes"] = prototypeBuffer;
     root["voxelInstances"] = instanceBuffer;
     for (size_t i = 0; i < octrees.size(); ++i)
-    {
         root["prototypeOctrees"][i] = octrees[i];
-        if (hasBricks) root["prototypeBricks"][i] = bricks[i];
-    }
+    if (hasBricks)
+        for (size_t i = 0; i < bricks.size(); ++i) root["prototypeBricks"][i] = bricks[i];
 }

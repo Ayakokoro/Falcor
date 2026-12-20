@@ -41,7 +41,7 @@ struct VoxelInstance
 {
     float4 worldFromLocal[3];
     float4 localFromWorld[3];
-    uint4 metadata; // x is the prototype index
+    uint4 metadata; // prototype, first payload buffer, first split size, octree node base
 
     float3 toLocal(float3 v, float w)
     {
@@ -90,17 +90,27 @@ struct LocalGridQuery
 {
     uint instanceID;
     uint prototypeID;
+    uint firstBuffer;
+    uint firstSplitSize;
+    uint nodeBase;
     float3 anchorCell;
     float cellsPerWorldUnit;
     float cursorT;
     uint cursorInstance;
     VoxelPayloadAddress cursorPayload;
+#if STOCHASTIC_TRAVERSAL
+    float3 view; // Match the local-space coverage direction used by shading.
+#endif
 };
 
 StructuredBuffer<VoxelInstance> voxelInstances;
 StructuredBuffer<VoxelPrototype> voxelPrototypes;
 RaytracingAccelerationStructure voxelSceneAS;
+#if SHARED_OCTREE_BUFFER
+StructuredBuffer<OctreeNode> prototypeOctrees[1];
+#else
 StructuredBuffer<OctreeNode> prototypeOctrees[VOXEL_PROTOTYPE_COUNT];
+#endif
 #if USE_LEAF_BRICKS
 StructuredBuffer<uint3> prototypeBricks[VOXEL_PROTOTYPE_COUNT];
 #endif
