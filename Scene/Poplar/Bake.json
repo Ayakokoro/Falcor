@@ -1,0 +1,425 @@
+{
+  "macro-32": {
+    "file": "macro-32.gpis",
+    "shape": [
+      33,
+      33,
+      33
+    ],
+    "spacing": 0.03125,
+    "band": 4.0,
+    "supported_nodes": 35937,
+    "active": 35937,
+    "nodes": 35937,
+    "fraction": 1.0,
+    "min_lengths": [
+      0.004293226977270462,
+      0.004293226977270462
+    ],
+    "max_length": 0.14602683397891425,
+    "sigma_range": [
+      0.0020000000949949026,
+      0.0020000000949949026
+    ],
+    "bytes": 987564,
+    "gpu_parameter_bytes": 4902012,
+    "dense_parameter_bytes": 4887432,
+    "lengths_ct_xyz": [
+      4.2975244362634815,
+      5.070883260614095,
+      36.47023893059499
+    ],
+    "training_lags": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "weighted_local_fit_rms": [
+      0.06587615149143354,
+      0.06514347656462617,
+      0.036988672064797896
+    ],
+    "fraction_at_bounds": 0.35387854671601227,
+    "long_share": 0.0,
+    "length_ratio": 1.0
+  },
+  "single-32": {
+    "file": "single-32.gpis",
+    "shape": [
+      33,
+      33,
+      33
+    ],
+    "spacing": 0.03125,
+    "band": 4.0,
+    "supported_nodes": 35937,
+    "active": 35937,
+    "nodes": 35937,
+    "fraction": 1.0,
+    "min_lengths": [
+      0.004938475551497348,
+      0.004938475551497348
+    ],
+    "max_length": 0.16168043207712504,
+    "sigma_range": [
+      0.0020000000949949026,
+      0.0020000000949949026
+    ],
+    "bytes": 974866,
+    "gpu_parameter_bytes": 4902012,
+    "dense_parameter_bytes": 4887432,
+    "lengths_ct_xyz": [
+      4.9434189612878106,
+      5.833009406408823,
+      40.37972738210195
+    ],
+    "training_lags": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "weighted_local_fit_rms": [
+      0.06242144178094509,
+      0.060939178485732846,
+      0.037619718561952745
+    ],
+    "fraction_at_bounds": 0.34236766192689055,
+    "long_share": 0.0,
+    "length_ratio": 1.0
+  },
+  "dual-32": {
+    "file": "dual-32.gpis",
+    "shape": [
+      33,
+      33,
+      33
+    ],
+    "spacing": 0.03125,
+    "band": 4.0,
+    "supported_nodes": 35937,
+    "active": 35937,
+    "nodes": 35937,
+    "fraction": 1.0,
+    "min_lengths": [
+      0.0023009496267266,
+      0.0368151940276256
+    ],
+    "max_length": 1.6359346681429212,
+    "sigma_range": [
+      0.0020000000949949026,
+      0.0020000000949949026
+    ],
+    "bytes": 1053976,
+    "gpu_parameter_bytes": 4902012,
+    "dense_parameter_bytes": 4887432,
+    "lengths_ct_xyz": [
+      2.3032528336859306,
+      2.717733526014531,
+      25.53594296093891
+    ],
+    "training_lags": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "weighted_local_fit_rms": [
+      0.07613718188243665,
+      0.0747728528310477,
+      0.03444701751348576
+    ],
+    "fraction_at_bounds": 0.2659561640277894,
+    "long_share": 0.5,
+    "length_ratio": 16.0
+  },
+  "macro-16": {
+    "file": "macro-16.gpis",
+    "shape": [
+      17,
+      17,
+      17
+    ],
+    "spacing": 0.0625,
+    "band": 4.0,
+    "supported_nodes": 4913,
+    "active": 4913,
+    "nodes": 4913,
+    "fraction": 1.0,
+    "min_lengths": [
+      0.004293226977270462,
+      0.004293226977270462
+    ],
+    "max_length": 0.14602683397891425,
+    "sigma_range": [
+      0.0020000000949949026,
+      0.0020000000949949026
+    ],
+    "bytes": 162068,
+    "gpu_parameter_bytes": 670668,
+    "dense_parameter_bytes": 668168,
+    "lengths_ct_xyz": [
+      4.2975244362634815,
+      5.070883260614095,
+      36.47023893059499
+    ],
+    "training_lags": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "weighted_local_fit_rms": [
+      0.05800307039222973,
+      0.05150100365727892,
+      0.020563913643149516
+    ],
+    "fraction_at_bounds": 0.22844154963023272,
+    "long_share": 0.0,
+    "length_ratio": 1.0
+  },
+  "single-16": {
+    "file": "single-16.gpis",
+    "shape": [
+      17,
+      17,
+      17
+    ],
+    "spacing": 0.0625,
+    "band": 4.0,
+    "supported_nodes": 4913,
+    "active": 4913,
+    "nodes": 4913,
+    "fraction": 1.0,
+    "min_lengths": [
+      0.004938475551497348,
+      0.004938475551497348
+    ],
+    "max_length": 0.16168043207712504,
+    "sigma_range": [
+      0.0020000000949949026,
+      0.0020000000949949026
+    ],
+    "bytes": 160660,
+    "gpu_parameter_bytes": 670668,
+    "dense_parameter_bytes": 668168,
+    "lengths_ct_xyz": [
+      4.9434189612878106,
+      5.833009406408823,
+      40.37972738210195
+    ],
+    "training_lags": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "weighted_local_fit_rms": [
+      0.05779937202128074,
+      0.04952784763740626,
+      0.021758840598513924
+    ],
+    "fraction_at_bounds": 0.2093764841576769,
+    "long_share": 0.0,
+    "length_ratio": 1.0
+  },
+  "dual-16": {
+    "file": "dual-16.gpis",
+    "shape": [
+      17,
+      17,
+      17
+    ],
+    "spacing": 0.0625,
+    "band": 4.0,
+    "supported_nodes": 4913,
+    "active": 4913,
+    "nodes": 4913,
+    "fraction": 1.0,
+    "min_lengths": [
+      0.0023009496267266,
+      0.0368151940276256
+    ],
+    "max_length": 1.6359346681429212,
+    "sigma_range": [
+      0.0020000000949949026,
+      0.0020000000949949026
+    ],
+    "bytes": 168014,
+    "gpu_parameter_bytes": 670668,
+    "dense_parameter_bytes": 668168,
+    "lengths_ct_xyz": [
+      2.3032528336859306,
+      2.717733526014531,
+      25.53594296093891
+    ],
+    "training_lags": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "weighted_local_fit_rms": [
+      0.07176771960221774,
+      0.06954276846840761,
+      0.01940145750128015
+    ],
+    "fraction_at_bounds": 0.17253545016622565,
+    "long_share": 0.5,
+    "length_ratio": 16.0
+  },
+  "macro-8": {
+    "file": "macro-8.gpis",
+    "shape": [
+      9,
+      9,
+      9
+    ],
+    "spacing": 0.125,
+    "band": 4.0,
+    "supported_nodes": 729,
+    "active": 729,
+    "nodes": 729,
+    "fraction": 1.0,
+    "min_lengths": [
+      0.004293226977270462,
+      0.004293226977270462
+    ],
+    "max_length": 0.1300951200731657,
+    "sigma_range": [
+      0.0020000000949949026,
+      0.0020000000949949026
+    ],
+    "bytes": 29568,
+    "gpu_parameter_bytes": 99684,
+    "dense_parameter_bytes": 99144,
+    "lengths_ct_xyz": [
+      4.2975244362634815,
+      5.070883260614095,
+      36.47023893059499
+    ],
+    "training_lags": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "weighted_local_fit_rms": [
+      0.0587818526072174,
+      0.04679301729540095,
+      0.01797451797517697
+    ],
+    "fraction_at_bounds": 0.0877914951989026,
+    "long_share": 0.0,
+    "length_ratio": 1.0
+  },
+  "single-8": {
+    "file": "single-8.gpis",
+    "shape": [
+      9,
+      9,
+      9
+    ],
+    "spacing": 0.125,
+    "band": 4.0,
+    "supported_nodes": 729,
+    "active": 729,
+    "nodes": 729,
+    "fraction": 1.0,
+    "min_lengths": [
+      0.004938475551497348,
+      0.004938475551497348
+    ],
+    "max_length": 0.13994032338614798,
+    "sigma_range": [
+      0.0020000000949949026,
+      0.0020000000949949026
+    ],
+    "bytes": 28966,
+    "gpu_parameter_bytes": 99684,
+    "dense_parameter_bytes": 99144,
+    "lengths_ct_xyz": [
+      4.9434189612878106,
+      5.833009406408823,
+      40.37972738210195
+    ],
+    "training_lags": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "weighted_local_fit_rms": [
+      0.06033777569771114,
+      0.047394804035731944,
+      0.021614706846938416
+    ],
+    "fraction_at_bounds": 0.0722450845907636,
+    "long_share": 0.0,
+    "length_ratio": 1.0
+  },
+  "dual-8": {
+    "file": "dual-8.gpis",
+    "shape": [
+      9,
+      9,
+      9
+    ],
+    "spacing": 0.125,
+    "band": 4.0,
+    "supported_nodes": 729,
+    "active": 729,
+    "nodes": 729,
+    "fraction": 1.0,
+    "min_lengths": [
+      0.0023009496267266,
+      0.0368151940276256
+    ],
+    "max_length": 1.5001586770647926,
+    "sigma_range": [
+      0.0020000000949949026,
+      0.0020000000949949026
+    ],
+    "bytes": 29634,
+    "gpu_parameter_bytes": 99684,
+    "dense_parameter_bytes": 99144,
+    "lengths_ct_xyz": [
+      2.3032528336859306,
+      2.717733526014531,
+      25.53594296093891
+    ],
+    "training_lags": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "weighted_local_fit_rms": [
+      0.06668271102516476,
+      0.06141830828952943,
+      0.015772273233835676
+    ],
+    "fraction_at_bounds": 0.05029721079103795,
+    "long_share": 0.5,
+    "length_ratio": 16.0
+  }
+}

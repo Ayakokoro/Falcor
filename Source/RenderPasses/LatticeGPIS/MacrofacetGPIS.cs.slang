@@ -43,7 +43,7 @@ struct Params
     float3 gGroundAlbedo;
     float gGroundHalfExtent;
     uint gSdfPrimaryAlbedo, gUseRussianRoulette, gRussianRouletteStartBounce;
-    uint gMaxBounces, gSdfDirectOnly, gPhase, gSdfPrimaryDistance, gVdbStepsPerCell;
+    uint gMaxBounces, gSdfDirectOnly, gPhase, gSdfPrimaryDistance, gVdbStepsPerCell, gSdfPrimaryNormals;
     float3 gSdfFixedAlbedo;
     uint gSdfFrostbiteDiffuse;
     float2 gSdfFixedRM;
@@ -109,6 +109,9 @@ float3 visibleNormal(float3 m, float3 v, inout uint state)
 
 struct Collision
 {
+#ifdef GPIS_JOINT_CLIP
+    float3 entryNormal;
+#endif
 #ifdef GPIS_JOINT
     float3 angleGrad, sigmaGrad;
     float2 lengths;
@@ -128,6 +131,9 @@ struct Collision
 // projected gradient, then draw each conditional transverse pair once.
 float3 sampleJointNormal(inout Collision hit, float3 v, inout uint state)
 {
+#ifdef GPIS_JOINT_CLIP
+    if (any(hit.entryNormal != 0.f)) return hit.entryNormal;
+#endif
     int3 cell = clamp(int3(floor(hit.material.indexPoint)), 0, int3(gJointShape) - 2);
     JointGeometry p = jointInterpolate(cell, saturate(hit.material.indexPoint - float3(cell)));
     float sn, cs;
@@ -420,9 +426,9 @@ void main(uint3 tid : SV_DispatchThreadID)
         {
             float2 rm = float2(.5f, 0.f);
 #ifdef GPIS_WEAVE
-            float3 weaveNormal = sampleWeaveNormal(hit, v, state);
+            float3 materialNormal = sampleWeaveNormal(hit, v, state);
 #elif defined(GPIS_JOINT)
-            float3 jointNormal = sampleJointNormal(hit, v, state);
+            float3 materialNormal = sampleJointNormal(hit, v, state);
 #endif
             float3 albedo = sdfHitAlbedo(hit.material,GPIS_TABULATED != 0,state,rm);
             // Override the surface only, preserving the same free flight and ground.
@@ -433,6 +439,18 @@ void main(uint3 tid : SV_DispatchThreadID)
 #endif
             if (CB.gSdfPrimaryAlbedo != 0u)
             {
+                // Keep the exact visible normal sampled for coupled materials,
+                // including when a fixed albedo overrides the material color.
+                if (CB.gSdfPrimaryNormals != 0u)
+                {
+#if !defined(GPIS_WEAVE) && !defined(GPIS_JOINT)
+                    float3 materialNormal = sampleVisibleNormal(hit, v, state);
+#endif
+                    float n2 = dot(materialNormal, materialNormal);
+                    float3 n = n2 > 0.f ? materialNormal * rsqrt(n2) : v;
+                    gOutput[pixel] = float4(dot(n, direction) > 0.f ? -n : n, hit.distance);
+                    return;
+                }
                 gOutput[pixel] = float4(albedo, CB.gSdfPrimaryDistance != 0u ? hit.distance : 1.f);
                 return;
             }
@@ -470,10 +488,8 @@ void main(uint3 tid : SV_DispatchThreadID)
             else if (CB.gPhase == 2u)
             {
                 // The same visible normal is used for the direct light and continuation.
-#ifdef GPIS_WEAVE
-                float3 n = weaveNormal;
-#elif defined(GPIS_JOINT)
-                float3 n = jointNormal;
+#if defined(GPIS_WEAVE) || defined(GPIS_JOINT)
+                float3 n = materialNormal;
 #else
                 float3 n = sampleVisibleNormal(hit,v,state);
 #endif

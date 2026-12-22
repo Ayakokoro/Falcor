@@ -21,6 +21,19 @@ static const uint kJointInside = 0xfffffffeu;
 // Suffixes of the normalized field (mu/sigma) with tighter fixed delta bounds.
 static const float3 kJointCuts = float3(-8.f, -3.f, 2.f);
 
+#ifdef GPIS_JOINT_CLIP
+// Normal of the entry face of a specimen cut from a larger random field.
+float3 jointEntryNormal(float3 p, float3 direction)
+{
+    float3 d = abs(select(direction > 0.f, p, float3(gJointShape - 1u) - p));
+    d = select(direction == 0.f, float3(1.e30f), d);
+    uint axis = d.x <= min(d.y, d.z) ? 0u : (d.y <= d.z ? 1u : 2u);
+    float3 n = 0.f;
+    n[axis] = direction[axis] < 0.f ? 1.f : -1.f;
+    return n;
+}
+#endif
+
 uint jointNodeId(int3 node)
 {
     uint3 p = uint3(node);

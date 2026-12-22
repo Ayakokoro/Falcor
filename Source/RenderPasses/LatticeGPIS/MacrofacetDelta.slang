@@ -83,6 +83,25 @@ bool traceDelta(float3 origin, float3 direction, float limit, bool shadow, inout
         if (span.x >= span.y) continue;
         float lengthInBox = span.y - span.x;
         ClipRayGrid grid = beginClipRayGrid(origin+span.x*direction, direction, 0.f, lengthInBox, id);
+#ifdef GPIS_JOINT_CLIP
+        // The continuous local hazard presupposes a void start. First
+        // account for the probability mass at a cut face of the specimen.
+        if (span.x > 0.f)
+        {
+            JointGeometry face = jointInterpolate(grid.cell, saturate(grid.p - float3(grid.cell)));
+            if (draw(state) < statCdf(-face.field.x / face.field.y))
+            {
+                transmittance = 0.f;
+                if (shadow) return true;
+                event.distance = span.x;
+                event.entryNormal = jointEntryNormal(grid.p, direction);
+                event.material.indexPoint = grid.p;
+                event.material.objectIndex = id;
+                event.material.localEll = face.field.w;
+                return true;
+            }
+        }
+#endif
         float t = 0.f, nextQuery = 0.f;
         [loop] while (t < lengthInBox)
         {

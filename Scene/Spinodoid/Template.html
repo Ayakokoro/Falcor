@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>双尺度 Spinodoid 的透射与遮挡 · Falcor</title>
+<style>
+:root{--bg:#f3f4f0;--ink:#162e37;--dim:#546a70;--line:#d6dfdc;--teal:#00786f;--rust:#b85425;--violet:#6862a5;--nav:#183640;--tint:#e6f4ef}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--bg);font:15px/1.68 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}html{scroll-behavior:smooth}main{max-width:1390px;margin:0 auto;padding:0 32px 50px}
+a{color:var(--teal);text-underline-offset:4px}header,nav,.line,.legend,.wrap,.row{display:flex;align-items:center}header{justify-content:space-between;gap:24px;margin:20px 0}nav{gap:24px}nav a{text-decoration:none;color:var(--dim);font-weight:600;font-size:14px}
+.brand,.small,.num,.fig{font-family:"Consolas","Segoe UI",monospace;font-weight:bold;letter-spacing:1.4px}.brand{font-size:15px}.brand:before{content:"";background:var(--teal);display:inline-block;width:11px;height:11px;margin-right:10px;border-radius:50%}h1,h2,h3,p{margin:0}h1{font-size:clamp(30px,3.6vw,50px);line-height:1.29;letter-spacing:-1px;margin:12px 0 20px}h2{font-size:27px;line-height:1.4;letter-spacing:-.4px}h3{font-size:18px;line-height:1.55}p{color:var(--dim)}.small,.fig,.num{color:var(--teal);font-size:13px}.sub{font-size:13px}.rule{border-top:1px solid var(--line);margin:19px 0}
+.hero{display:grid;grid-template-columns:1.18fr 1fr;align-items:stretch;background:var(--nav);color:white;border-radius:18px;overflow:hidden}
+.hero>div{padding:clamp(24px,3.5vw,52px);display:flex;flex-direction:column;justify-content:center}.hero p{color:#cfdfdd;font-size:16px;line-height:1.85}.hero .small{color:#8be2cf}.hero figure{position:relative;margin:0;overflow:hidden;min-height:clamp(395px,38vw,540px)}.hero img{object-position:center 73%;height:100%;width:100%;object-fit:cover;position:absolute;display:block}.hero figcaption{position:absolute;bottom:12px;right:14px;left:auto;font-size:12px;color:#f5faf8;padding:3px 10px;background:#153139c2;border-radius:5px}
+.quick{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:28px;padding-top:20px;border-top:1px solid #41616b}.quick b{font-size:27px;line-height:1.3;display:block;letter-spacing:-.5px}.quick span{font-size:13px;color:#c4d4d6}
+section{margin-top:36px;scroll-margin:18px}.line{justify-content:space-between;align-items:baseline;gap:20px;flex-wrap:wrap;margin-bottom:16px}.line h2 .num{margin-right:13px}.panel,.card,.box{background:white;border:1px solid var(--line);border-radius:14px}.panel{padding:23px 26px}.lead{margin:9px 0 17px;max-width:85ch}.note{padding:13px 17px;border-left:3px solid var(--teal);background:var(--tint);color:#204c49;border-radius:0 8px 8px 0}.muted{color:var(--dim)}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.box{padding:18px 20px}.box p,.panel p+p{margin-top:9px}.box b.big,.big{display:block;font-size:29px;letter-spacing:-.7px;color:var(--ink);line-height:1.35}.row{flex-wrap:wrap;gap:14px 22px}.choices{display:flex;align-items:center;gap:3px;background:#eaf0ed;padding:4px;border-radius:9px;flex-wrap:wrap}.choices button{font:600 14px "Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:.05px;cursor:pointer;color:#465c62;background:transparent;padding:8px 14px;border:0;border-radius:6px;flex:1 0 auto}.choices button:hover{background:#dce8e4}.choices button[aria-pressed=true]{background:var(--nav);color:white}.choices button:focus-visible,input:focus-visible{outline:3px solid #df9936;outline-offset:2px}.control{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.control>span{font-size:13px;color:var(--dim);font-weight:600}
+.cases{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:18px 0 15px}.card{overflow:hidden;border-top:3px solid var(--c);border-radius:10px;background:white}.card .label{padding:11px 15px 0;font-weight:650;color:var(--c);font-size:16px;display:flex;justify-content:space-between}.card img,.card canvas{display:block;width:100%;height:auto;aspect-ratio:1/1;object-fit:contain}.card .val{margin:0 15px 14px;line-height:1.25;display:flex;justify-content:space-between;align-items:baseline;gap:6px;flex-wrap:wrap}.val b{font-size:29px;color:var(--c);letter-spacing:-.5px}.val span{font-size:13px;color:var(--dim)}
+.legend{gap:14px;flex-wrap:wrap;font-size:13px;color:var(--dim);margin-top:11px}.dot:before{content:"";display:inline-block;background:var(--c);height:9px;width:9px;border-radius:50%;margin-right:6px}
+svg{display:block;width:100%;font-family:"Segoe UI","Microsoft YaHei",sans-serif}.chart{margin:11px 0 4px}.tabwrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;color:#314d54;text-align:right;white-space:nowrap}th,td{border-bottom:1px solid var(--line);padding:10px 11px}th{color:var(--dim);font-size:13px;font-weight:600;background:#f5f8f6}th:first-child,td:first-child{text-align:left}tr:last-child td{border:0}td.best{font-weight:bold;color:var(--teal)}tr.active td{background:var(--tint)}.tight{line-height:1.6}.math{font-size:18px;font-family:Cambria,Georgia,"Times New Roman",serif;line-height:1.7;margin:14px 0;color:#123f47;padding:13px 17px;background:#f1f6f4;border-radius:8px}.mono{font-family:Consolas,monospace;font-size:14px}.sectionimg{width:100%;aspect-ratio:1;display:block;margin:12px auto;border-radius:6px;background:#f1f4f0;max-width:432px;image-rendering:pixelated}.range{width:100%;accent-color:var(--teal)}.aqua{color:var(--teal)}.orange{color:var(--rust)}.score{font-size:23px;letter-spacing:-.2px}.bars{display:grid;grid-template-columns:108px auto 60px;align-items:center;gap:9px;margin:17px 0 12px}.bars i{display:block;height:12px;border-radius:3px;background:var(--c)}.bars b{text-align:right}
+#photogrid{grid-template-columns:repeat(3,1fr)}#photogrid .card img{margin:9px 0 0}details summary{font-size:16px;font-weight:600;cursor:pointer}details p{margin-top:11px}footer{font-size:13px;margin-top:30px;color:var(--dim);padding-top:18px;border-top:1px solid var(--line)}.nowrap{white-space:nowrap}
+#plate{display:none}.export main{display:none}.export #plate{display:block;margin:0 auto;padding:35px 45px 28px;max-width:1510px}.export h1{font-size:36px;letter-spacing:-.7px;margin:2px 0 10px}.export .cases{gap:18px}.export .card .label{font-size:18px}.export .val b{font-size:31px}.export .card img{width:100%;max-height:259px;object-fit:contain;aspect-ratio:1}.export .line{margin-bottom:10px}.export .panel{padding:20px 24px}.export .fig{font-size:14px}.export .head{display:flex;gap:24px;align-items:center}.export .head img{width:154px;height:154px;border-radius:9px}.export .head p{font-size:16px}.export .note{font-size:16px}.export .stack{display:grid;grid-template-columns:1fr 1fr;gap:16px}.export .cases{margin:18px 0}.export .grid2{grid-template-columns:1.2fr 1fr}.export .double .card img{max-height:220px}.export .double .cases{margin:10px 0 18px}.export .double .line{margin-bottom:10px}.export .card .val span{font-size:15px}
+@media(max-width:980px){main{padding:0 16px 25px}nav{gap:12px}.hero{grid-template-columns:1.1fr 1fr}.grid2{grid-template-columns:1fr}.grid3{grid-template-columns:1fr 1fr}.cases{gap:10px}.quick b{font-size:20px}.card .label{font-size:14px;padding:8px 9px 0}.card .val{margin:0 9px 10px}.val b{font-size:22px}.panel{padding:17px}.line{gap:6px}.hero p{font-size:14px}}
+@media(max-width:760px){header{margin:12px 0}nav{display:none}.hero,.grid3{grid-template-columns:1fr}.hero figure{min-height:0;aspect-ratio:1/1}.hero>div{padding:24px}.hero .quick{margin-top:15px;padding-top:14px}.cases{grid-template-columns:1fr 1fr}#photogrid{grid-template-columns:1fr}.choices button{padding:8px 10px;font-size:13px}.control>span{min-width:28px}h2{font-size:22px}.lead,.note{font-size:14px}section{margin-top:25px}.choices{width:100%}.control{width:100%}.panel{padding:14px}.line{display:block}.line p{margin-top:5px}.barText{font-size:13px}}
+</style>
+<body>
+<main>
+<header><div class="brand">FALCOR &nbsp; / &nbsp; GPIS</div><nav><a href="#lab">透射对照</a><a href="#score">拟合误差</a><a href="#conditional">区间相关性</a><a href="#cohort">独立样品</a><a href="#light">反射光</a><a href="#build">制造检查</a></nav></header>
+<div class="hero">
+<div><span class="small">SPINODOID &nbsp; / &nbsp; 01</span><h1>双尺度 Spinodoid<br>如何影响透光？</h1>
+<p>叠加两组随机波，生成一块双尺度多孔材料。保持局部几何统计量时，双核 Lattice 能更准确地预测透射率。允许重新拟合后，Macrofacet 也能接近参考值。</p>
+<div class="quick"><div><b>25.4 mm</b><span>样品边长</span></div><div><b>41.30%</b><span>筛查后实体占比</span></div><div><b>500³</b><span>几何参考体素</span></div></div></div>
+<figure><img id="hero" alt="Falcor PathTracer 渲染的双尺度多孔立方体"><figcaption>三角网格 · Falcor PathTracer · 768 spp</figcaption></figure>
+</div>
+<section id="lab">
+<div class="line"><h2><span class="num">01</span>背光透射对照</h2><p class="sub">黑色不透明孔壁 · 单位白色背景 · 无反射</p></div>
+<div class="panel">
+<div class="row"><div id="levels" class="choices"></div></div>
+<p id="explain" class="lead"></p>
+<div class="row"><div class="control"><span>厚度</span><div id="depths" class="choices"></div></div><div class="control"><span>倾角</span><div id="angles" class="choices"></div></div></div>
+<div id="images" class="cases"></div><div id="comment" class="note"></div><p class="sub" id="imageNote"></p>
+<div class="rule"></div>
+<div class="grid2"><div><h3>直通率随厚度变化 · mm</h3><div id="curve" class="chart"></div><div id="legend" class="legend"></div></div>
+<div><h3 id="labelTable">厚度对照</h3><div class="tabwrap" id="curveTable"></div><p class="sub">直通率包含入射面遮挡的影响。灰度使用同一条 sRGB 显示曲线，全部误差在线性空间计算。</p><p class="sub">角度从 +Z 入射面法线量起，沿 X 方向偏转。斜射的实际传播距离为厚度除以 cos θ。</p></div></div></div></section>
+<section id="score"><div class="line"><h2><span class="num">02</span>拟合后还差多少？</h2><p class="sub">4 个厚度 × 4 个角度，逐条件求绝对误差再等权平均</p></div>
+<div class="grid2"><div class="panel"><h3>整幅直通率误差 · 百分点</h3><div class="tabwrap" id="area"></div><p class="sub">上两行的参考是随机材料的总体均值。下两行使用同一具体样品的几何参考。两类任务各自比较，数值不能用来给不同任务混合排名。</p></div>
+<div class="panel"><h3>透光位置误差 · 百分点</h3><div class="tabwrap" id="tiles"></div><p class="sub">将画面分成 16 × 16 个区域，计算各区域平均透射率的绝对误差，按有效像素数加权。即使两种方法预测的总亮度接近，透光位置仍会有偏差。</p><p id="localNote"></p></div></div>
+<div class="panel" style="margin-top:16px"><h3>重新拟合的代价</h3><p class="lead">允许各模型独立调整相关长度后，Macrofacet 可以用更低的局部进入率让更多光线通过。下表按几何场导数协方差计算轴向尺度，所有模型的目标空气比例都固定为 60%。</p><div id="rateTable" class="tabwrap"></div><p class="sub">等效相关长度由局部协方差在原点的曲率确定。双核模型的长、短尺度各自存在，折合后的单个数只描述局部斜率。</p></div></section>
+
+<section id="conditional"><div class="line"><h2><span class="num">03</span>穿过前半段，会让后半段更容易透光吗？</h2></div>
+<div class="grid2"><article class="panel"><h3>用相邻的两段孔道检验</h3><p class="lead">设 T(s) 为长度 s 的整段都在空气中的概率，p = 0.6 为空气比例。若给定中点在空气中，两侧能否通过相互独立，长度翻倍后的直通率就满足</p>
+<div class="math">T(2s) = T(s)² / p</div>
+<p>均匀的单一消光率模型 T(s) = p exp(−λs) 满足这个关系。沿长孔道穿过前半段，提供了额外的后半段可见性信息。只知道中点状态会遗漏这部分信息。</p>
+<p class="sub">对空间变化的消光率场，横向平均会混合许多不同的路径，上述均匀模型的约束不能直接用于单个 8³ 或 16³ 样品。</p></article>
+<article class="panel"><h3>沿 Z 轴取 s = 3.175 mm</h3><div id="memoryBars"></div><p id="memoryText"></p><div id="floor" class="note" style="margin-top:13px"></div><p class="sub">独立加密检验使用约 105 万条高斯路径，步长为边长的 1/1024。上下两半在同一条路径上测量，区间由整条路径重采样获得。</p></article></div></section>
+<section id="cohort"><div class="line"><h2><span class="num">04</span>换一批独立样品</h2><p class="sub">独立随机相位和波方向 · 每块沿用相同的制造筛查</p></div>
+<div class="panel" id="cohortBody"></div></section>
+<section id="light"><div class="line"><h2><span class="num">05</span>换回漫反射和方向光</h2><p class="sub">25.4 mm 全厚 · 相同机位 · 512 spp</p></div><div class="panel">
+<div class="row"><div id="lightLevels" class="choices"></div><div id="lightAngles" class="choices"></div></div>
+<div id="photogrid" class="cases"></div><p class="note" id="lightNote"></p><p class="sub">这里用同一组暖色漫反射率、方向光和均匀环境光。网格使用 PathTracer，另两列使用对应的 GPIS pass。三者均为模拟结果。亮度还受法线、间接光与遮挡影响，不能单凭反射图判断直接透射率。</p></div></section>
+<section id="build"><div class="line"><h2><span class="num">06</span>孔壁截面与制造检查</h2><p class="sub">25.4 mm 立方体 · 0.0508 mm 体素 · 0.4 mm 喷嘴参考</p></div>
+<div class="grid2"><div class="panel">
+<div class="line"><h3>筛查改变了哪些细节？</h3><div id="axes" class="choices"></div></div>
+<img id="slice" class="sectionimg" alt="原始与筛查后的体素截面对照"><input class="range" aria-label="剖面位置" id="cut" type="range" min="0" max="19" step="1" value="10">
+<div class="line"><small id="where"></small><div class="legend"><span class="dot" style="--c:#1d353f">实体</span><span class="dot" style="--c:#cd5933">移除</span><span class="dot" style="--c:#25a0a5">补入</span></div></div>
+<p class="sub">在 500³ 的体素上取直径 0.4064 mm 的数字球。对实体和空气依次开运算并保留最大连通核心，最后去除游离体和封闭小气泡。变动占全部体素的 0.292%。</p></div>
+<div class="panel"><h3>几何连通不等于逐层有支撑</h3>
+<p class="lead">实体和空气分别形成一个六邻域连通分量，都贯通三个方向。三角网格有 2,805,764 个三角形，每条边都有两个方向相反的邻接面。</p>
+<div id="layers" class="tabwrap"></div><p class="sub">按 0.1 mm 层高取截面。横向容差取 2 个体素，约等于 45° 的悬垂检查。悬空面积按首层以外的总实体截面积计，孤岛为整块都没有下层邻近支撑的独立截面。</p>
+<div class="note" id="meshNote" style="margin-top:13px"></div><p class="sub">打印前仍需检查切片、支撑移除、材料收缩和设备工艺。这里没有实物打印或光学测量。</p></div></div></section>
+<section><details class="panel" open><summary>生成参数、渲染约定和出处</summary>
+<div class="math">F(x) = Φ⁻¹(0.6) + √0.9 C(x) + √0.1 S(x) &nbsp; , &nbsp; F(x) ≤ 0 为实体</div>
+<p>粗场 C 和细场 S 各由 510 个独立随机相位的余弦波叠加。粗场的波长为 5.08 mm，波向量限制到 X、Y 轴的 20° 与 15° 双锥内。细场波长约 1.69 mm，各向同性。两个连续场相加后统一阈值化，目标实体占比为 40%。</p>
+<p>随机波的实际协方差有振荡。双核 Lattice 在这里使用两个正权平方指数核，通过各波向量的二阶矩匹配局部导数协方差。单核也匹配同样的局部二阶矩。几何共享组的 Macrofacet 与双核读取同一个 JGP1 文件。</p>
+<p>沿线按各核的最短投影相关长度取 0.5 倍格距，核支撑半径为 3 倍相关长度。每段用原有三次求交。Macrofacet 使用固定上界 Delta tracking。两者均打开 3σ 稀疏八叉树并处理切面入射遮挡。每种任务内，三种方法共用训练数据和测试条件。RGB 图像只用于评估。</p>
+<p>方法依据见 <a href="https://www.nature.com/articles/s41524-020-0341-6">Kumar 等的 Spinodoid 随机场构造</a>。打印柱状结构、方向锥、样品深度与喷嘴参数见 <a href="https://doi.org/10.1016/j.addma.2023.103608">Wojciechowski 等的 FFF 样品实验</a>及<a href="https://www.researchgate.net/publication/369587110_Additively_Manufactured_Spinodoid_Sound_Absorbers">作者稿表 1</a>。文献实验使用圆柱形声学试样。这里的立方体、频率组合和 90∶10 方差比为本项目的设计。</p></details></section>
+<footer>FALCOR &nbsp;/&nbsp; Scene/Spinodoid &nbsp; · &nbsp; 本页所有图像与数据均已内嵌，离线可用。参考论文链接需联网。</footer>
+</main>
+<div id="plate"></div>
+<script>
+"use strict"
+const D=/*DATA*/;
+const el=id=>document.getElementById(id), html=(id,s)=>el(id).innerHTML=s;
+const C=['#173744','#b55325','#6862a5','#00786f'], M=['ref','macro','single','dual'], N=['参考','Macrofacet','单核 Lattice','双核 Lattice'];
+const L=['design','0','8','16'], LN=['共享几何统计','材料重拟合','8³ 样品','16³ 样品'], A=D.angles, T=D.thickness;
+const fmt=(x,k=2)=>Number(x).toFixed(k), pct=x=>fmt(x)+'%', sign=(x,k=2)=>(x>0?'+':'')+fmt(x,k);
+const mm=t=>String(+((D.side*t/8).toFixed(3))), homogeneous=l=>l==='design'||l==='0';
+const rec=(l,a,t)=>D.samples[a+'-'+t][l], val=(l,a,t,i)=>i?rec(l,a,t)[M[i]].t:rec(l,a,t).value;
+const find=(l,m,test='native')=>D.scores.find(r=>r.level===l&&r.method===m&&r.test===test);
+const score=(l,m,key='area_mae_pp')=>+find(l,m)[key];
+function choices(id,values,labels,pick,change){
+ const root=el(id);root.replaceChildren();
+ values.forEach((v,i)=>{const b=document.createElement('button');b.textContent=labels[i];b.setAttribute('aria-pressed',v===pick);b.onclick=()=>{Array.from(root.children).forEach(a=>a.setAttribute('aria-pressed',a===b));change(v)};root.append(b)})
+}
+function table(head,body){
+ return '<table><thead><tr>'+head.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+body.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>'
+}
+function metricTable(key,levels){
+ const rows=levels.map(l=>{const vals=M.slice(1).map(m=>score(l,m,key));return [LN[L.indexOf(l)],...vals.map(v=>v===Math.min(...vals)?'<strong class="aqua">'+fmt(v)+'</strong>':fmt(v))]});
+ return table(['拟合口径','Macrofacet','单核','双核'],rows)
+}
+function legend(){
+ return N.map((x,i)=>'<span class="dot" style="--c:'+C[i]+'">'+x+'</span>').join('')
+}
+function cards(level,angle,t){
+ const k=D.samples[angle+'-'+t], r=k[level], isH=homogeneous(level);
+ return M.map((m,i)=>{
+ const url=i?r[m].img:(isH?k.plane:k.ref), label=i?N[i]:(isH?'随机波均值':'500³ 体素参考');
+ const value=val(level,angle,t,i),text=i?sign(r[m].error)+' 个百分点':(isH?'材料均值':'DDA · '+k.spp+' spp');
+ return '<div class="card" style="--c:'+C[i]+'"><div class="label">'+label+'</div><img alt="'+label+'的直通率" src="'+url+'"><div class="val"><b>'+pct(value)+'</b><span>'+text+'</span></div></div>'
+ }).join('')
+}
+
+function curve(l,a,t){
+ const W=560,H=242,X=x=>42+(mm(x)-3.175)/22.225*492,Y=y=>204-3.65*y;
+ let s='<svg viewBox="0 0 560 242" role="img" aria-label="参考与三种渲染方法的直通率曲线">';
+ for(let y=0;y<=50;y+=10)s+='<path d="M42 '+Y(y)+'H535" stroke="#dce5e1"/><text x="34" y="'+(Y(y)+4)+'" text-anchor="end" font-size="12" fill="#4b6870">'+y+'%</text>';
+ for(let k of T){
+  if(k===t)s+='<path d="M'+X(k)+' 19V204" stroke="#adc7c1" stroke-dasharray="4 4"/>';
+  s+='<text x="'+X(k)+'" y="226" fill="#4b6870" font-size="13" text-anchor="middle">'+mm(k)+'</text>'
+ }
+ for(let i of [2,1,3,0]){
+  const points=T.map(k=>[X(k),Y(val(l,a,k,i))]);
+  s+='<polyline points="'+points.map(p=>p.join(',')).join(' ')+'" fill="none" stroke="'+C[i]+'" stroke-width="'+(i===0?1.8:2.4)+'" '+(i===0?'stroke-dasharray="5 4"':'')+'/>';
+  s+=points.map(([x,y],j)=>'<circle cx="'+x+'" cy="'+y+'" r="'+(T[j]===t?5:3.2)+'" fill="'+(i===0?'white':C[i])+'" stroke="'+C[i]+'" stroke-width="2"><title>'+N[i]+' · '+mm(T[j])+' mm · '+pct(val(l,a,T[j],i))+'</title></circle>').join('')
+ }
+ return s+'</svg>'
+}
+function highlight(l,a,t){
+ let m=val(l,a,t,1),d=val(l,a,t,3),r=val(l,a,t,0);
+ const e=Math.abs(m-r)-Math.abs(d-r);
+ const phrase=Math.abs(e)<.005?'两者的绝对误差相近。':(e>0?'双核 Lattice':'Macrofacet')+' 的绝对误差小 '+fmt(Math.abs(e))+' 个百分点。';
+ return '在 '+mm(t)+' mm、'+a+'° 下，Macrofacet 与双核的直通率相差 '+fmt(Math.abs(m-d))+' 个百分点。'+phrase
+}
+const describe=[
+'Macrofacet 与双核 Lattice 读取同一份双尺度几何场。单核对照具有相同的孔隙率和局部梯度协方差，沿线协方差的形状不同。',
+'三种方法分别拟合整个材料的透射率曲线。空气比例固定为 0.6，所有厚度和角度复用同一组参数，测试角度与厚度均留出。',
+'每个方向 8 个体素，体素边长 3.175 mm。对同一块经过制造筛查的具体样品分别拟合三种场，再截取不同厚度。',
+'每个方向 16 个体素，体素边长 1.5875 mm。比较同一块具体样品的孔道位置和透光量。训练仅用穿透或被挡的射线标签。'];
+function bars(names,numbers,colors,max){
+ return '<div class="bars">'+numbers.map((v,i)=>'<span class="barText">'+names[i]+'</span><div style="background:#edf1ee;border-radius:4px"><i style="--c:'+colors[i]+';width:'+Math.min(100,100*v/max)+'%"></i></div><b>'+fmt(v)+'</b>').join('')+'</div>'
+}
+function explore(){
+ let l='design',t=2,a=0;
+ function draw(){
+  html('images',cards(l,a,t));el('explain').textContent=describe[L.indexOf(l)];
+  el('comment').textContent=highlight(l,a,t);
+  el('imageNote').textContent=homogeneous(l)?'参考色块表示平行光下的集合平均值。三个渲染色块来自 Falcor 近正交相机，只展示两端都在切面内的像素。外圈白色不计分。':'图中保留全部画面，统计只取穿过前后切面的有效像素，排除外部背景和从侧面提前离开的光线。';
+  html('curve',curve(l,a,t));html('legend',legend());el('labelTable').textContent=a+'° 入射 · 直通率';
+  html('curveTable',table(['厚度 / mm','参考','Macrofacet','单核','双核'],T.map(k=>[mm(k),...M.map((_,i)=>pct(val(l,a,k,i)))])));
+  el('curveTable').querySelectorAll('tbody tr')[T.indexOf(t)].classList.add('active')
+ }
+ choices('levels',L,LN,l,v=>{l=v;draw()});choices('depths',T,T.map(k=>mm(k)+' mm'),t,v=>{t=v;draw()});choices('angles',A,A.map(k=>k+'°'),a,v=>{a=v;draw()});draw()
+}
+function memory(){
+ const d=D.memory[0],f=D.memory[1],m=D.specimen;
+ const pred=d.T1**2/d.p;
+ html('memoryBars',bars(['独立假设 (%)','随机波 (%)','有限波组 (%)'],[100*pred,100*d.T2,100*f.T2],[C[1],C[0],C[3]],34));
+ el('memoryText').textContent='两段实际联合直通率高出 '+fmt(d.gap_pp)+' 个百分点，95% 区间为 '+d.gap_band_pp.map(x=>fmt(x)).join(' 至 ')+'。给定中点在空气中，两侧可见性的相关系数为 '+fmt(d.conditional_corr,3)+'。';
+ el('floor').textContent='固定 60% 空气比例后，无论怎样调整单一均匀消光率，这两种厚度中至少一个会与估计目标相差约 '+fmt(d.min_max_pp)+' 个百分点或更多。'
+}
+
+function group(){
+ if(!D.batch.length){html('cohortBody','尚未汇总独立样品。');return}
+ const x=D.batch.find(r=>r.angle==='0'&&r.eighth==='2');
+ const rows=['design','0'].map((l,k)=>{
+  const get=m=>D.batchScore.find(z=>z.method===m&&z.level===l),e=get('macro-dual');
+  return [LN[k],...M.slice(1).map(m=>fmt(get(m).screen_pp)),sign(e.screen_pp),'['+fmt(e.lower)+', '+fmt(e.upper)+']']
+ });
+ const test=D.batchScore.find(z=>z.method==='macro-dual'&&z.level==='0');
+ html('cohortBody','<h3>'+x.count+' 个新种子 · 每块独立生成、筛查和追踪</h3>'+
+ '<p class="lead">直接对这些样品的体素求交，每个角度和厚度各发出 25,600 条平行射线。以下使用平行射线预测，所有方法都沿用原先参数。误差对象是筛查后样品的平均直通率。</p>'+
+ '<div class="tabwrap">'+table(['平均误差 / 百分点','Macrofacet','单核','双核','Macrofacet − 双核','差值的 95% 区间'],rows)+'</div>'+
+ '<p class="sub">按整块样品有放回重采样 10,000 次，保留同一块的全部方向和厚度。正差表示双核误差更小。区间只反映换样品带来的不确定性，未计入重拟合与渲染波动。</p><div class="rule"></div>'+
+ '<div class="grid3"><div><span class="small">正视 6.35 mm · 筛查前</span><b class="big">'+pct(x.raw)+'</b><p>独立样品的平均直通率</p></div><div><span class="small">筛查后</span><b class="big">'+pct(x.screen)+'</b><p>均值区间 '+pct(x.screen_low)+' 至 '+pct(x.screen_high)+'</p></div><div><span class="small">样品间标准差</span><b class="big">'+fmt(x.screen_sd)+' 个百分点</b><p>固定生成参数，改变随机几何</p></div></div>'+
+ '<div class="note" style="margin-top:18px">'+((+test.lower<=0&&+test.upper>=0)?'重拟合后的误差差值区间包含零。这批独立样品不足以确认哪种方法在重拟合后更准。':(+test.lower>0?'在本批样品和当前拟合预算下，双核重拟合的均值误差较小。':'在本批样品和当前拟合预算下，Macrofacet 重拟合的平均误差略小，差值低于 0.1 个百分点。'))+'</div>')
+}
+function photo(){
+ let a=0,l='16';
+ function draw(){
+  const data=D.reflect[a];
+  if(!data||!data['dual'+l]){html('photogrid','');el('lightNote').textContent='当前光照条件没有渲染记录。';return}
+  const title=homogeneous(l)?'网格示例 · 单个样品':'三角网格 · PathTracer';
+  html('photogrid',['mesh','macro'+l,'dual'+l].map((k,i)=>'<div class="card" style="--c:'+C[[0,1,3][i]]+'"><div class="label">'+[title,N[1],N[3]][i]+'</div><img alt="'+k+'" src="'+data[k]+'"></div>').join(''));
+  const measured=D.lighting.find(r=>r.level===l&&r.angle===a);
+  el('lightNote').textContent=homogeneous(l)?'均匀材料只能预测平均外观。左侧是一个独立的具体几何示例，不能逐像素对齐。':
+   '在有效像素内，Macrofacet 与双核 Lattice 的平均绝对 RGB 差为 '+fmt(measured.macro_dual_100/100,4)+'。相对网格参考，两者的平均绝对误差分别为 '+fmt(measured.macro_pt_100/100,4)+' 和 '+fmt(measured.dual_pt_100/100,4)+'，以线性 RGB 计。'
+ }
+ choices('lightLevels',L,LN,l,v=>{l=v;draw()});choices('lightAngles',[0,20],['0°','20°'],a,v=>{a=v;draw()});draw()
+}
+function inspect(){
+ let a='Z',cut=el('cut');
+ function show(){const q=D.sections[a][+cut.value];el('slice').src=q.url;el('where').textContent='沿 '+a+' 轴，第 '+q.k+' / 500 层'}
+ choices('axes',['Z','X','Y'],['XY','YZ','XZ'],a,v=>{a=v;show()});cut.oninput=show;show();
+ html('layers',table(['堆叠','未覆盖面积','悬空面积','孤岛数'],D.layers.map(r=>[r.axis,pct(r.uncovered_pct),pct(r.unsupported_pct),r.unsupported_islands])));
+ const err=100*Math.max(...D.reference.map(r=>Math.abs(+r.mesh-r.screen)));
+ el('meshNote').textContent='网格相对体素的直通率最大偏差为 '+fmt(err)+' 个百分点。沿 Z 轴悬空较少，但仍有局部截面需要支撑。未覆盖面积是无法被直径 0.4064 mm 圆盘完全覆盖的截面实体面积占比。'
+}
+function normalView(){
+ el('hero').src=D.photo;explore();memory();group();photo();inspect();
+ html('area',metricTable('area_mae_pp',L));html('tiles',metricTable('tile_mae_pp',['8','16']));
+ el('localNote').textContent='16³ 时，双核的分区误差比 Macrofacet 低 '+fmt(100*(1-score('16','dual','tile_mae_pp')/score('16','macro','tile_mae_pp')),1)+'%，整幅直通率则是 Macrofacet 更准。';
+ html('rateTable',table(['材料参数','X / mm','Y / mm','Z / mm','沿 Z 进入率 / mm⁻¹','相对原始'],D.geometry.map((r,i)=>[['原始局部统计','拟合 Macrofacet','拟合单核','拟合双核'][i],fmt(r.ell_x_mm,3),fmt(r.ell_y_mm,3),fmt(r.ell_z_mm,3),fmt(r.rate_z_mm_inv,4),sign(r.rate_change_z_pct,1)+'%'])))
+}
+
+function figure(id){
+ document.body.classList.add('export');
+ const refHead=(number,title,desc,photo)=>'<div class="head">'+(photo?'<img alt="双尺度结构的网格渲染" src="'+D.photo+'">':'')+'<div><span class="fig">FALCOR &nbsp;/&nbsp; SPINODOID &nbsp; · &nbsp; '+number+'</span><h1>'+title+'</h1><p>'+desc+'</p></div></div>';
+ const band=(l,a,t,desc)=>'<div class="line"><h3>'+desc+'</h3><p>'+a+'° &nbsp; · &nbsp; '+mm(t)+' mm &nbsp; · &nbsp; 256 spp</p></div><div class="cases">'+cards(l,a,t)+'</div>';
+ if(id==='spatial'){
+  html('plate','<div class="double">'+refHead('02','提高空间分辨率后，两个方法都恢复了倾斜孔道','同一块 25.4 mm 样品，分别拟合 8³ 和 16³ 网格。仍用同一份场裁出 12.7 mm 的厚度。',false)+'<div class="rule"></div>'+
+  band('8',10,4,'8³ 网格  ·  体素边长 3.175 mm')+band('16',10,4,'16³ 网格  ·  体素边长 1.5875 mm')+
+  '<div class="note">16³ 下，16 组条件的分区误差从 Macrofacet 的 '+fmt(score('16','macro','tile_mae_pp'))+' 降到双核的 '+fmt(score('16','dual','tile_mae_pp'))+' 个百分点。整幅平均透射率的误差分别为 '+fmt(score('16','macro'))+' 和 '+fmt(score('16','dual'))+' 个百分点。</div></div>');
+ }else if(id==='reflection'){
+  html('plate',refHead('03','反射光下，两种粗场的差异很小','25.4 mm 全厚立方体，16³ 局部参数网格。相同机位、漫反射率、环境光与方向光，每幅 512 spp。',false)+
+  [0,20].map(a=>'<div class="cases" style="grid-template-columns:repeat(3,1fr)">'+['mesh','macro16','dual16'].map((k,i)=>'<div class="card" style="--c:'+C[[0,1,3][i]]+'"><div class="label">'+['网格 PathTracer','Macrofacet','双核 Lattice'][i]+' · '+a+'°</div><img style="max-height:355px;margin:12px 0 0" src="'+D.reflect[a][k]+'"></div>').join('')+'</div>').join(''));
+ }else{
+  html('plate',refHead('01','双尺度孔道的透射率可以差多少？','25.4 mm 立方体  ·  目标实体占比 40%  ·  粗细波长 5.08 / 1.69 mm  ·  粗尺度方差占比 90%<br>三种渲染都使用相同的局部几何统计量。下方显示黑壁白背光下的直通率。',true)+
+  '<div class="rule"></div>'+band('design',0,2,'共享局部统计量  ·  相同孔隙率与梯度协方差')+
+  '<div class="grid2"><div class="panel"><h3>沿 Z 轴的直通率随厚度变化 · mm</h3>'+curve('design',0,2)+'<div class="legend">'+legend()+'</div></div>'+
+  '<div class="panel"><h3>16 组条件的平均绝对误差 · 百分点</h3>'+metricTable('area_mae_pp',['design','0'])+
+  '<div class="rule"></div><p>固定局部几何统计量时，双核更接近随机波参考。独立拟合后，Macrofacet 将轴向进入率调低了约 38%，大部分亮度差异随之消失。</p></div></div>'+
+  '<div style="margin-top:15px" class="sub muted">参考色块为随机波集合均值，其余为 Falcor 渲染。仅统计从入射面走到相对切面的射线。Macrofacet 使用固定上界 Delta tracking，Lattice 格距为各自最短投影相关长度的 0.5 倍。</div>')
+ }
+}
+const param=new URLSearchParams(location.search);
+if(param.get('figure'))figure(param.get('figure'));else normalView();
+document.body.dataset.status='ready';
+</script>
+</body>
+</html>

@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>跨体素的长程透射率 · 杨木微 CT</title>
+<style>
+:root{--paper:#f3f3ee;--panel:#ffFFFC;--ink:#162f30;--muted:#51666a;--line:#d7dfd9;--a:#036b67;--a2:#dbf2e9;--orange:#a95226;--blue:#345ca0;font-family:Inter,"Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--paper)}
+*{box-sizing:border-box}body{margin:0;font-size:15px;line-height:1.65;font-variant-numeric:tabular-nums}
+main,nav>div{width:min(1460px,95%);margin:auto}nav{border-bottom:1px solid var(--line);background:#fbfcf8}nav>div,.row,.ctl,.switches{display:flex;align-items:center;gap:14px;flex-wrap:wrap}nav>div{padding:13px 0;gap:22px;font-size:14px}nav b{font-weight:700;margin-right:auto;letter-spacing:1px}a{color:var(--a);text-decoration:underline;text-decoration-color:#8fb6b3;text-underline-offset:4px}nav a{text-decoration:none}a:hover{color:#d65824}h1,h2,h3,p,figure{margin:0}header{padding:30px 0 22px}.eyebrow,small{font-size:13px;color:var(--muted)}.eyebrow{font-weight:700;letter-spacing:2.3px;color:var(--a)}h1{font-size:clamp(29px,3vw,44px);line-height:1.3;margin:5px 0 10px;letter-spacing:-.5px}h2{font-size:23px;line-height:1.4}h3{font-size:17px;margin-bottom:6px}p{line-height:1.75}header p{font-size:16px;max-width:1080px}.lead{font-size:16px;color:var(--muted);margin:9px 0 15px}.row{justify-content:space-between}.sub{color:var(--muted);font-size:13px;margin:8px 0}
+section{border:1px solid var(--line);background:var(--panel);padding:23px 26px;margin-bottom:20px;border-radius:13px;scroll-margin-top:14px}button,select{background:#fff;border:1px solid #bdcdc7;color:var(--ink);border-radius:6px;padding:7px 11px;cursor:pointer;font:inherit;font-size:14px}button:hover,select:hover{border-color:var(--a)}button:focus-visible,select:focus-visible{outline:3px solid #48c8ba}button[aria-pressed=true]{background:var(--a);color:white;border-color:var(--a)}.switches{gap:4px}.ctl{gap:17px}.ctl label{font-size:14px;display:inline-flex;align-items:center;gap:8px}.ctl input{accent-color:var(--a)}
+.gallery{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-top:18px}.gallery img,.map img{display:block;width:100%;aspect-ratio:1;object-fit:contain;background:#17262b;border-radius:5px}.gallery figcaption{font-size:14px;display:flex;justify-content:space-between;flex-wrap:wrap;align-items:baseline;margin-top:7px;gap:1px 6px}.gallery figcaption strong{color:var(--a);font-size:20px}.gallery figcaption small{width:100%}.gallery img{cursor:zoom-in}.zoom{max-height:93vh;max-width:95vw;background:#f9fbf6;border:none;border-radius:12px;color:var(--ink)}.zoom::backdrop{background:#102122bd}.zoom img{display:block;width:min(72vh,86vw);image-rendering:pixelated;margin:auto}details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}summary{cursor:pointer;color:var(--a);font-size:14px;font-weight:600}.summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:16px 0 12px}.summary>div{background:#eef3ee;border-left:3px solid var(--a);padding:13px 15px}.summary strong{display:block;font-size:22px;letter-spacing:-.4px}.summary span{display:block;font-size:13px;color:var(--muted)}
+.grid{display:grid;grid-template-columns:1.12fr 1fr;gap:26px;align-items:start}.grid.equal{grid-template-columns:1fr 1fr}.grid>*{min-width:0}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;white-space:nowrap}th,td{text-align:right;padding:7px 10px;border-bottom:1px solid #e1e7e2}th{color:var(--muted);font-size:13px;font-weight:500;background:#f1f4f0}td:first-child,th:first-child{text-align:left}tr.focus td{color:var(--a);background:var(--a2);font-weight:700}tr:hover td{background:#edf2fa}.mt{margin-top:17px}.maps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.map img{border-radius:2px;image-rendering:pixelated}.map figcaption{font-size:13px;margin-top:5px}.map figcaption b{display:block}.note{margin-top:14px;line-height:1.8;background:#f1f5f0;padding:13px 15px;font-size:14px;border-radius:6px}.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:14px;color:var(--muted)}.legend span{display:flex;align-items:center;gap:6px}.legend i{display:inline-block;width:13px;height:13px;border-radius:2px}.box{background:#f6f7f3;border-radius:9px;padding:18px}.case{display:grid;grid-template-columns:163px 1fr;gap:18px;align-items:start}.case p{font-size:14px}.formula{font:19px Georgia,serif;color:var(--a);display:block;margin:6px 0 8px}.case svg,#curve svg{display:block;width:100%;height:auto}#curve{margin:12px auto}#curve text{font-size:14px;fill:var(--muted)}#curve circle{cursor:crosshair}#curve circle:hover{stroke:#202e33;stroke-width:1px;r:6px}.num{color:var(--a);margin-right:11px;font:18px Georgia,serif}.bar{display:inline-block;width:75px;height:7px;margin-right:9px;background:#ecf0eb;border-radius:3px;vertical-align:middle;overflow:hidden}.bar i{display:block;height:100%;background:#57948f}.heat{display:inline-block;width:93px;height:11px;vertical-align:middle;background:linear-gradient(to right,#0e1721,#305b8a,#29a69f,#fdb965,#fff6d8)}footer{font-size:13px;color:var(--muted);padding:8px 0 34px}footer p{margin-bottom:7px}
+@media(max-width:1130px){.grid,.grid.equal{grid-template-columns:1fr}.gallery{gap:8px}.gallery figcaption strong{font-size:17px}.gallery figcaption{font-size:13px}.case{grid-template-columns:150px 1fr}}
+@media(max-width:760px){body{font-size:14px}nav>div{gap:12px;font-size:13px}nav b{width:100%}header{padding:18px 0}h2{font-size:19px}.gallery{grid-template-columns:1fr 1fr}.gallery figure:first-child{grid-column:1/-1;max-width:70%;margin:auto}.summary{grid-template-columns:1fr;gap:6px}.summary>div{padding:8px 11px}.summary strong{font-size:19px}section{padding:16px 12px}.ctl{gap:9px}.ctl label{font-size:13px}.case{grid-template-columns:1fr}.case svg{margin:auto;max-width:225px}.box{padding:12px}.row{gap:10px}.bar{display:none}.lead{font-size:14px}button,select{padding:6px 8px;font-size:13px}.map figcaption{font-size:12px}}
+</style>
+<nav><div><b>FALCOR　/　LATTICE GPIS</b><a href="#native">相机</a><a href="#ray">长射线</a><a href="#cases">反例</a><a href="#average">平均曲线</a><a href="#control">消融</a><a href="#correlation">跨格相关性</a></div></nav>
+<main>
+<header>
+<div class="eyebrow">杨木微 CT　·　500³　·　1 μm / 采样点</div>
+<h1>跨体素的长程透射率</h1>
+<p>沿一条射线，两段都能通过的概率由什么决定？对同一块木材，分开检验跨体素监督、核的符号和单个高斯过程的表示能力。</p>
+</header>
+<section id="native">
+<div class="row"><h2><span class="num">01</span>同一相机下的孔道与遮挡</h2>
+<div class="ctl"><div class="switches" id="lod"></div><div class="switches" id="view"></div><div class="switches" id="mode"></div></div></div>
+<div class="row mt"><div class="switches" id="fit"></div><span class="sub" id="nativeNote"></span></div>
+<div class="gallery" id="gallery"></div>
+<div class="sub" id="caption"></div>
+<div class="summary" id="highlights"></div>
+<details id="extra"><summary>对比单核、两种符号初始化和两个 GP 的混合</summary>
+<p class="sub">以下仅用整段监督，固定展示首碰透射率及逐像素误差。右侧按两个分量的首碰概率等权合成，分量在每一段完整飞行中保持不变。</p>
+<div class="gallery" id="comparison"></div></details>
+<details><summary>查看所有相机结果与独立随机种子</summary><div class="scroll" id="nativeTable"></div><p class="sub">首碰率的补数为透射率。平均透射率按百分比表示，透射率误差按百分点表示。RGB 使用第一组种子的线性通道均值，混合模型仅统计首碰。第二组种子使用相同模型和 CT 参考。</p></details>
+</section>
+<section id="ray">
+<div class="row"><h2><span class="num">02</span>长射线能否同时保住前后两段</h2><div class="switches" id="lodRay"></div></div>
+<p class="lead">这里统一训练 1,600 步，未加轴向校准。沿木纹及偏转 2.8°、7° 的射线，分别取 256 和 448 μm 的连续窗口。在同一组横向位置上记录前半段、后半段和整段的通过事件。</p>
+<div class="grid">
+<div><div id="trial" class="scroll"></div><p class="sub">三套独立训练射线的均值与样本标准差。长段误差按 16 × 16 分区分别计算再平均。联合 TV 衡量前后两段四种通断状态的总变差距离。两者单位均为百分点。Brier 直接按细射线评分。</p></div>
+<div><div class="ctl"><label>窗口<select id="window"></select></label><label>对照<select id="mapMethod"></select></label></div><div id="mapGallery" class="maps mt"></div>
+<p class="sub">白色表示通行。图中每格取 36 个 CT 偏移位置，仅显示第一套训练射线的模型。</p>
+<div class="note" id="windowText"></div>
+<div class="mt" id="insideText"></div></div>
+</div></section>
+<section id="cases">
+<h2><span class="num">03</span>同一条粗射线的两个限制</h2>
+<p class="lead">每个小方块对应一条原始 CT 射线。把所有横向偏移压成同一条随机粗射线，才能直接使用下面的界。保留不同起点时，位置变化本身就能产生统计相关性。</p>
+<div class="legend" id="caseLegend"></div>
+<div class="grid equal mt">
+<div class="box"><h3>非负协方差的限制</h3><div class="case"><div id="negative"></div><div>
+<p>截面在 0、128、256 μm 的采样中心。240 条射线中，97 条通过前段，122 条通过后段，只有 4 条全程通过。</p>
+<span class="formula">P(L ∩ R) ≥ P(L) P(R)</span>
+<p>非负协方差的 GP 要求至少 20.55%，实测 1.67%。任意数量的非负卷积核叠加都满足这个约束。允许三项都调整，最大绝对误差仍至少 10.44 个百分点。</p>
+</div></div>
+<p class="mt">只拟合这三项时，带符号的双尺度有限格点构造给出 1.66%。去掉长核的符号变化，同一组参数给出 39.09%。这个构造单独针对所选窗口。</p></div>
+<div class="box"><h3>任意单个 GP 的限制</h3><div class="case"><div id="single"></div><div>
+<p>截面编号 308、420、440。三点为空的概率为 86.25%、92.50%、83.33%。两段通过率恰好等于各自外端的空隙率。</p>
+<span class="formula">P(L ∩ R) = min(P(L), P(R))</span>
+<p>只在精确匹配上述五项的条件下成立。两个外端的空事件都包含于中点的空事件，非退化高斯阈值要求两个相关系数均为 1。</p>
+</div></div>
+<p class="mt">由此单个 GP 会推出 83.33%，扫描只有 78.33%。允许六项共同变化后，保守下界为 0.1314 个百分点。两个 GP 按整段混合可精确匹配这个例子。</p></div>
+</div>
+<details><summary>查看原始三维场在负相关窗口上的局部校准</summary><p class="sub">仅用 L、R、LR 三项再优化受影响的 32³ 节点。中心射线共享一套随机规律，完整覆盖范围保留同一格内 240 个横向位置。偏移窗口把三个截面移到 8、120、244，未进入局部校准。</p><div id="calibration" class="scroll"></div></details>
+</section>
+<section id="average">
+<div class="row"><h2><span class="num">04</span>平均透射率随距离变化</h2><div class="ctl"><div class="switches" id="axis"></div><div class="switches" id="lodCurve"></div></div></div>
+<p class="lead">在所有有效的 CT 中心起点上统计整段为空的概率。起点可以落在木质中，所以曲线从空隙率开始。距离变化时，可用起点的范围也随之改变。</p>
+<div class="grid"><div><div class="legend" id="curveLegend"></div><div id="curve"></div></div><div>
+<div class="scroll" id="curveTable"></div>
+<div id="curveNote" class="note"></div>
+<p class="sub">参考来自所有连续空隙的精确计数。预测用 8,192 个准随机起点，以半格间隔检查穿越。校准组的额外监督按轴与长度分组。除零长度外，图中采样距离都未出现在分组表。</p>
+</div></div>
+</section>
+<section id="control">
+<div class="row"><h2><span class="num">05</span>误差来自哪一步</h2><div class="switches" id="lodControl"></div></div>
+<div class="grid equal mt"><div>
+<h3>训练看到多远</h3><div id="ablation" class="scroll"></div>
+<p class="sub">同一模型结构、训练起点与预算。第一列为截到首个粗格边界，第二列允许完整路径，第三列允许完整路径但冻结局部均值。单位为长段分块误差的百分点。</p></div><div>
+<h3>只在中点重新开始一次</h3><div id="memory" class="scroll"></div><p class="sub">按每条细射线计算 T<sub>L</sub>T<sub>R</sub> / p<sub>B</sub>，再聚合到分区。分母校正中点为空的重复计数。固定上界 Delta 用同一局部消光率作数值对照。</p></div></div>
+<div class="note" id="accuracy"></div>
+<h3 class="mt">单独检验增加轴向样本、校准项和训练步数的影响</h3>
+<div class="scroll" id="convergence"></div>
+<p class="sub">以上均为全正初始化的带符号双核，展示第一套训练射线。曲线误差为沿 Z 的 21 个间隔等权平均。加入轴向训练后，0° 方向参与了额外监督，内部斜向射线和相机仍然独立。</p>
+</section>
+<section id="correlation">
+<div class="row"><h2><span class="num">06</span>同一次噪声采样需要保留多远</h2><div class="switches" id="lodCorrelation"></div></div>
+<p class="lead">冻结第一套整段模型，分别在穿过 4、2、1 个体素后重启。重启只保留切点为空这一条件。表中是 6 组长段的分块透射率 MAE，单位为百分点。</p>
+<div class="scroll" id="restart"></div>
+<p class="sub">末列是每格重启后，分块透射率相对连续采样的平均绝对变化。每次高精度测试用 128 组独立重复、四分之一格距检查。Macrofacet 只对同一个局部率重新分段求积。</p>
+<div class="note" id="restartNote"></div>
+<div class="grid equal mt"><div>
+<h3>长距离点对中，负相关占多少</h3>
+<div class="scroll" id="pairTable"></div>
+<p class="sub">每条长射线取 9 个等距位置，测试相隔半条射线的 5 对位置。ρ 由短、长两组实际有限格点权重的归一化内积求得。条形长度以 20% 为满格。</p>
+</div><div>
+<h3>去掉长核权重的符号变化</h3>
+<div class="box" id="signNote"></div>
+<p class="sub">分组依据来自学到的场。两组原始扫描的通过率也不同，故这些比例只用于解释这份资产上的效果。取绝对值发生在插值之后，均值、局部方差和两个尺度的格距保持不变。</p>
+<p class="sub"><a href="test/restart-fine.csv">分段重启数据</a>　<a href="test/correlations.csv">点对相关系数统计</a></p>
+</div></div>
+</section>
+<footer>
+<p>全部结果来自同一份 500³ 杨木微 CT。多组射线、训练随机数和相机可重复检验同一资产，无法替代跨资产测试。四尺度和折叠权重仅做离线测试，原生渲染沿用三次求交和 3σ 八叉树。</p>
+<p><a href="../../../Scene/Poplar/LongRange/README.md">方法、推导与复现实验</a>　<a href="replication.csv">三次训练</a>　<a href="native.csv">相机数据</a>　<a href="windows.csv">逐窗口数据</a>　<a href="test/memory.csv">中点重启</a>　<a href="interior/scores.csv">内部测试</a>　<a href="https://zenodo.org/records/16525101">原始扫描</a></p></footer>
+</main>
+<dialog class="zoom" id="zoom"><div class="row"><h3 id="zoomTitle"></h3><button onclick="document.getElementById('zoom').close()">关闭</button></div><img id="zoomImg" alt="放大图"></dialog>
+<script>
+const D=/*DATA*/null;
+const $=id=>document.getElementById(id);
+const num=(x,n=2)=>Number(x).toFixed(n);
+const title={macro:'Macrofacet',single:'单核',fixed:'固定比例双核',dual:'非负双核',positive:'非负双核 · 同估计器',signed:'带符号 · 交替初始化',free:'带符号双核',absfree:'取绝对值',absfit:'绝对值重拟合',mix:'两单核 GP 混合',mixdual:'两双核 GP 混合',four:'非负四核',folded:'折叠',ref:'原始 CT'};
+const source={full:'整段',local:'原局部',moment:'校准 1,600 步',calibrated4800:'校准 4,800 步'};
+const state={n:16,view:'front',mode:'T',run:'calibrated4800',axis:'Z'};
+const labels={T:'透射率',radiance:'线性光照转 sRGB',diff:'透射率绝对误差',normal:'首碰法线'};
+function table(id,headers,rows){
+  $(id).innerHTML='<table><thead><tr>'+headers.map(v=>'<th>'+v+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr'+(row[0]?' class="focus"':'')+'>'+row.slice(1).map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+}
+function switches(id,key,items){
+  $(id).replaceChildren();
+  for(const [value,name] of items){
+    let b=document.createElement('button');b.innerText=name;b.dataset.key=key;b.dataset.value=value;
+    b.setAttribute('aria-pressed',value===state[key]);
+    b.onclick=()=>{state[key]=value;refresh()}; $(id).append(b);
+  }
+}
+function getrow(run,m,rep=0){return D.native.find(r=>r.view===state.view&&r.level===state.n&&r.source===run&&r.method===m&&r.replicate===rep)}
+function camera(){
+  let {view,mode,n,run}=state, imgs=D.images[view], ref=getrow('full','macro').ct_T;
+  let items=[['','ref'],['local','dual'],[run,'macro'],[run,'dual'],[run,'free']];
+  $('gallery').replaceChildren();
+  for (let [src,m] of items) {
+    let el=document.createElement('figure'), im=new Image(), cap=document.createElement('figcaption');
+    let label=(src==='local'?'原局部 · ':'')+title[m], stats=m==='ref'?null:getrow(src,m);
+    im.src=imgs[m==='ref'?'ref':src+'-'+m+'-'+n][mode==='diff'&&m==='ref'?'T':mode];
+    im.alt=label; im.tabIndex=0;
+    im.onclick=()=>{$('zoomTitle').innerText=label+'　'+(m==='ref'?'500³':n+'³');$('zoomImg').src=im.src;$('zoom').showModal()};
+    im.onkeydown=e=>{if(e.key==='Enter') im.click()};
+    let score=!stats?'参考':mode==='radiance'?num(stats.rgb_mae,4):mode==='normal'?num(stats.normal_l2,4):num(stats.T_mae_pp);
+    cap.innerHTML='<b>'+label+'</b><strong>'+score+'</strong><small>平均 T　'+num(stats?stats.mean_T_pct:ref)+'%</small>';
+    el.append(im,cap);$('gallery').append(el);
+  }
+  $('nativeNote').innerText='160 × 160　·　CT 2,048 spp　·　Falcor 256 spp　·　点击图像放大';
+  $('comparison').replaceChildren();
+  for (let m of ['single','dual','signed','free','mixdual']) {
+    let im=new Image(), fig=document.createElement('figure'), caption=document.createElement('figcaption');
+    let r=getrow('full',m);
+    im.src=imgs['full-'+m+'-'+n].T; im.alt=title[m]; im.tabIndex=0;
+    im.onclick=()=>{$('zoomTitle').innerText=title[m]+'　'+n+'³';$('zoomImg').src=im.src;$('zoom').showModal()};
+    im.onkeydown=e=>{if(e.key==='Enter') im.click()};
+    caption.innerHTML='<b>'+title[m]+'</b><strong>'+num(r.T_mae_pp)+'</strong><small>平均 T　'+num(r.mean_T_pct)+'%</small>';
+    fig.append(im,caption);$('comparison').append(fig);
+  }
+  $('caption').innerHTML=(mode==='diff'?'CT 列显示参考透射率。误差 0　<span class="heat"></span>　0.5 及以上。':'')+(mode==='radiance'?'数值为线性 RGB 平均绝对误差。':mode==='normal'?'数值为按命中率预乘的平均法线向量 L₂ 误差。':'数值为透射率的逐像素平均绝对误差，单位为百分点。')+'　只统计投影内完整覆盖的像素。';
+  let row=getrow(run,'free'), old=getrow('local','dual'), mac=getrow(run,'macro');
+  $('highlights').innerHTML=[
+    ['从原局部双核到带符号双核',num(old.T_mae_pp)+' → '+num(row.T_mae_pp),'相机透射率误差，百分点'],
+    ['带符号双核相对 Macrofacet',((row.T_mae_pp>mac.T_mae_pp)?'高 ':'低 ')+num(Math.abs(row.T_mae_pp-mac.T_mae_pp)),'同样的监督与体素分辨率，百分点'],
+    ['平均透射率的偏差',((row.mean_T_pct>ref)?'+':'')+num(row.mean_T_pct-ref),'相对于 CT 参考，百分点']
+  ].map(a=>'<div><span>'+a[0]+'</span><strong>'+a[1]+'</strong><span>'+a[2]+'</span></div>').join('');
+  table('nativeTable',['烘焙与模型','平均 T','误差 1','误差 2','RGB MAE'],D.native.filter(r=>r.view===view&&r.level===n&&!r.replicate).map(r=>[r.source===run&&r.method==='free',source[r.source]+' · '+title[r.method],num(r.mean_T_pct)+'%',num(r.T_mae_pp),num(getrow(r.source,r.method,1).T_mae_pp),r.rgb_mae!=null?num(r.rgb_mae,4):'—']));
+}
+
+function rayPanel(){
+  let n=state.n, list=D.trials[n], idx=Number($('window').value);
+  let order=['macro','single','dual','four','free','mix','mixdual','positive','absfree','absfit','signed'];
+  table('trial',['模型','长段误差 ± 标准差','联合 TV','Brier'],order.map(m=>{
+    let r=list.find(r=>r.method===m);
+    return [m==='free',title[m],'<span class="bar"><i style="width:'+num(Math.min(100,r.mae/11*100))+'%"></i></span>'+num(r.mae)+' ± '+num(r.mae_std),num(r.joint_tv),num(r.brier,4)];
+  }));
+  let match=$('mapMethod').value, pack=match+'-'+n, norm='full_dual-'+n;
+  let label=match.split('_');
+  $('mapGallery').innerHTML=[['ref','原始 CT'],[norm,'非负双核'],[pack,(label[0]==='full'?'':source[label[0]]+' · ')+title[label[1]]]].map(([key,name])=>{
+    let value=key==='ref'?D.maps.ct[idx]:D.maps[key+'_scores'][idx][0];
+    return '<figure class="map"><img alt="'+name+'" src="'+D.maps[key][idx]+'"><figcaption><b>'+name+'</b>平均 T　'+num(value)+'%</figcaption></figure>'
+  }).join('');
+  let [_,err,tv]=D.maps[pack+'_scores'][idx];
+  $('windowText').innerHTML='所选窗口的整段分块误差为 <b>'+num(err)+'</b> 个百分点，前后段联合 TV 为 <b>'+num(tv)+'</b> 个百分点。两段分别能通过的光线，只有来自同一偏移位置才计入联合通过率。';
+  let inside=m=>D.inside.find(r=>r.source==='full'&&r.method===m&&r.n===n&&r.group==='long');
+  table('insideText',['全内段测试','长段误差','联合 TV'],['macro','dual','four','free','mixdual'].map(m=>[m==='free', title[m],num(inside(m).mae),num(inside(m).joint_tv)]));
+  $('insideText').insertAdjacentHTML('beforeend','<p class="sub">额外的 147,456 条射线，两端均在木材内部。长度为 177、303、451 μm，前后段不等长。这一组未用于拟合。</p>');
+}
+function cases(){
+  const colors=['#d8dfdb','#4268ab','#d58844','#036b67'];
+  $('caseLegend').innerHTML=['两段均阻塞','仅前段通','仅后段通','整段通'].map((v,i)=>'<span><i style="background:'+colors[i]+'"></i>'+v+'</span>').join('');
+  D.cases.forEach((r,i)=>{
+    let bits=r.status;
+    let cells=bits.map((row,v)=>row.map((code,u)=>'<rect x="'+u*10+'" y="'+v*10+'" width="9" height="9" rx=".8" fill="'+colors[code]+'"/>').join('')).join('');
+    $(i?'single':'negative').innerHTML='<svg role="img" aria-label="按扫描位置标出的两段通断状态" viewBox="0 0 '+bits[0].length*10+' '+bits.length*10+'">'+cells+'</svg>';
+  });
+  table('calibration',['起点分布 · 模型','前段 T','后段 T','全段 T','拟合最大误差','移位后 MAE'],[[true,'CT 目标','40.42%','50.83%','1.67%','—','—'],...D.calibrated.map(r=>[false,(r.aperture==='center'?'中心 · ':'全覆盖 · ')+title[r.method],num(100*r.L)+'%',num(100*r.R)+'%',num(100*r.LR)+'%',num(r.fit_pp),num(r.shifted_pp)])]);
+}
+function curves(){
+  const n=state.n, axis=state.axis;
+  const arr=D.curves.filter(r=>r.axis===axis&&r.level===n);
+  let series=[['ref','ref','#122f31','CT'],['local','dual','#c8874b','原局部双核'],['full','free','#5164ac','整段带符号双核'],['moment','macro','#95638d','校准 Macrofacet'],['moment','dual','#a44e32','校准非负双核'],['moment','free','#00856d','校准带符号双核'],['calibrated4800','free','#415e33','校准带符号 · 4,800 步']];
+  let lines=series.map(([run,m,c,label])=>{
+    let rows=arr.filter(r=>run==='ref'?r.source==='full'&&r.method==='free':r.source===run&&r.method===m);
+    let v=rows.map(r=>[r.length,run==='ref'?r.truth:r.estimate]);
+    let mae=rows.reduce((a,r)=>a+Math.abs(r.estimate-r.truth),0)/rows.length*100;
+    return {label,c,v,mae};
+  });
+  let xMax=lines[0].v.at(-1)[0], x=t=>50+t*538/xMax, y=s=>279-317*s;
+  let svg='<svg viewBox="0 0 620 325" role="img" aria-label="不同模型随长度变化的平均通过率">';
+  for(let i=0;i<=4;i++) svg+='<path d="M50 '+y(i/5)+'H588" stroke="#d6dfd9"/><text text-anchor="end" x="43" y="'+(y(i/5)+4)+'">'+i*20+'%</text>';
+  let ticks=axis==='Z'?[0,100,200,300,400,499]:[0,40,80,120,160];
+  ticks.forEach(i=>svg+='<text x="'+x(i)+'" y="298" text-anchor="middle">'+i+'</text>');
+  svg+='<text x="319" y="321" text-anchor="middle">间隔 (μm)</text>';
+  for(let line of [...lines].reverse()) {
+    let v=line.v, ref=line===lines[0];
+    svg+='<polyline points="'+v.map(([d,p])=>x(d)+','+y(p)).join(' ')+'" fill="none" stroke="'+line.c+'" stroke-width="'+(ref?2.6:2)+'" '+(ref?'stroke-dasharray="5 4"':'')+'/>';
+    for(let [d,p] of v)svg+='<circle cx="'+x(d)+'" cy="'+y(p)+'" r="2.5" fill="'+line.c+'"><title>'+line.label+'　'+d+' μm　'+num(p*100)+'%</title></circle>';
+  }
+  $('curve').innerHTML=svg+'</svg>';
+  $('curveLegend').innerHTML=lines.map(v=>'<span><i style="background:'+v.c+'"></i>'+v.label+'</span>').join('');
+  table('curveTable',['模型','曲线 MAE',xMax+' μm 通过率'],lines.map((v,i)=>[i===5,v.label,i?num(v.mae):'—',num(v.v.at(-1)[1]*100)+'%']));
+  $('curveNote').innerHTML='沿 '+axis+' 轴，按 '+lines[0].v.length+' 个距离等权计算。原局部双核的曲线误差为 <b>'+num(lines[1].mae)+'</b> 个百分点，带符号双核在整段拟合后为 <b>'+num(lines[2].mae)+'</b>，再加入平均透射率校准后为 <b>'+num(lines[5].mae)+'</b>。平均曲线没有记录具体的孔道位置。';
+}
+function controls(){
+  const n=state.n;
+  const score=(source,m)=>D.scores.find(r=>r.source===source&&r.n===n&&r.group==='long'&&r.method===m).mae;
+  table('ablation',['模型','仅本格','整段','冻结均值'],['macro','single','dual','signed'].map(m=>[m==='dual',title[m],...['cell','full','hold'].map(run=>num(score(run,m)))]));
+  let vals=['macro','single','dual','free','four','mixdual'].map(m=>D.memory.find(r=>r.method===m&&r.n===n&&r.window==='mean'));
+  table('memory',['模型','连续','重启','T 变化幅度'],vals.map(r=>[r.method==='free',title[r.method],num(r.raw_mae),num(r.restart_mae),num(r.within_ray_abs)]));
+  let q=D.quadrature.filter(r=>r.n===n);
+  table('convergence',['设置','长段误差','联合 TV','曲线 MAE','内部斜向 MAE'],[['full','整段'],['augmented','整段与轴向样本'],['moment','加均值校准'],['calibrated4800','加均值校准 · 4,800 步']].map(([src,label])=>{
+    let r=D.scores.find(v=>v.source===src&&v.method==='free'&&v.n===n&&v.group==='long');
+    let a=D.curves.filter(v=>v.source===src&&v.method==='free'&&v.level===n&&v.axis==='Z');
+    let i=D.inside.find(v=>v.source===src&&v.method==='free'&&v.n===n&&v.group==='long');
+    return [src==='calibrated4800',label,num(r.mae),num(r.joint_tv),num(100*a.reduce((x,v)=>x+Math.abs(v.estimate-v.truth),0)/a.length),i?num(i.mae):'—'];
+  }));
+  $('accuracy').innerHTML='在 '+n+'³ 的两组相机视角和五个模型上，将检查间隔缩至训练时的四分之一，平均 T 最大变化 <b>'+num(Math.max(...q.map(r=>Math.abs(r.coarse_change_pp))),3)+'</b> 个百分点。高密度检查与原生 Falcor 的平均 T 最大差异为 <b>'+num(Math.max(...q.map(r=>Math.abs(r.bias_pp))),3)+'</b> 个百分点。该对照包含采样噪声，不构成逐条射线的误差保证。';
+}
+function correlation(){
+  const n=state.n;
+  const records=D.restart.filter(r=>r.n===n&&r.window==='mean');
+  const entry=(m,k)=>records.find(r=>r.method===m&&r.stride===k);
+  table('restart',['模型','连续采样','每 4 格重启','每 2 格重启','每格重启','每格重启的 T 变化幅度'],
+    ['macro','single','dual','four','free','absfree'].map(m=>[m==='free',title[m],num(entry(m,1).continuous_mae),
+        ...[4,2,1].map(k=>num(entry(m,k).reset_mae)),num(entry(m,1).change_abs)]));
+  const f=entry('free',1), a=entry('absfree',1);
+  $('restartNote').innerHTML='平均每条射线经过 <b>'+num(f.pieces)+'</b> 个体素。连续采样时，带符号双核与取绝对值版本的误差相差 <b>'+num(Math.abs(a.continuous_mae-f.continuous_mae),3)+'</b> 个百分点。每格重启后，相差 <b>'+num(Math.abs(a.reset_mae-f.reset_mae),3)+'</b> 个百分点。这里没有重新训练重启版本。';
+  const rows=D.corr.filter(r=>r.n===n);
+  table('pairTable',['方向与窗口','ρ < −0.1','最小 ρ','中位 ρ'],rows.map(r=>{
+    const i=D.maps.keys.indexOf(r.window), v=r.below_minus_01_pct;
+    const name=i<0?'全部窗口':$('window').options[i].text;
+    const bar='<span class="bar"><i style="width:'+Math.min(100,5*v)+'%"></i></span>';
+    return [i<0,name,bar+num(v)+'%',num(r.rho_min,3),num(r.rho_median,3)];
+  }));
+  const c=rows.find(r=>r.window==='all');
+  $('signNote').innerHTML='<p>在 <b>'+num(c.ray_negative_pct)+'%</b> 的射线上，五对位置中至少一对满足 ρ &lt; −0.1。对这些射线取绝对值后，平均通过率上升 <b>'+num(c.neg_delta_T_pp)+'</b> 个百分点。其余射线升高 <b>'+num(c.rest_delta_T_pp)+'</b> 个百分点。</p><p class="mt">两组的 CT 通过率分别为 '+num(c.neg_ref_T_pct)+'% 和 '+num(c.rest_ref_T_pct)+'%。合并所有射线，去掉符号变化后，平均通过率上升 <b>'+num(c.delta_T_pp)+'</b> 个百分点，逐射线 Brier 误差增加 '+num(c.delta_Brier,6)+'。</p>';
+}
+function refresh(){
+  for(let b of document.querySelectorAll('button[data-key]')) b.setAttribute('aria-pressed', String(state[b.dataset.key])===b.dataset.value);
+  camera();rayPanel();curves();controls();correlation();
+}
+for(let id of ['lod','lodRay','lodCurve','lodControl','lodCorrelation']) switches(id,'n',[[8,'8³'],[16,'16³'],[32,'32³']]);
+switches('view','view',[['front','正视'],['oblique','斜视 30°']]);
+switches('mode','mode',[['T','透射率'],['diff','误差'],['radiance','光照'],['normal','法线']]);
+switches('fit','run',[['full','整段 1,600 步'],['moment','加校准 1,600 步'],['calibrated4800','加校准 4,800 步']]);
+switches('axis','axis',[['X','X 轴'],['Y','Y 轴'],['Z','Z 轴 · 沿木纹']]);
+D.maps.keys.forEach((k,i)=>{let [d,length]=k.split('_');$('window').add(new Option(({axial:'0°',near:'2.8°',tilt:'7°'})[d]+' · '+length+' μm',i))});
+$('window').value='1';
+for(let k of ['full_free','full_single','full_macro','full_four','full_absfree','full_signed','full_mix','full_mixdual','local_dual','moment_macro','moment_dual','moment_free','calibrated4800_free']){
+  let [s,m]=k.split('_');$('mapMethod').add(new Option(source[s]+' · '+title[m],k));
+}
+$('window').onchange=$('mapMethod').onchange=rayPanel;
+cases();refresh();
+document.documentElement.dataset.ready='yes';
+</script>
+</html>

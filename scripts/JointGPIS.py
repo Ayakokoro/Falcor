@@ -289,8 +289,10 @@ def write_grid(path, origin, h, mean, fit, *, band=4., binary=BIN, ground=None):
     require(len(keys) and 0 <= keys[0] and keys[-1] < mean.size and np.all(np.diff(keys)>0) and
             params.shape == (len(keys), 14) and rgb.shape == (len(keys), 36), "Invalid parameter table")
     params, rgb = np.asarray(params, "<f4"), np.asarray(rgb, "<f2")
+    # A signed long loading leaves the variance unchanged. Its sign must be
+    # preserved across nodes when the same white source drives a whole flight.
     require(np.isfinite(params).all() and np.isfinite(rgb).all() and (params[:, 0] > 1.001e-12).all()
-            and np.all((params[:, 1] >= 0.) & (params[:, 1] <= np.pi/2)), "Unrepresentable GPIS parameters")
+            and np.all(np.abs(params[:, 1]) <= np.pi/2), "Unrepresentable GPIS parameters")
     # Derive conservative bounds *after* FP32 quantization, with outward slack.
     minima = []
     ell_max = 0.
@@ -360,7 +362,7 @@ def project(fine, n):
     return ndimage.zoom(smooth, n/len(fine), order=1, prefilter=False)
 
 
-def bake(path, observations_path, resolution, *, band=4., binary=BIN, ridge=0.0005):
+def bake(path, observations_path, resolution, *, band=4., binary=BIN, ridge=0.0005, coupled=True):
     origin, fine_spacing, fine, samples = observations(observations_path)
     require(3 <= resolution < len(fine), "Joint grid resolution must be in [3, fine resolution)")
     world_size = fine_spacing * (len(fine)-1)
@@ -384,7 +386,7 @@ def bake(path, observations_path, resolution, *, band=4., binary=BIN, ridge=0.00
             long[:, 0] /= h
             yield rel/h, batch[:, 9], np.column_stack((short, long)), batch[:, 6:9]
 
-    fit = fit_nodes(batches, mean.shape[::-1], h, ridge=ridge)
+    fit = fit_nodes(batches, mean.shape[::-1], h, ridge=ridge, coupled=coupled)
     stats = write_grid(path, origin, h, mean, fit, band=band, binary=binary)
     stats.update(fine=len(fine), intermediate=mid_n, surface_samples=len(samples), ridge=ridge)
     return stats
@@ -402,6 +404,8 @@ def main():
     parser.add_argument("--albedo", type=Path)
     parser.add_argument("--band", type=float, default=4., help="Retain this many sigmas, including all boundary cells")
     parser.add_argument("--ridge", type=float, default=.0005)
+    parser.add_argument("--independent", action="store_true",
+                        help="Refit position-only RGB with the same geometry and trilinear projection.")
     parser.add_argument("--binary", type=Path, default=BIN)
     args = parser.parse_args()
     n = args.resolution
@@ -422,7 +426,8 @@ def main():
             require(args.albedo is None and args.fine_resolution is None, "A .jsm already contains its fine SDF and albedo")
         for level in [n, *dict.fromkeys(args.lod)]:
             path = args.output if level == n else args.output.with_name(f"{args.output.stem}-{level}.gpis")
-            stats = bake(path, src, level, band=args.band, binary=args.binary, ridge=args.ridge)
+            stats = bake(path, src, level, band=args.band, binary=args.binary, ridge=args.ridge,
+                         coupled=not args.independent)
             print(json.dumps(stats), flush=True)
 
 

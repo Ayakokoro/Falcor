@@ -1,0 +1,14 @@
+# Direct transmission through black pore walls under unit radiance.
+sky = EnvMap("../EnvMap/White.exr")
+sky.intensity = 1.
+sceneBuilder.envMap = sky
+camera = Camera()
+camera.position = float3(0, 0, 32)
+camera.target = float3(0)
+camera.up = float3(0, 1, 0)
+camera.frameHeight = 24.
+camera.focalLength = 614.4
+camera.nearPlane = .01
+camera.farPlane = 100.
+camera.aspectRatio = 1.
+sceneBuilder.addCamera(camera)

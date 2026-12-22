@@ -856,7 +856,11 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
         // Initialize Renewal+ in the first cell. Beyond it, reuse the ordinary
         // prior sign cuts even within the correction's support. These cuts
         // are statistical and do not bound the conditioned field.
-        if (useOctree && t >= unknownEnd && (!conditioned || t > 0.f))
+        if (useOctree && t >= unknownEnd && (!conditioned || t > 0.f)
+#ifdef GPIS_JOINT_CLIP
+            && !(tNear > 0.f && t == 0.f)
+#endif
+            )
         {
             // Gather a run of empty nodes before lanes enter the expensive
             // per-knot code. A candidate leaf is queried once until its exit.
@@ -1042,6 +1046,19 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                 {
                     left.x = cachedFaceValue;
                     longLeft.x = cachedLong.x;
+                }
+#endif
+#ifdef GPIS_JOINT_CLIP
+                // F<0 on entry means that the clip plane itself is solid.
+                // Reuse the first sample so surviving rays remain void-conditioned.
+                if (tNear > 0.f && t == 0.f && left.x < 0.f)
+                {
+                    hitDistance = tNear;
+                    hitGradient = jointEntryNormal(grid.p, direction);
+                    materialHit.indexPoint = grid.p;
+                    materialHit.objectIndex = objectIndex;
+                    materialHit.localEll = p.value.z;
+                    return true;
                 }
 #endif
                 if (t == 0.f) orientation = left.x < 0.f ? -1.f : 1.f;

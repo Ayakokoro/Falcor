@@ -273,7 +273,7 @@ TabulatedGPIS::TabulatedGPIS(ref<Device> device, const std::filesystem::path& pa
                     mJointMaxQ[2][k] = std::max(mJointMaxQ[2][k], std::abs(p.cross[k]));
                 }
                 return std::isfinite(p.mean) && std::isfinite(p.sigma) && p.sigma > 1.001e-12f &&
-                       p.angle >= 0.f && p.angle <= 1.5707964f && p.minLength >= h.minEll && p.minLength <= h.maxEll &&
+                       std::abs(p.angle) <= 1.5707964f && p.minLength >= h.minEll && p.minLength <= h.maxEll &&
                        boundedPrecision(p.shortQ, p.cross, std::max(p.minLength, j.minEllShort), h.maxEll) &&
                        boundedPrecision(p.longQ, p.cross + 2, std::max(p.minLength, j.minEllLong), h.maxEll);
             });

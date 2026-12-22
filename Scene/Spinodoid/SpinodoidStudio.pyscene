@@ -1,0 +1,11 @@
+# Presentation camera and receiving plane. Quantitative tests use Spinodoid.pyscene.
+sceneBuilder.importScene("SpinodoidMesh.pyscene")
+
+receiver = PBRTDiffuseMaterial("Slate")
+receiver.baseColor = float4(.072, .101, .145, 1.)
+plane = TriangleMesh()
+for x,z in ((-60.,-60.),(-60.,60.),(60.,60.),(60.,-60.)):
+    plane.addVertex(float3(x,-.5001,z),float3(0,1,0),float2(x,z))
+plane.addTriangle(0,1,2)
+plane.addTriangle(0,2,3)
+sceneBuilder.addMeshInstance(sceneBuilder.addNode("Slate"),sceneBuilder.addTriangleMesh(plane,receiver))

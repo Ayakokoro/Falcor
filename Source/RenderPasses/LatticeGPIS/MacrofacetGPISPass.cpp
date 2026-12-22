@@ -102,7 +102,8 @@ void MacrofacetGPISPass::applyOptions(Options options, bool reload)
         mpTrace.reset();
         mpField = std::move(replacement);
     }
-    if (mOptions.shaderballReference != options.shaderballReference || vdb != hasExtension(mOptions.sdfFile, "vdb"))
+    if (mOptions.shaderballReference != options.shaderballReference || mOptions.jointClipToBounds != options.jointClipToBounds ||
+        vdb != hasExtension(mOptions.sdfFile, "vdb"))
         mpTrace.reset();
     mOptions = std::move(options);
     mReset = true;
@@ -141,7 +142,7 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
     FALCOR_CHECK(bool(visibilityPair) == bool(cosinePair), "Connect visibilityPair and cosinePair together.");
     if (visibilityPair)
     {
-        FALCOR_CHECK(mOptions.sdfSunEnabled && !mOptions.shaderballReference && !mOptions.sdfPrimaryAlbedo &&
+        FALCOR_CHECK(mOptions.sdfSunEnabled && !mOptions.shaderballReference && !mOptions.sdfPrimaryAlbedo && !mOptions.sdfPrimaryNormals &&
                      !mpField->tabulated() && mOptions.phase != "conductor",
                      "Visibility probes require a sunlit mesh SDF and a sampled normal (Lambert or GGX).");
         FALCOR_CHECK(std::isfinite(length(mOptions.sdfProbeDirection)) && length(mOptions.sdfProbeDirection) > 1.e-6f,
@@ -168,7 +169,11 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
         if (visibilityPair) defines.add("GPIS_VISIBILITY_PAIR", "1");
         if (!mpField->tabulated()) defines.add("MACRO_VDB", "1");
         else if (mpField->tabulated()->hasWeave()) defines.add("GPIS_WEAVE", "1");
-        else if (mpField->tabulated()->hasJointGrid()) defines.add("GPIS_JOINT", "1");
+        else if (mpField->tabulated()->hasJointGrid())
+        {
+            defines.add("GPIS_JOINT", "1");
+            if (mOptions.jointClipToBounds) defines.add("GPIS_JOINT_CLIP", "1");
+        }
         if (!mpField->tabulated() && mpField->level(mpDevice, true)->hasSignedPhase())
             defines.add("GPIS_SIGNED_PHASE", "1");
         if (delta) defines.add("MACRO_DELTA", "1");
@@ -231,8 +236,9 @@ void MacrofacetGPISPass::execute(RenderContext* context, const RenderData& data)
     cb["gSunSkyScale"] = mOptions.sdfSunSkyScale;
     cb["gGroundAlbedo"] = mOptions.sdfGroundAlbedo;
     cb["gGroundHalfExtent"] = mOptions.sdfGroundEnabled ? mOptions.sdfGroundHalfExtent : 0.f;
-    cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo);
-    cb["gSdfPrimaryDistance"] = uint32_t(mOptions.sdfPrimaryDistance);
+    cb["gSdfPrimaryAlbedo"] = uint32_t(mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryNormals);
+    cb["gSdfPrimaryDistance"] = uint32_t(mOptions.sdfPrimaryDistance || mOptions.sdfPrimaryNormals);
+    cb["gSdfPrimaryNormals"] = uint32_t(mOptions.sdfPrimaryNormals);
     cb["gUseRussianRoulette"] = uint32_t(mOptions.useRussianRoulette);
     cb["gRussianRouletteStartBounce"] = mOptions.russianRouletteStartBounce;
     cb["gMaxBounces"] = mOptions.maxBounces;
@@ -304,8 +310,12 @@ void MacrofacetGPISPass::renderUI(Gui::Widgets& w)
     changed |= w.checkbox("Ground", o.sdfGroundEnabled);
     if (o.sdfGroundEnabled) changed |= w.var("Ground albedo", o.sdfGroundAlbedo, 0.f, 1.f, .01f);
     changed |= w.checkbox("Direct sunlight only", o.sdfDirectOnly);
-    changed |= w.checkbox("Show primary albedo", o.sdfPrimaryAlbedo);
-    if (o.sdfPrimaryAlbedo) changed |= w.checkbox("Primary distance in alpha", o.sdfPrimaryDistance);
+    changed |= w.checkbox("Show primary normals and distance", o.sdfPrimaryNormals);
+    if (!o.sdfPrimaryNormals)
+    {
+        changed |= w.checkbox("Show primary albedo", o.sdfPrimaryAlbedo);
+        if (o.sdfPrimaryAlbedo) changed |= w.checkbox("Primary distance in alpha", o.sdfPrimaryDistance);
+    }
     if (changed)
     {
         try { applyOptions(std::move(o), false); }

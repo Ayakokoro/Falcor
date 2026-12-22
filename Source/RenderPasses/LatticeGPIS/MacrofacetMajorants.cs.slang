@@ -50,7 +50,7 @@ Majorant cellRate(uint idx)
     float muMin = 3.4e38f, sigmaMax = 0.f;
     float lo = 3.4e38f, hi = -3.4e38f;
 #ifdef GPIS_JOINT
-    float angleMin = 1.6f, angleMax = 0.f;
+    float angleMin = 1.6f, angleMax = -1.6f;
 #endif
     [unroll] for (uint k = 0; k < 8; ++k)
     {

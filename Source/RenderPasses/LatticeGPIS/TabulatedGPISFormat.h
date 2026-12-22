@@ -25,7 +25,7 @@ struct JointPage
 };
 struct JointGeometry
 {
-    float mean, sigma, angle, minLength; // sigma * (cos(angle), sin(angle))
+    float mean, sigma, angle, minLength; // sigma * (cos(angle), sin(angle)), signed angle in [-pi/2, pi/2]
     float shortQ[4], longQ[4]; // xx yy zz xy
     float cross[4]; // short xz yz, long xz yz
 };

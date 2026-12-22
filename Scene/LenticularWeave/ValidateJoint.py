@@ -7,7 +7,7 @@ from time import perf_counter
 import falcor as f
 import numpy as np
 
-from Generate import HERE, OUT, YARN_SLOPE, atlas, linear, display, write_png
+from Generate import HERE, YARN_SLOPE, asset_dir, atlas, linear, display, write_png
 from RenderGPIS import SEED, view
 from RenderJoint import SCENE, LEVELS, joint_setup
 from Report import mask
@@ -29,7 +29,7 @@ def references(args):
     data = {}
     summary = {}
     for angle in args.angles:
-        source = OUT / "views" / key(angle)
+        source = asset_dir(args.yarn_slope) / "views" / key(angle)
         cached = False
         if angle != 180 and (source / "flat.npz").exists() and (source / "integrated.npz").exists():
             with np.load(source / "flat.npz") as r:

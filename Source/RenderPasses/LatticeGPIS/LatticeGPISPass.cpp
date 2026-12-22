@@ -258,6 +258,7 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("weaveDual", options.weaveDual);
     props.getTo("jointMaterialMode", options.jointMaterialMode);
     props.getTo("jointRaySpacing", options.jointRaySpacing);
+    props.getTo("jointClipToBounds", options.jointClipToBounds);
     props.getTo("latticeBaseEll", options.latticeBaseEll);
     props.getTo("latticePairCapacity", options.latticePairCapacity);
     props.getTo("latticeKnotSubdivisions", options.latticeKnotSubdivisions);
@@ -514,7 +515,7 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
                                   newVolume->hasCloudPair() != mpFixedVolume->hasCloudPair()));
     if (modeChanged || spatialChanged || weave != wasWeave || joint != wasJoint || tabulated != bool(mpField && mpField->tabulated()) ||
         options.sdfTransverseMode != mOptions.sdfTransverseMode ||
-        localChannels != mLocalChannels ||
+        localChannels != mLocalChannels || options.jointClipToBounds != mOptions.jointClipToBounds ||
         options.latticeMode != mOptions.latticeMode || options.latticePairCapacity != mOptions.latticePairCapacity ||
         options.cloudPairSpacing != mOptions.cloudPairSpacing ||
         knotSubdivisions != mActiveKnotSubdivisions || (knotSubdivisions && newField) ||
@@ -802,6 +803,7 @@ Properties LatticeGPISPass::getProperties() const
     props["weaveDual"] = mOptions.weaveDual;
     props["jointMaterialMode"] = mOptions.jointMaterialMode;
     props["jointRaySpacing"] = mOptions.jointRaySpacing;
+    props["jointClipToBounds"] = mOptions.jointClipToBounds;
     props["latticeBaseEll"] = mOptions.latticeBaseEll;
     props["latticePairCapacity"] = mOptions.latticePairCapacity;
     props["latticeKnotSubdivisions"] = mOptions.latticeKnotSubdivisions;
@@ -1031,6 +1033,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
             if (mpField->tabulated()->hasJointGrid())
             {
                 defines.add("GPIS_JOINT", "1");
+                if (mOptions.jointClipToBounds) defines.add("GPIS_JOINT_CLIP", "1");
                 defines.add("GPIS_MULTISCALE_ACF", "1");
                 defines.add("GPIS_GRADIENT_MOMENTS", "1");
             }

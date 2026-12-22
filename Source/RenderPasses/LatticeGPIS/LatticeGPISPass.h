@@ -105,6 +105,7 @@ private:
         bool weaveDual = true;
         uint32_t jointMaterialMode = 1; // 0 area mean, 1 joint, 2 joint with RGB residuals.
         bool jointRaySpacing = false; // Bound the shortest correlation length along the current ray.
+        bool jointClipToBounds = false; // Expose solid portions of a cut specimen at the box entry.
         float2 latticeBaseEll = float2(0.f); // Per object, zero selects the field's minimum length.
         uint32_t latticePairCapacity = 16; // Gaussian pairs per ray in the unified field shader.
         uint32_t latticeKnotSubdivisions = 0; // 1 or 2 reuses noise jets across voxels, 0 evaluates every face.

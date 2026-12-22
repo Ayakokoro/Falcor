@@ -1,0 +1,24 @@
+# In Falcor the 25.4 mm specimen is centered in a unit box.
+resin = PBRTDiffuseMaterial("Spinodoid / matte")
+resin.baseColor = float4(.53, .47, .38, 1.)
+mesh = TriangleMesh.createFromFile("Models/Specimen.ply.gz", True)
+sceneBuilder.addMeshInstance(sceneBuilder.addNode("Spinodoid"), sceneBuilder.addTriangleMesh(mesh, resin))
+
+sky = EnvMap("../EnvMap/White.exr")
+sky.intensity = .26
+sceneBuilder.envMap = sky
+sun = DirectionalLight("Key")
+sun.direction = float3(.55, -.83, -.63)
+sun.intensity = float3(3.2, 3., 2.8)
+sceneBuilder.addLight(sun)
+
+camera = Camera()
+camera.position = float3(2.3, 1.82, 4.5)
+camera.target = float3(0)
+camera.up = float3(0, 1, 0)
+camera.aspectRatio = 1.
+camera.frameHeight = 24.
+camera.focalLength = 73.
+camera.nearPlane = .01
+camera.farPlane = 100.
+sceneBuilder.addCamera(camera)

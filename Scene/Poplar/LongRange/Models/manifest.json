@@ -1,0 +1,87 @@
+{
+  "source": "../../Poplar-500.npz",
+  "fit": "calibrated4800",
+  "models": {
+    "macro-8": {
+      "sha256": "b7227d8e3b8eebc58dcc43b35e1f76e04eeff17f6a0d75a1348278e75ab93b03",
+      "bytes": 28961,
+      "seed": 17017,
+      "iterations": 4800,
+      "batch": 8192,
+      "min_angle": 0.0,
+      "max_angle": 0.0
+    },
+    "macro-16": {
+      "sha256": "00857bb5802a12a1fffe81f28a05bd7e199613f807df5372e698684e1c9a05cc",
+      "bytes": 203320,
+      "seed": 17017,
+      "iterations": 4800,
+      "batch": 8192,
+      "min_angle": 0.0,
+      "max_angle": 0.0
+    },
+    "macro-32": {
+      "sha256": "e7a46ad3dc7d59830c9e4d4f879928104b76b750133eefcea548aa90f15c8e17",
+      "bytes": 1560890,
+      "seed": 17017,
+      "iterations": 4800,
+      "batch": 8192,
+      "min_angle": 0.0,
+      "max_angle": 0.0
+    },
+    "dual-8": {
+      "sha256": "872160874a23eab9eb0c757994b8193f7bbe7ae222a3ec1f748c9680f430b285",
+      "bytes": 36675,
+      "seed": 17017,
+      "iterations": 4800,
+      "batch": 8192,
+      "min_angle": 0.0,
+      "max_angle": 1.4199999570846558
+    },
+    "dual-16": {
+      "sha256": "430c65545631870a0b420b689b56a83d089eab59caa6bfba12a0fdd9a51c7484",
+      "bytes": 243895,
+      "seed": 17017,
+      "iterations": 4800,
+      "batch": 8192,
+      "min_angle": 0.0,
+      "max_angle": 1.4199999570846558
+    },
+    "dual-32": {
+      "sha256": "832e4870ac1103d159e5e035dfb9c1e1b08b2a872c77833cc55a5d55614858c3",
+      "bytes": 1790905,
+      "seed": 17017,
+      "iterations": 4800,
+      "batch": 8192,
+      "min_angle": 0.0,
+      "max_angle": 1.4199999570846558
+    },
+    "free-8": {
+      "sha256": "eebe92a0f8b6486af6bb74cedfbe8b7edea85f003a9a65f425f804fbd5b046a6",
+      "bytes": 36780,
+      "seed": 17017,
+      "iterations": 4800,
+      "batch": 8192,
+      "min_angle": -1.4199999570846558,
+      "max_angle": 1.4199999570846558
+    },
+    "free-16": {
+      "sha256": "d5337570b74b70edabd0ec903e840d9a556fc9ff6d8053a5a15936a3014a6026",
+      "bytes": 245185,
+      "seed": 17017,
+      "iterations": 4800,
+      "batch": 8192,
+      "min_angle": -1.4199999570846558,
+      "max_angle": 1.4199999570846558
+    },
+    "free-32": {
+      "sha256": "5a0e568639dfe36d9095f964a9903833336fe670f614637549ca2538d1717586",
+      "bytes": 1794534,
+      "seed": 17017,
+      "iterations": 4800,
+      "batch": 8192,
+      "min_angle": -1.4199999570846558,
+      "max_angle": 1.4199999570846558
+    }
+  }
+}
