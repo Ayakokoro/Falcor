@@ -14,6 +14,11 @@
 #include <fstream>
 #include <iostream>
 #include <filesystem>
+#include <string_view>
+#if defined(MOANA_RIDGE)
+#include "moana_low_growth.h"
+#include "moana_ridge_colors.h"
+#endif
 #if defined(MOANA_WATER)
 #include "moana_water_path.h"
 #include "../../Source/RenderPasses/Voxelization/MoanaWater.h"
@@ -21,7 +26,6 @@
 #include <pbrt/util/scattering.h>
 #include <array>
 #include <cmath>
-#include <string_view>
 #endif
 
 namespace moana {
@@ -160,6 +164,9 @@ static void occludedCallback(const RTCOccludedFunctionNArguments* args) {
 
 static void addObject(PbrtScene& db,PbrtObject& src,uint32_t matBase, bool ocean) {
     if (src.placements.empty()||src.shapes.empty()) return;
+#if defined(MOANA_RIDGE)
+    ridge::colors.bind(db,src,unsigned(objects.size()));
+#endif
     auto ptr=std::make_unique<Object>();
     auto& obj=*ptr;
     obj.ocean=ocean;
@@ -271,7 +278,19 @@ pb::Primitive load() {
     if(!path||!root) throw std::runtime_error("Missing Moana entry list or asset root");
     std::ifstream list(path);
     if(!list)throw std::runtime_error("Could not open entry list");
+#if defined(MOANA_RIDGE)
+    if (auto path = std::getenv("MOANA_RIDGE_COLORS"))
+        ridge::colors.load(path);
+    if (const char *flag = std::getenv("MOANA_RIDGE_HEIGHT_BLEND"); flag && std::string_view(flag) == "1") {
+        if (!ridge::colors.side)
+            throw std::runtime_error("MOANA_RIDGE_HEIGHT_BLEND requires MOANA_RIDGE_COLORS");
+        ridge::colors.heightBlend = true;
+        std::cout << "Mountain B height blend: gray 0.5 at Y<=100, atlas at Y>=1000" << std::endl;
+    }
+    device=rtcNewDevice(std::getenv("MOANA_RIDGE_DEVICE"));
+#else
     device=rtcNewDevice(nullptr);
+#endif
     if (!device)throw std::runtime_error("Embree device unavailable");
     rtcSetDeviceErrorFunction(device,[](void*,RTCError error,const char* msg){
         std::cerr<<"Embree error "<<int(error)<<" "<<msg<<std::endl;
@@ -304,6 +323,12 @@ pb::Primitive load() {
                  <<" mesh instances "<<meshInstances<<" placed triangles "<<placedTris<<std::endl;
     }
     if(objects.empty()) throw std::runtime_error("Empty scene");
+#if defined(MOANA_RIDGE)
+    if (ridge::colors.side && ridge::colors.terrainID == RTC_INVALID_GEOMETRY_ID)
+        throw std::runtime_error("No Mountain B object found for MOANA_RIDGE_COLORS");
+    if (const char *file = std::getenv("MOANA_RIDGE_GROWTH"))
+        growth::attach(device, world, file);
+#endif
 #if defined(MOANA_WATER)
     if (waterD && waterObjects.empty()) throw std::runtime_error("Water D requires osOcean in MOANA_ENTRIES");
 #endif
@@ -397,6 +422,10 @@ pstd::optional<pb::ShapeIntersection> hit(const pb::Ray& r,float tMax,bool subme
     rtcInitIntersectContext(&ctx);
     rtcIntersect1(world,&ctx,&ray);
     if(ray.hit.geomID==RTC_INVALID_GEOMETRY_ID)return {};
+#if defined(MOANA_RIDGE)
+    if (ray.hit.geomID == growth::id)
+        return growth::interact(r, ray);
+#endif
     const auto& o=*objects[ray.hit.geomID];
     const auto& inst=o.instances[ray.hit.instID[0]];
     const auto x=inst.toWorld();
@@ -406,7 +435,14 @@ pstd::optional<pb::ShapeIntersection> hit(const pb::Ray& r,float tMax,bool subme
 #if defined(MOANA_WATER)
     if (waterD && o.ocean) checkWaterNormal(interaction,ray.hit);
 #endif
-    interaction.SetIntersectionProperties(materials[o.material[idx]],nullptr,nullptr,r.medium);
+    pb::Material material = materials[o.material[idx]];
+#if defined(MOANA_RIDGE)
+    if (ray.hit.geomID == ridge::colors.terrainID) {
+        // Transform the barycentric surface hit, including the instance placement.
+        material = ridge::colors.diffuse(idx,u,v,x(interaction.p()).y);
+    }
+#endif
+    interaction.SetIntersectionProperties(material,nullptr,nullptr,r.medium);
     return pb::ShapeIntersection{x(interaction),t};
 }
 } // namespace moana

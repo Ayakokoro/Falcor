@@ -76,17 +76,51 @@ struct CoastMaterial
 {
     float3 albedo;
     uint endTriangle;
+    uint firstTriangle;
+    uint colorOffset;
+    uint tileSide;
+    uint pad;
 };
 
 StructuredBuffer<CoastMaterial> coastMaterials;
+StructuredBuffer<float3> coastColors;
 
-float3 coastAlbedo(OceanHit hit)
+float3 sampleQuadColor(CoastMaterial surface, OceanHit hit)
+{
+    uint tri = hit.triangle - surface.firstTriangle;
+    uint side = surface.tileSide;
+    uint offset = surface.colorOffset + (tri >> 1) * side * side;
+    if (side == 1) return coastColors[offset];
+    // UV triangles (00, 10, 11) and (00, 11, 01).
+    float2 b = hit.uv;
+    float2 uv = (tri & 1u) == 0 ? float2(b.x + b.y, b.y) : float2(b.x, b.x + b.y);
+    float2 p = clamp(uv * float(side) - 0.5f, 0.f, float(side - 1));
+    uint2 lo = uint2(p);
+    uint2 hi = min(lo + 1u, side - 1u);
+    float2 t = frac(p);
+    uint row0 = offset + lo.y * side;
+    uint row1 = offset + hi.y * side;
+    return lerp(lerp(coastColors[row0 + lo.x], coastColors[row0 + hi.x], t.x),
+                lerp(coastColors[row1 + lo.x], coastColors[row1 + hi.x], t.x), t.y);
+}
+
+float3 coastAlbedo(OceanHit hit, float worldY)
 {
     // Global triangle IDs increase in manifest order, including the water prefix.
     for (uint i = 0; i < coastMaterialCount; ++i)
     {
         CoastMaterial surface = coastMaterials[i];
-        if (hit.triangle < surface.endTriangle) return surface.albedo;
+        if (hit.triangle < surface.endTriangle)
+        {
+            // Shift the transition uphill without changing its width or the ground geometry.
+            float blendY = worldY - terrainBlendOffset;
+            if (surface.tileSide == 0 || (terrainHeightBlend && blendY <= 100.f))
+                return surface.albedo;
+            float3 color = sampleQuadColor(surface, hit);
+            if (!terrainHeightBlend || blendY >= 1000.f) return color;
+            // Use the actual ground intersection, including after refraction.
+            return lerp(surface.albedo, color, smoothstep(100.f, 1000.f, blendY));
+        }
     }
     return 0.f;
 }

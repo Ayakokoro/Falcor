@@ -14,6 +14,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -113,6 +114,27 @@ def inspect(base, side):
                 sha256={s:sha(Path(str(base)+s)) for s in FILES})
 
 
+def publish_grid(tmp, dest, hashes):
+    """Stage on the grid volume before replacing files, even through a junction."""
+    def replace_files(base):
+        for suffix in FILES:
+            os.replace(str(base) + suffix, str(dest) + suffix)
+
+    if tmp.stat().st_dev == dest.parent.stat().st_dev:
+        replace_files(tmp)
+        return
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".stage-") as folder:
+        staged = Path(folder) / dest.name
+        for suffix in FILES:
+            copy = Path(str(staged) + suffix)
+            shutil.copyfile(str(tmp) + suffix, copy)
+            if sha(copy) != hashes[suffix]:
+                raise OSError(f"Failed to verify staged grid file {copy}")
+        replace_files(staged)
+    for suffix in FILES:
+        Path(str(tmp) + suffix).unlink()
+
+
 def bake(plan, args, *, work=WORK, out=OUT, tile_size=None):
     name, side = plan["name"], plan["side"]
     d = work / name
@@ -146,8 +168,7 @@ def bake(plan, args, *, work=WORK, out=OUT, tile_size=None):
     if result.returncode:
         raise RuntimeError(f"{name} returned {result.returncode}, see {log}")
     metrics = inspect(tmp, side)
-    for s in FILES:
-        os.replace(str(tmp)+s, str(dest)+s)
+    publish_grid(tmp, dest, metrics["sha256"])
     data = dict(name=name, file=dest.relative_to(out).as_posix(), key=key,
                 seconds=time.perf_counter()-t, side=side, **metrics)
     save(receipt, data)

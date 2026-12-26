@@ -1,0 +1,87 @@
+"""Flock-100M, frame 1. Shared camera and lights for the hybrid and triangle scenes."""
+import math
+import os
+
+from falcor import Camera, DiscLight, DistantLight, EnvMap, Transform, float3
+
+
+def nonnegative(name, default="1"):
+    scale = float(os.getenv(name, default))
+    if not math.isfinite(scale) or scale < 0:
+        raise ValueError(f"{name} must be finite and nonnegative")
+    return scale
+
+
+assets = "../../resource/comparison_bakes/Flock-100M/"
+if os.getenv("FLOCK_FULL_GLB") == "1":
+    # The GLB includes the hill and a punctual sun. Recreate the sun below
+    # as the same finite-angle DistantLight used for the voxel render.
+    sceneBuilder.importScene("../../Scene/Flock/Flock-100M.glb")
+    for imported_light in sceneBuilder.lights:
+        imported_light.active = False
+else:
+    sceneBuilder.importScene(assets + "ground.glb")
+
+# The panorama has already been converted to Falcor's world directions and
+# includes the Blender world strength. Leave its rotation at the identity.
+sky = EnvMap(assets + "forest.exr")
+sky.intensity = nonnegative("FLOCK_ENV_SCALE")
+sceneBuilder.envMap = sky
+
+# Blender (X,Y,Z) -> glTF (X,Z,-Y). The active camera is named "Morning • 53mm"
+# but has a 50 mm lens on a 36 mm wide sensor. The source uses a circular f/0.79 aperture.
+camera = Camera("Morning - 50 mm")
+camera.position = float3(0, 2.75, 10)
+camera.target = float3(0, 2.608440116, 9.010070324)
+camera.up = float3(0, 0.989929676, -0.141559884)
+camera.aspectRatio = 1.5
+camera.frameHeight = 24.0
+camera.focalLength = 50.0
+camera.focalDistance = 10.04
+fstop = nonnegative("FLOCK_FSTOP", "0.79")
+camera.apertureRadius = 0.05 / (2 * fstop) if fstop else 0.0
+camera.nearPlane = 0.1
+camera.farPlane = 1000.0
+sceneBuilder.addCamera(camera)
+sceneBuilder.selectedCamera = camera
+
+# World-space center, local +Z and local +Y in glTF space, diameter, watts, RGB.
+# The four Blender discs use normalized power and a full 180 degree spread.
+discs = [
+    ("Honey rim", (-3.42, 3.747, -1.411), (-0.689209, 0.666436, -0.284349),
+     (0.616064, 0.745562, 0.254171), 0.95, 1680, (1, 0.672, 0.34)),
+    ("Edge through meadow", (-1.83, 2.32, -2.23), (-0.531469, 0.54599, -0.647638),
+     (0.34636, 0.837791, 0.422067), 0.65, 185, (1, 0.77, 0.48)),
+    ("Soft sky", (4, 6, 1.7), (0.5668, 0.787851, 0.24089),
+     (-0.725084, 0.615865, -0.308161), 5, 670, (0.48, 0.71, 1)),
+    ("Bounce", (-1, 2, 4), (-0.226842, 0.353873, 0.907368),
+     (0.085827, 0.935293, -0.343308), 5, 224, (1, 0.9, 0.79)),
+]
+area_scale = nonnegative("FLOCK_AREA_SCALE")
+for name, center, axis_z, axis_y, diameter, power, color in discs:
+    # Transform's look-at points -Z toward the target. Falcor emits along
+    # local +Z, opposite to Blender, so aim the look-at along Blender's +Z.
+    radius = diameter / 2
+    xf = Transform(position=float3(0, 0, 0), target=float3(*axis_z),
+                   up=float3(*axis_y), scaling=float3(radius, radius, 1))
+    xf.translation = float3(*center)
+    light = DiscLight(name)
+    light.transformMatrix = xf.matrix
+    area = math.pi * radius**2
+    light.intensity = float3(*color) * (area_scale * power / (math.pi * area))
+    light.active = area_scale > 0
+    sceneBuilder.addLight(light)
+
+sun_scale = nonnegative("FLOCK_SUN_SCALE")
+sun = DistantLight("Morning sun")
+sun.direction = float3(0.576256, -0.386092, 0.720321)
+sun.angle = 0.032  # Falcor takes the half-angle in radians.
+sun.intensity = float3(1.0, 0.724, 0.414) * (16.5 * sun_scale)
+sun.active = sun_scale > 0
+sceneBuilder.addLight(sun)
+
+settings = sceneBuilder.renderSettings
+settings.useAnalyticLights = area_scale > 0 or sun_scale > 0
+settings.useEmissiveLights = False
+settings.useEnvLight = True
+sceneBuilder.renderSettings = settings

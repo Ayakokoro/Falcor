@@ -87,6 +87,8 @@ cbuffer CB
 #if USE_COAST_MESH
     uint coastFirstTriangle;
     uint coastMaterialCount;
+    bool terrainHeightBlend;
+    float terrainBlendOffset;
 #endif
 #endif
     float4 clearColor;
@@ -238,7 +240,7 @@ float3 evalVisibleSurface(RayMarchingSurface surface, HitResult hit, float3 l, f
     {
         // The mesh has no voxel payload, internal visibility mask or GGX lobe.
         CoastPoint pt = coastPoint(hit.placement.ocean, v);
-        return dot(pt.ng, l) > 0.f ? coastAlbedo(hit.placement.ocean) * (max(dot(pt.ns, l), 0.f) / Pi) : 0.f;
+        return dot(pt.ng, l) > 0.f ? surface.lobes[0].frostBite.diffuse * (max(dot(pt.ns, l), 0.f) / Pi) : 0.f;
     }
 #elif USE_SCENE_MESH
     if (hit.placement.instanceID == kSceneMeshInstance)
@@ -949,7 +951,7 @@ RayMarchingSurface hitSurface(HitResult hit, VisibleMaterialRecord material, flo
         sand.weights[0] = 1.f;
         sand.lobes[0].n = pt.ns;
         buildTBN(sand.lobes[0].t, sand.lobes[0].b, pt.ns);
-        sand.lobes[0].frostBite.init(coastAlbedo(hit.placement.ocean), 1.f);
+        sand.lobes[0].frostBite.init(coastAlbedo(hit.placement.ocean, pt.p.y), 1.f);
         sand.lobes[0].cookTorrence.init(float3(0.f), 1.f);
         return sand;
     }
@@ -1339,6 +1341,21 @@ PsOut renderPixel(float2 texCoord)
     texCoord = saturate(texCoord + jitter);
     float3 from = screenCoordToTraceSpace(texCoord, 0);
     float3 to = screenCoordToTraceSpace(texCoord, 1);
+    UniformSampleGenerator sg = UniformSampleGenerator(pixel, frameIndex);
+#if VOXEL_INSTANCED_SCENE
+    // Both ray endpoints are in world space. Pivot the jittered ray about
+    // its focal-plane intersection while preserving near/far clipping.
+    if (gScene.camera.data.apertureRadius > 0.f && gScene.camera.data.focalDistance > 0.f)
+    {
+        float2 u = Next2(sg);
+        float phi = 6.28318530718f * u.y;
+        float3 offset = gScene.camera.data.apertureRadius * sqrt(u.x) *
+            (cos(phi) * normalize(gScene.camera.data.cameraU) + sin(phi) * normalize(gScene.camera.data.cameraV));
+        float3 forward = normalize(gScene.camera.data.cameraW) / gScene.camera.data.focalDistance;
+        from += offset * (1.f - dot(from - gScene.camera.data.posW, forward));
+        to += offset * (1.f - dot(to - gScene.camera.data.posW, forward));
+    }
+#endif
     float3 delta = to - from;
     float3 direction = normalize(delta);
 #ifdef VOXEL_COVERAGE_VIEW
@@ -1353,7 +1370,6 @@ PsOut renderPixel(float2 texCoord)
     // tan(coneHalfAngle) = tan(HalfFovY) / pixelHeight at distance=1
     float coneTan = tanHalfFovY / pixelCount.y;
 
-    UniformSampleGenerator sg = UniformSampleGenerator(pixel, frameIndex);
 #if VOXEL_INSTANCED_SCENE
     InstanceRay ray = {};
     ray.origin = from;

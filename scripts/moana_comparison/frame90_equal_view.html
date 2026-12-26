@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Moana · Frame 90 等画质对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10171c;color:#eef3f7;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}main{width:min(1250px,94%);margin:auto;padding:32px 0 60px}h1{font-size:clamp(25px,4vw,40px);line-height:1.2;margin:8px 0}h2{font-size:20px;line-height:1.3;font-weight:600;margin:0 0 9px}p{margin:8px 0;color:#b7c7cd}a,.mint{color:#72ddbd}.amber{color:#ffbf78}small{color:#a9bbc4}.kicker{color:#86b2c3;letter-spacing:.2em;font-weight:700;font-size:12px}.bar{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin:14px 0}.spacer{flex:1}select,button{font:inherit;border:1px solid #486071;border-radius:6px;background:#203039;color:#eef6ff;padding:5px 12px;cursor:pointer}button:hover,button:focus,select:focus{border-color:#72ddbd}section{padding:22px;background:#17232b;border:1px solid #273944;border-radius:12px;margin-top:16px;overflow:auto}.charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}svg{display:block;width:100%;overflow:visible}svg text{font-size:12px;fill:#bdd0d7}svg circle{cursor:pointer}svg circle:hover{stroke:white;stroke-width:2px}table{width:100%;text-align:right;border-collapse:collapse;white-space:nowrap}th,td{padding:9px 12px;border-bottom:1px solid #30414b}th{color:#b8c8cf;font-weight:500}td:first-child,th:first-child{text-align:left}tr:last-child td{border-bottom:none}tbody tr:hover,tbody tr.selected{background:#233743}input[type=range]{accent-color:#e5fcfd;min-width:130px;flex:1}#viewer{position:relative;aspect-ratio:1280/540;overflow:hidden;cursor:ew-resize;touch-action:pan-y}#viewer img,#separator{position:absolute;top:0;left:0;width:100%;height:100%;user-select:none;pointer-events:none}#separator{background:white;width:2px;left:50%;box-shadow:0 0 5px #0008}.foot{font-size:14px}summary{cursor:pointer}details img{display:block;width:100%;margin-top:10px}#numbers{font-size:14px}#headline{color:#f4f5ea;font-size:16px}
+@media(max-width:800px){.charts{grid-template-columns:1fr;gap:0}section{padding:14px}th,td{padding:8px}body{font-size:14px}}
+</style>
+<main>
+<div class="kicker">MOANA / FRAME 90   1280 × 540</div>
+<h1>达到相同误差需要多久？</h1>
+<p>整岛 · Water D100 · 原生天空和六盏面光源 · Lambert 直接光照 · PBRT 4096 spp 独立参考</p>
+<div class="bar">
+<label>统计区域 <select id="roi"><option value="full">全图</option><option value="mountains">山坡</option><option value="forest">森林</option><option value="shrubs">近岸灌木</option></select></label>
+<label>目标 HDR-FLIP ≤ <select id="limit"></select></label>
+<span class="spacer"></span><b class="amber">● PBRT · CPU</b><b class="mint">● Falcor · GPU</b>
+</div>
+<div class="charts">
+<section><h2>采样数与误差</h2><div id="samples"></div></section>
+<section><h2>渲染时间与误差</h2><div id="time"></div></section>
+</div>
+<p class="foot">两图纵轴均为平均 HDR-FLIP，越低越好。横轴采用对数刻度。阴影显示三轮的样本标准差，虚线为选定阈值。悬停查看实测值，点击圆点可查看同采样数的图像。</p>
+<section><h2>各档首次稳定达标的用量</h2>
+<p id="headline"></p>
+<table><thead><tr><th>HDR-FLIP ≤</th><th class="amber">PBRT spp</th><th class="mint">Falcor spp</th><th>采样数比</th><th class="amber">PBRT 秒</th><th class="mint">Falcor 秒</th><th>耗时比</th></tr></thead><tbody id="results"></tbody></table>
+<p class="foot">从该档直到 512 spp 的所有实测均值都要达标。比值按 PBRT 除以 Falcor 计算。未达标的组合不计算比值，未在相邻档位之间插值。</p>
+</section>
+<section>
+<h2>第 1 轮图像对照</h2>
+<label><input type="checkbox" id="heat"> 查看两侧相对于参考图的 HDR-FLIP 热图</label>
+<div class="bar"><label>左图 <select id="left"></select></label><label>右图 <select id="right"></select></label><button id="matched">查看达标档</button><button id="ref">右图换成参考</button><button id="same">两侧 512 spp</button></div>
+<div id="viewer"><img id="rightImage" alt="右侧预览"><img id="leftImage" alt="左侧预览"><div id="separator"></div></div>
+<div class="bar"><span id="labelL"></span><input id="wipe" type="range" min="0" max="100" value="50" aria-label="左右图分界"><span id="labelR"></span></div>
+<p class="foot" id="comparison"></p>
+<details><summary>查看预先选定的统计区域</summary><p>框内保留叶片空隙、遮挡和背景。先计算整幅误差图，再对各框内像素取均值。近岸灌木由两个框按像素合并。</p><img src="../regions/preview.png" loading="lazy" alt="山坡、森林和近岸灌木的固定取样框"></details>
+</section>
+<section><h2>相同采样数下的实测均值</h2>
+<table id="numbers"><thead><tr><th>spp</th><th>方法</th><th>HDR-FLIP ± SD</th><th>秒 ± SD</th><th>MAE Y</th><th>RMSE Y</th><th>亮度偏差</th><th>噪声 RMS</th></tr></thead><tbody id="measurements"></tbody></table>
+</section>
+<section class="foot"><h2>如何解读</h2>
+<p id="reference"></p>
+<p>耗时为渲染阶段的实测值。项目版 PBRT 使用 30 个 CPU 线程和 Embree，Falcor 使用 RTX 5090、自动 LOD 和随机八叉树遍历。Falcor 预热 16 帧，在每个采样档位同步 GPU。两端计时均排除场景加载和结果文件写入。耗时比仅代表本次机器上两套实现的表现。</p>
+<p id="gpu"></p>
+<p>各档取三次独立序列的平均值。PBRT 每档重新配置 ZSobol，Falcor 对同一轮序列逐档取前缀。误差在每张图上单独计算。MAE、RMSE 和亮度偏差使用线性 Rec.709 亮度，噪声 RMS 是逐像素跨轮方差的平均值开平方。噪声下降并不保证体素近似产生的误差消失。</p>
+<div class="bar"><a href="metrics.csv">分档均值</a><a href="trials.csv">逐轮数据</a><a href="crossings.csv">达标档位</a><a href="../load.csv">系统负载</a><a href="../pbrt/ref.exr">参考 EXR</a><a href="../regions/regions.json">区域数据</a></div>
+</section>
+</main>
+<script>
+const data=__REPORT__;
+const $=id=>document.getElementById(id), methods=["pbrt","falcor"], names=["PBRT","Falcor"], colors=["#ffbf78","#72ddbd"];
+const choices=data.crossings.filter(c=>c.region==="full").map(c=>c.max_flip), budgets=data.rows.filter(r=>r.method==="pbrt"&&r.region==="full").map(r=>r.spp);
+const fmt=(v,n=3)=>v==null?"—":v.toFixed(n), ratio=v=>v?fmt(v,2)+"×":"—";
+const rows=()=>data.rows.filter(r=>r.region===$("roi").value), limits=()=>data.crossings.filter(c=>c.region===$("roi").value);
+const target=()=>limits().find(c=>c.max_flip===Number($("limit").value));
+function chart(id,field){
+ const table=rows(), width=548,height=285, x0=47, x1=528,y0=18,y1=247;
+ const maxY=Math.ceil(10*Math.max(.35,...table.map(r=>r.flip+r.flip_sd)))/10;
+ const xs=table.map(r=>Math.log2(r[field])),minX=Math.min(...xs),maxX=Math.max(...xs);
+ const x=u=>x0+(Math.log2(u)-minX)/(maxX-minX)*(x1-x0),y=u=>y1-u/maxY*(y1-y0);
+ let svg='<svg viewBox="0 0 '+width+' '+height+'" aria-label="HDR-FLIP"><g>';
+ for(let n=0;n<=maxY*10;n+=maxY>.66?2:1){
+  const yy=y(n/10);
+  svg+='<path stroke="#334957" d="M'+x0+' '+yy+'H'+x1+'"/><text x="3" y="'+(yy+4)+'">'+fmt(n/10,2)+'</text>';
+ }
+ const ticks=field==="spp"?budgets:[.01,.03,.1,.3,1,3,10,30,100,300,1000];
+ for(const t of ticks)if(x(t)>=x0-.01&&x(t)<=x1+.01){
+  svg+='<text text-anchor="middle" x="'+x(t)+'" y="269">'+t+(field==="seconds"?"s":"")+'</text>';
+ }
+ svg+='<path stroke="#e4eff5" stroke-dasharray="4 5" d="M'+x0+' '+y(target().max_flip)+'H'+x1+'"/>';
+ methods.forEach((m,i)=>{
+  const curve=table.filter(r=>r.method===m);
+  const pt=(r,sd=0)=>x(r[field])+','+y(r.flip+sd*r.flip_sd);
+  const band=curve.map(r=>pt(r,1)).concat(curve.slice().reverse().map(r=>pt(r,-1)));
+  svg+='<polygon points="'+band.join(" ")+'" fill="'+colors[i]+'" opacity=".24"/><polyline points="'+curve.map(r=>pt(r)).join(" ")+'" fill="none" stroke="'+colors[i]+'" stroke-width="2.5"/>';
+  for(const r of curve){
+   const active=target()[m+"_spp"]===r.spp;
+   svg+='<circle cx="'+x(r[field])+'" cy="'+y(r.flip)+'" r="'+(active?5.7:3.7)+'" fill="'+colors[i]+'" stroke="'+(active?"#fff":"#15232b")+'" onclick="same('+r.spp+')"><title>'+names[i]+' '+r.spp+' spp · '+fmt(r.seconds)+' s · FLIP '+fmt(r.flip,5)+'</title></circle>';
+  }
+ });
+ $(id).innerHTML=svg+"</g></svg>";
+}
+function redraw(){
+ chart("samples","spp");chart("time","seconds");
+ const t=target(), budget=(p)=>p==null?"未达标":p;
+ $("headline").textContent="目标 "+fmt(t.max_flip,2)+"　"+methods.map((m,i)=>names[i]+" "+(t[m+"_spp"]?t[m+"_spp"]+" spp，实测 "+fmt(t[m+"_flip"],4):"在测试范围内未达标")).join("　/　");
+ $("results").innerHTML=limits().map(c=>'<tr class="'+(c===t?"selected":"")+'"><td><button onclick="selectLimit('+c.max_flip+')">'+fmt(c.max_flip,2)+'</button></td><td>'+budget(c.pbrt_spp)+'</td><td>'+budget(c.falcor_spp)+'</td><td>'+ratio(c.spp_ratio)+'</td><td>'+fmt(c.pbrt_seconds)+'</td><td>'+fmt(c.falcor_seconds)+'</td><td>'+ratio(c.seconds_ratio)+'</td></tr>').join("");
+ $("measurements").innerHTML=rows().map(r=>{
+  const i=methods.indexOf(r.method);
+  return '<tr><td>'+r.spp+'</td><td style="color:'+colors[i]+'">'+names[i]+'</td><td>'+fmt(r.flip,4)+' ± '+fmt(r.flip_sd,4)+'</td><td>'+fmt(r.seconds)+' ± '+fmt(r.seconds_sd)+'</td><td>'+fmt(r.mae_y,5)+'</td><td>'+fmt(r.rmse_y,5)+'</td><td>'+fmt(r.bias_pct,2)+'%</td><td>'+fmt(r.noise_y,5)+'</td></tr>';
+ }).join("");
+ matched();
+}
+function show(){
+ const heat=$("heat").checked;
+ for(const [k,label] of [["left","labelL"],["right","labelR"]]){
+  const sel=$(k);
+  $(k+"Image").src=(heat&&sel.value!=="ref"?"error-":"")+sel.value+".png";
+  $(label).textContent=sel.selectedOptions[0].textContent;
+ }
+ const t=target(), pair=$("left").value==="pbrt-"+t.pbrt_spp&&$("right").value==="falcor-"+t.falcor_spp;
+ $("comparison").textContent=(pair?"两侧显示所选阈值的达标档。":(!t.seconds_ratio?"当前阈值没有成对的达标结果。":"当前为自选对照。"))+" 预览采用 0 EV 和 sRGB，拖动分界线查看细节。统计使用线性 EXR。";
+ if(heat)$("comparison").textContent="热图由 flip.exe 输出。紫黑表示误差低，橙黄表示误差高。选中参考图时仍显示参考画面。";
+}
+function same(n){$("left").value="pbrt-"+n;$("right").value="falcor-"+n;show()}
+function matched(){
+ const t=target();
+ $("matched").disabled=!t.seconds_ratio;
+ if(!t.seconds_ratio){same(512);return}
+ $("left").value="pbrt-"+t.pbrt_spp;$("right").value="falcor-"+t.falcor_spp;show()
+}
+function selectLimit(n){$("limit").value=String(n);redraw()}
+function wipe(n){
+ const p=Math.max(0,Math.min(100,n));
+ $("wipe").value=p;$("separator").style.left=p+"%";
+ $("leftImage").style.clipPath="inset(0 "+(100-p)+"% 0 0)";
+}
+for(const id of ["left","right"]){
+ const sel=$(id);
+ methods.forEach((m,i)=>budgets.forEach(s=>sel.add(new Option(names[i]+" · "+s+" spp",m+"-"+s))));
+ sel.add(new Option("PBRT · 4096 spp 参考","ref"));sel.onchange=show
+}
+$("viewer").onpointerdown=e=>{$("viewer").setPointerCapture(e.pointerId);move(e)};
+function move(e){const r=$("viewer").getBoundingClientRect();wipe(100*(e.clientX-r.left)/r.width)}
+$("viewer").onpointermove=e=>{if($("viewer").hasPointerCapture(e.pointerId))move(e)};
+$("wipe").oninput=e=>wipe(e.target.value);
+$("heat").onchange=show;
+$("matched").onclick=matched;$("ref").onclick=()=>{$("right").value="ref";show()};
+$("same").onclick=()=>same(512);
+for(const t of choices)$("limit").add(new Option(fmt(t,2),t));
+$("limit").onchange=redraw;$("roi").onchange=redraw;
+const f=data.flip_settings;
+const mode=data.gpu_recheck?"falcor-recheck":"falcor", before=data.load.filter(row=>row.stage==="before_"+mode).at(-1);
+$("gpu").textContent=(data.gpu_recheck?"GPU 复测。":"GPU 首测。")+(before?"启动前 GPU 利用率 "+before.gpu_pct+"%，已占用显存 "+before.vram_used_mib+" MiB。":"")+"详见系统负载记录。";
+$("reference").textContent="独立参考图使用 ZSobol 种子 312031，渲染用时 "+fmt(data.reference_seconds,1)+" 秒。所有图像用本地 flip.exe 计算 HDR-FLIP，固定 "+f.ppd+" PPD 和 ACES，参考图确定的 "+f.numExposures+" 档曝光范围为 "+fmt(f.startExposure,2)+" 至 "+fmt(f.stopExposure,2)+" EV。";
+wipe(50);selectLimit(.25);
+</script>
+</html>

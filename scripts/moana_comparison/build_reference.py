@@ -3,6 +3,8 @@
 --batch --water builds build/moana-water-pbrt/moana-pbrt.exe. Set MOANA_WATER_D=1
 at run time for the enhanced water. MOANA_WATER_DISTANCE overrides its length scale.
 Add --stage-only to leave a candidate executable beside the active water build.
+--ridge builds a separate CPU executable for ridge_reference.py.
+--ridge --water builds the independent ridge + water D executable under its water/ subdirectory.
 """
 import re
 import subprocess
@@ -15,9 +17,12 @@ source=repo/'build/isMountainA-pbrt-reference-src/src/pbrt/cpu'
 build=repo/'build/isMountainA-pbrt-reference-build'
 batch = '--batch' in sys.argv
 water = '--water' in sys.argv
-coast = batch or water or '--coast' in sys.argv
-work=repo/('build/moana-water-pbrt' if water else 'build/moana-batch-pbrt' if batch else 'build/moana-coast-pbrt' if coast else 'build/moana-frame90')
-work.mkdir(exist_ok=True)
+ridge = '--ridge' in sys.argv
+coast = batch or water or ridge or '--coast' in sys.argv
+work=repo/('build/moana-ridge-pbrt' if ridge else 'build/moana-water-pbrt' if water else 'build/moana-batch-pbrt' if batch else 'build/moana-coast-pbrt' if coast else 'build/moana-frame90')
+if ridge and water:
+    work = work / 'water'
+work.mkdir(exist_ok=True, parents=True)
 embree=Path('E:/syc/dyagn/build/vcpkg_installed/x64-windows')
 lsv=repo/'LargeSceneVoxelization'
 deps=lsv/'build/_deps'
@@ -133,6 +138,8 @@ if coast:
     compile_extra+=f'cl @"{work}/path.rsp"\nif errorlevel 1 exit /b 1\n'
     extra_obj=f'"{work}/integrators.obj" '
     cl+=' /DMOANA_COAST=1'
+if ridge:
+    cl+=' /DMOANA_RIDGE=1'
 cl+=f' /arch:AVX2 /bigobj /Fo"{work}/adapter.obj" "{work}/adapter.cpp"'
 link=flags('link')
 libs=link[link.index('RELEASE\\LIBPBRT.LIB'):link.index('/MANIFEST')].strip()

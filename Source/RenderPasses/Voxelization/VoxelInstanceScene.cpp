@@ -74,6 +74,12 @@ VoxelSceneManifest VoxelSceneManifest::read(const std::filesystem::path& path)
             FALCOR_CHECK(!file.empty(), "Empty coast mesh filename in {}", path.string());
             CoastSurface surface;
             surface.file = (path.parent_path() / file).lexically_normal();
+            if (coast.contains("quadColors"))
+            {
+                auto colors = std::filesystem::u8path(coast.at("quadColors").get<std::string>());
+                FALCOR_CHECK(!colors.empty(), "Empty ground quad color filename in {}", path.string());
+                surface.quadColors = (path.parent_path() / colors).lexically_normal();
+            }
             if (coast.contains("albedo"))
             {
                 const auto& color = coast.at("albedo");

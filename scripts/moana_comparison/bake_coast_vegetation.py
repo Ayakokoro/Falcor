@@ -39,7 +39,7 @@ def layout(grid, depth=10):
     return (*header[:4], *header[6:])
 
 
-def check(grid, original=None, *, lod_levels=3, expected_depth=10):
+def check(grid, original=None, *, lod_levels=3, expected_depth=10, visibility_mask=False):
     grid_layout = layout(grid, expected_depth)
     if original is not None and grid_layout != layout(original, expected_depth):
         raise ValueError("Original and vegetation grids are misaligned")
@@ -62,8 +62,16 @@ def check(grid, original=None, *, lod_levels=3, expected_depth=10):
         h = struct.unpack("<8I4Q4I", stream.read(80))
     pool = material.stat().st_size - 80 - payloads * 12
     if (h[:8] != (0x32544D56, 2, 80, 12, payloads, 8, depth, lod_levels) or h[8] != size
-            or h[10] != 0 or pool % 44 or not 0 < pool <= 44 * 8 * payloads):
+            or h[10] != (48 + 68 * payloads if visibility_mask else 0)
+            or pool % 44 or not 0 < pool <= 44 * 8 * payloads):
         raise ValueError("Invalid or mismatched vegetation material sidecar")
+    if visibility_mask:
+        mask = grid.with_suffix(".bin.vbm")
+        with mask.open("rb") as handle:
+            header = struct.unpack("<8I2Q", handle.read(48))
+        if (header != (0x314D4256, 1, 48, 68, 4, 32, payloads, 0, size, h[9])
+                or mask.stat().st_size != h[10]):
+            raise ValueError("Missing or mismatched visibility records")
     return dict(grid=str(grid), levels=baked, payloads=payloads, pitch=grid_layout[3],
                 active_lobes=pool // 44, bytes=size + material.stat().st_size)
 

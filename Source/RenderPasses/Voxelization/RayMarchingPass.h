@@ -61,6 +61,8 @@ private:
     bool mOceanEnabled = true;
     bool mWaterD = false;
     float mWaterDistance = MoanaWater::kDefaultDistance;
+    bool mTerrainHeightBlend = false;
+    float mTerrainBlendOffset = 0.f;
     bool mUseSceneMeshes = false; // Opaque Falcor triangles alongside instanced voxels.
     bool mLambertDiffuse = false;
     bool mFileListInitialized = false;

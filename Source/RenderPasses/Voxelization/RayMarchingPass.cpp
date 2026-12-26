@@ -230,6 +230,8 @@ Properties RayMarchingPass::getProperties() const
     props["internalVisibilityMode"] = mInternalVisibilityMode;
     props["waterD"] = mWaterD;
     props["waterDistance"] = mWaterDistance;
+    props["terrainHeightBlend"] = mTerrainHeightBlend;
+    props["terrainBlendOffset"] = mTerrainBlendOffset;
     props["backgroundColor"] = mClearColor;
     return props;
 }
@@ -249,6 +251,9 @@ void RayMarchingPass::setProperties(const Properties& props)
     const uint32_t maxTransmission = props.get("maxTransmission", mMaxTransmission);
     FALCOR_CHECK(maxTransmission <= 1024u, "maxTransmission must be in [0, 1024].");
     const bool waterD = props.get("waterD", mWaterD);
+    const bool terrainHeightBlend = props.get("terrainHeightBlend", mTerrainHeightBlend);
+    const float terrainBlendOffset = props.get("terrainBlendOffset", mTerrainBlendOffset);
+    FALCOR_CHECK(std::isfinite(terrainBlendOffset), "terrainBlendOffset must be finite.");
     const float waterDistance = props.get("waterDistance", mWaterDistance);
     FALCOR_CHECK(std::isfinite(waterDistance) && waterDistance > 0.f, "waterDistance must be finite and positive.");
     const uint32_t visibility = props.get("internalVisibilityMode", mInternalVisibilityMode);
@@ -268,6 +273,9 @@ void RayMarchingPass::setProperties(const Properties& props)
     mOptionsChanged |= waterD != mWaterD || waterDistance != mWaterDistance;
     mWaterD = waterD;
     mWaterDistance = waterDistance;
+    mOptionsChanged |= terrainHeightBlend != mTerrainHeightBlend || terrainBlendOffset != mTerrainBlendOffset;
+    mTerrainHeightBlend = terrainHeightBlend;
+    mTerrainBlendOffset = terrainBlendOffset;
     mOptionsChanged |= visibility != mInternalVisibilityMode;
     mInternalVisibilityMode = visibility;
     mOptionsChanged |= stochastic != mStochasticTraversal || reference != mStochasticTraversalReference ||
@@ -881,6 +889,11 @@ void RayMarchingPass::execute(RenderContext* pRenderContext, const RenderData& r
             if (mpOcean)
             {
                 mpOcean->bind(var);
+                if (mpOcean->coastTriangleCount)
+                {
+                    cb["terrainHeightBlend"] = mTerrainHeightBlend;
+                    cb["terrainBlendOffset"] = mTerrainBlendOffset;
+                }
                 cb["oceanEnabled"] = mOceanEnabled;
                 cb["oceanIor"] = mWaterD ? MoanaWater::kIor : mOceanIor;
                 cb["oceanSlope"] = float3(mWaterD ? MoanaWater::kNormalScale : 1.f, MoanaWater::kMinNormalY, MoanaWater::kMinHeight);
@@ -1094,7 +1107,17 @@ void RayMarchingPass::renderUI(Gui::Widgets& widget)
         widget.tooltip("Trace opaque scene meshes with the voxel instances in Default mode, including shadows.");
     }
     if (mpOcean && mpOcean->coastTriangleCount)
+    {
         widget.text(fmt::format("Coast mesh: {} triangles (Lambert)", mpOcean->coastTriangleCount));
+        mOptionsChanged |= widget.checkbox("Terrain height blend", mTerrainHeightBlend);
+        widget.tooltip("Blend textured terrain from its base albedo at low elevations to the full texture uphill.");
+        if (mTerrainHeightBlend)
+        {
+            mOptionsChanged |= widget.var("Terrain blend offset", mTerrainBlendOffset, -10000.f, 30000.f, 10.f);
+            widget.tooltip("Shift both elevations in world Y units. Zero restores the original 100 to 1000 range.");
+            widget.text(fmt::format("Blend range: Y = {:.0f} to {:.0f}", 100.f + mTerrainBlendOffset, 1000.f + mTerrainBlendOffset));
+        }
+    }
     if (mpOcean)
     {
         mOptionsChanged |= widget.checkbox("Ocean mesh", mOceanEnabled);

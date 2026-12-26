@@ -80,7 +80,7 @@ def check_manifest(filename, folder, matrices):
         del draws[(*prior, ())]
         grid = (folder / "grids" / (name + ".bin")).resolve()
         if name == "isBayCedarA1" and (grid, None) not in current:
-            grid = BASE / "isDunesB-instances/grids/isBayCedarA1-DunesB.bin"
+            grid = (BASE / "isDunesB-instances/grids/isBayCedarA1-DunesB.bin").resolve(strict=True)
         require(grid != prior[0] and (prior not in current), f"Old mixed grid retained for {name}")
         paths[name] = grid
         # New plants use automatic LOD even when DunesB is locked to LOD0.

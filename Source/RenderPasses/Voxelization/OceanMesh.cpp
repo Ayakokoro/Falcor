@@ -189,6 +189,31 @@ ref<RtAccelerationStructure> buildOceanAS(ref<Device> device, RenderContext* con
     context->submit(true);
     return result;
 }
+// RGP1 stores one square tile of linear RGB floats per pair of consecutive
+// triangles. The exporter checks the vertex order and UV layout of every pair.
+uint32_t loadQuadColors(const std::filesystem::path& path, uint32_t triangles, std::vector<float3>& texels)
+{
+    if (path.empty()) return 0;
+    static_assert(sizeof(float3) == 12);
+    std::ifstream file(path, std::ios::binary);
+    std::array<uint32_t, 4> header{};
+    file.read(reinterpret_cast<char*>(header.data()), sizeof(header));
+    const auto [magic, count, side, channels] = header;
+    FALCOR_CHECK(file && magic == 0x31504752 && count * 2ull == triangles && channels == 3 &&
+                 side >= 1 && side <= 16 && (side & (side - 1)) == 0, "Invalid ground quad colors in {}", path.string());
+    const uint64_t size = uint64_t(count) * side * side;
+    FALCOR_CHECK((size + texels.size()) * sizeof(float3) <= UINT32_MAX &&
+                 std::filesystem::file_size(path) == sizeof(header) + size * sizeof(float3),
+                 "Invalid ground quad color size in {}", path.string());
+    const size_t start = texels.size();
+    texels.resize(start + size);
+    file.read(reinterpret_cast<char*>(texels.data() + start), size * sizeof(float3));
+    FALCOR_CHECK(file.good(), "Could not read ground quad colors in {}", path.string());
+    for (size_t i = start; i < texels.size(); ++i)
+        FALCOR_CHECK(all(texels[i] >= 0.f) && all(texels[i] <= 1.f), "Invalid ground reflectance in {}", path.string());
+    logInfo("Ground quad colors: {} faces at {}x{} ({})", count, side, side, path.string());
+    return side;
+}
 } // namespace
 
 OceanMesh::OceanMesh(
@@ -225,20 +250,27 @@ OceanMesh::OceanMesh(
     {
         // All opaque surfaces share a single BLAS. Store one exclusive global
         // triangle end per material in the same order as the uploaded PLYs.
-        struct CoastMaterial { float3 albedo; uint32_t endTriangle; };
-        static_assert(sizeof(CoastMaterial) == 16);
+        struct CoastMaterial { float3 albedo; uint32_t endTriangle; uint32_t firstTriangle, colorOffset, tileSide, pad; };
+        static_assert(sizeof(CoastMaterial) == 32);
         std::vector<CoastMaterial> materials;
+        std::vector<float3> colors;
         uint32_t vertexBase = vertexCount, triangleBase = triangleCount;
         for (size_t i = 0; i < coast.size(); ++i)
         {
             coast[i].upload(context, vertices.get(), indices.get(), vertexBase, triangleBase);
             vertexBase += coast[i].vertexCount;
+            const uint32_t firstTriangle = triangleBase;
+            const uint32_t colorOffset = uint32_t(colors.size());
+            const uint32_t side = loadQuadColors(surfaces[i].quadColors, coast[i].triangleCount, colors);
             triangleBase += coast[i].triangleCount;
-            materials.push_back({surfaces[i].albedo, triangleBase});
+            materials.push_back({surfaces[i].albedo, triangleBase, firstTriangle, colorOffset, side, 0});
             logInfo("Ground: {} triangles ({})", coast[i].triangleCount, surfaces[i].file.string());
         }
         mCoastMaterials = device->createStructuredBuffer(sizeof(CoastMaterial), uint32_t(materials.size()),
             ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, materials.data());
+        if (colors.empty()) colors.emplace_back(0.f);
+        mCoastColors = device->createStructuredBuffer(sizeof(float3), uint32_t(colors.size()),
+            ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, colors.data());
     }
     context->resourceBarrier(vertices.get(), Resource::State::NonPixelShader);
     context->resourceBarrier(indices.get(), Resource::State::NonPixelShader);
@@ -306,6 +338,7 @@ void OceanMesh::bind(const ShaderVar& root) const
     if (mCoastMaterials)
     {
         root["coastMaterials"] = mCoastMaterials;
+        root["coastColors"] = mCoastColors;
         root["CB"]["coastFirstTriangle"] = triangleCount;
         root["CB"]["coastMaterialCount"] = mCoastMaterials->getElementCount();
     }
