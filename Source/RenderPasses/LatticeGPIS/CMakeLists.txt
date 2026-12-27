@@ -71,6 +71,15 @@ target_sources(LatticeGPISPass PRIVATE
     MacrofacetGPIS.cs.slang
     MacrofacetGPISPass.h
     MacrofacetGPISPass.cpp
+    ReCacheGPISPass.h
+    ReCacheGPISPass.cpp
+    ReCacheLayout.h
+    ReCacheLayout.cpp
+    ReCacheCommon.slang
+    ReCacheSetup.cs.slang
+    ReCacheCorners.cs.slang
+    ReCacheFlags.cs.slang
+    ReCacheTrace.cs.slang
     FlatWeavePass.h
     FlatWeavePass.cpp
     FlatWeave.cs.slang

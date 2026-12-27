@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_albedo, ground_half_extent,
            pair_capacity=16, lattice_base_ell=(0., 0.), default_renderer=None):
     name = folder.name
+    cloud = name == "ReCacheCloud"
     scene = folder / (name + ".pyscene")
     asset = folder / (name + ".gpis")
     # Keep the source aspect ratio. Frame size does not change the native volume.
@@ -19,25 +20,38 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
 
     def setup(graph, primary=False, renderer="lattice", **traversal):
         if not asset.is_file():
-            raise FileNotFoundError(f"Missing {asset}. Run python Scene/TungstenGPIS/Bake.py --scene {name} from the Falcor root.")
+            bake = "Scene/ReCacheCloud/Import.py" if cloud else f"Scene/TungstenGPIS/Bake.py --scene {name}"
+            raise FileNotFoundError(f"Missing {asset}. Run python {bake} from the Falcor root.")
+        if cloud and renderer != "recache":
+            raise ValueError("The ReCacheCloud launcher requires --renderer recache.")
         make_graph = run_path(str(ROOT / "scripts" / "LatticeGPIS.py"))["render_graph_LatticeGPIS"]
         if renderer == "lattice":
             traversal.setdefault("latticePairCapacity", pair_capacity)
             traversal.setdefault("latticeMode", 0)
             traversal.update(sdfBSDF="ggx", latticeBaseEll=lattice_base_ell, latticeSpacingInEll=.5,
                              kernelRadiusInEll=3., sdfSkyLighting=True)
-        elif renderer != "macrofacet":
-            raise ValueError("Expected renderer 'lattice' or 'macrofacet'.")
-        pass_type = "MacrofacetGPISPass" if renderer == "macrofacet" else "LatticeGPISPass"
+        if renderer in ("lattice", "macrofacet"):
+            traversal.update(useRussianRoulette=True, russianRouletteStartBounce=3)
+        elif renderer == "recache":
+            traversal.setdefault("kappa", 1. if name == "CoffeeMug" else 2.)
+            if name == "DragonGPIS" and not traversal.pop("directional", False):
+                traversal.update(sdfBSDF="conductor", quadSize=1.)
+            if cloud:
+                traversal.update(sdfBSDF="lambert")
+                traversal.setdefault("importanceSampleEnv", True)
+        else:
+            raise ValueError("Expected renderer 'lattice', 'macrofacet' or 'recache'.")
+        pass_type = {"lattice": "LatticeGPISPass", "macrofacet": "MacrofacetGPISPass",
+                     "recache": "ReCacheGPISPass"}[renderer]
         # GPIS traces the fields from the binary. The .pyscene supplies the camera
-        # and HDR environment. Approximate the local emitters by one distant key.
+        # and HDR environment. The Dragon ReCache preset also uses the source square emitter.
         return make_graph(
             graph=graph, renderer=pass_type, sdfFile=str(asset.resolve(strict=True)),
-            sdfUseSceneEnvMap=True, sdfSunEnabled=True,
+            sdfUseSceneEnvMap=True, sdfSunEnabled=not cloud and not traversal.get("quadSize"),
             sdfSunDirection=f.float3(*sun_direction), sdfSunIrradiance=f.float3(*sun_irradiance),
-            sdfSunSkyScale=1.0, sdfGroundEnabled=not primary,
+            sdfSunSkyScale=1.0, sdfGroundEnabled=not primary and not cloud,
             sdfGroundAlbedo=f.float3(*ground_albedo), sdfGroundHalfExtent=ground_half_extent,
-            useRussianRoulette=True, russianRouletteStartBounce=3, sdfPrimaryAlbedo=primary,
+            sdfPrimaryAlbedo=primary,
             **traversal,
         )
 
@@ -56,15 +70,21 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         def set_lattice_mode(mode):
             """Switch between single (0), Tungsten (1) and gradient variance matching (2)."""
             if renderer != "lattice":
-                raise ValueError("Lattice mode is unavailable in the Macrofacet renderer.")
+                raise ValueError("Lattice mode requires the Lattice renderer.")
             if type(mode) is not int or mode not in (0, 1, 2):
                 raise ValueError("Expected lattice mode 0, 1 or 2.")
             graph.get_pass("GPIS").set_properties({"latticeMode": mode})
 
         return set_lattice_mode
 
-    parser = argparse.ArgumentParser(description=f"Render {name} with Lattice GPIS or an analytic macrofacet medium.")
-    parser.add_argument("--renderer", choices=("lattice", "macrofacet"), default=default_renderer or "lattice")
+    parser = argparse.ArgumentParser(description=f"Render {name} with Lattice GPIS, Macrofacet or ReCache.")
+    parser.add_argument("--renderer", choices=("lattice", "macrofacet", "recache"), default=default_renderer or "lattice")
+    parser.add_argument("--kappa", type=float, help="ReCache voxels per correlation length. Default 2, CoffeeMug 1.")
+    parser.add_argument("--max-scatters", type=int, help="ReCache scattering events. Default 2.")
+    parser.add_argument("--freeze-realization", action="store_true", help="ReCache diagnostics, trace one fixed surface.")
+    parser.add_argument("--tile-bound", action="store_true", help="ReCache paper's per-tile mean gradient bound.")
+    parser.add_argument("--cosine-env", action="store_true", help="Cloud diagnostics using cosine-weighted environment proposals.")
+    parser.add_argument("--directional", action="store_true", help="Use the existing Dragon GGX and directional light with ReCache.")
     parser.add_argument("--phase", choices=("conductor", "ggx"), help="Macrofacet scattering. Defaults to ideal conductor.")
     parser.add_argument("--tracking", choices=("integral", "delta", "fixed"),
                         help="Macrofacet tracking. Use fixed for pointwise delta with fixed 4^3 bounds on all rays.")
@@ -125,6 +145,18 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
             stem += "-direct"
     elif args.phase or args.tracking or args.max_bounces is not None or args.direct_only:
         parser.error("--phase, --tracking, --max-bounces and --direct-only require --renderer macrofacet.")
+    if args.renderer == "recache":
+        if args.cosine_env and not cloud:
+            parser.error("--cosine-env is for the ReCacheCloud preset.")
+        if args.directional and name != "DragonGPIS":
+            parser.error("--directional only applies to ReCache Dragon.")
+        if (args.denoise != "off" or args.lattice_mode or args.pair_capacity != pair_capacity or args.knot_subdivisions
+                or args.adaptive_steps or args.no_octree or args.octree_leaf_size is not None):
+            parser.error("ReCache uses its own two-level grid. Disable lattice, octree and denoiser options.")
+        stem += "-recache" + ("-frozen" if args.freeze_realization else "")
+    elif (args.kappa is not None or args.max_scatters is not None or args.freeze_realization or args.directional
+          or args.tile_bound or args.cosine_env):
+        parser.error("ReCache options require --renderer recache.")
     if args.lattice_mode:
         stem += f"-lattice{args.lattice_mode}"
     if args.octree_leaf_size is not None:
@@ -162,6 +194,16 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         traversal.update(latticePairCapacity=args.pair_capacity, latticeMode=args.lattice_mode,
                          latticeKnotSubdivisions=args.knot_subdivisions, latticeAdaptiveSteps=args.adaptive_steps,
                          latticeNodeSigma=args.node_sigma)
+    elif args.renderer == "recache":
+        traversal = dict(freezeRealization=args.freeze_realization, voxelSlope=not args.tile_bound)
+        if cloud:
+            traversal["importanceSampleEnv"] = not args.cosine_env
+        if args.directional:
+            traversal["directional"] = True
+        if args.kappa is not None:
+            traversal["kappa"] = args.kappa
+        if args.max_scatters is not None:
+            traversal["maxScatters"] = args.max_scatters
     else:
         traversal.update(phase=args.phase or "conductor", tracking=args.tracking or "integral", sdfDirectOnly=args.direct_only)
         if args.max_bounces is not None:
@@ -169,7 +211,7 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
                 parser.error("--max-bounces must be in [0, 128].")
             traversal["maxBounces"] = args.max_bounces
     if args.octree_sigma is not None:
-        traversal["tabulatedOctreeSigma"] = args.octree_sigma
+        traversal["band" if args.renderer == "recache" else "tabulatedOctreeSigma"] = args.octree_sigma
     graph = setup(app.create_render_graph(name), args.primary, renderer=args.renderer, denoise=args.denoise, **traversal)
     hdr_output = "Accumulate.output" if args.denoise == "off" else "Denoise.output"
     graph.mark_output(hdr_output)
@@ -190,6 +232,11 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     preview = graph.get_output("Filmic.dst").to_numpy().reshape(height, width, 4)
     write_png = run_path(str(ROOT / "Scene" / "MountainCloud" / "RenderSunrise.py"))["write_png"]
     write_png(output, preview)
+    if args.renderer == "recache":
+        opts = graph.get_pass("GPIS").properties
+        label = f"ReCache kappa {opts['kappa']}, {opts['maxScatters']} scatter events, frozen {opts['freezeRealization']}"
+        print(f"{output} ({width} x {height}, {args.samples} spp, {label})", flush=True)
+        return
     label = (f"lattice mode {args.lattice_mode}, adaptive steps requested {args.adaptive_steps}" if args.renderer == "lattice"
              else f"macrofacet {traversal['phase']} {traversal['tracking']}")
     if args.no_octree:

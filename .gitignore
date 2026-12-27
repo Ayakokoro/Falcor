@@ -71,6 +71,7 @@
 !/Scene/WeatheredStatue/StatueClosed.obj
 /Scene/WeatheredStatue/Statue_1.png
 !/Scene/TungstenGPIS/
+!/Scene/ReCacheCloud/
 !/Scene/ShaderballGPIS/
 !/Scene/CorrelatedLayers/
 # Regenerate the large, local grid payloads with Scene/TungstenGPIS/Bake.py.

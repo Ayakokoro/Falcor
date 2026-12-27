@@ -1,6 +1,7 @@
 #include "LatticeGPISPass.h"
 #include "BakedGPISPass.h"
 #include "MacrofacetGPISPass.h"
+#include "ReCacheGPISPass.h"
 #include "FlatWeavePass.h"
 #include "MeshSDFBake.h"
 #include "MountainGPISBake.h"
@@ -94,6 +95,7 @@ extern "C" FALCOR_API_EXPORT void registerPlugin(PluginRegistry& registry)
     registry.registerClass<RenderPass, LatticeGPISPass>();
     registry.registerClass<RenderPass, BakedGPISPass>();
     registry.registerClass<RenderPass, MacrofacetGPISPass>();
+    registry.registerClass<RenderPass, ReCacheGPISPass>();
     registry.registerClass<RenderPass, FlatWeavePass>();
     ScriptBindings::registerBinding([](pybind11::module& m) {
         m.def("read_mesh_acf_stats", &MeshSDF::readAcfStats, pybind11::arg("path"),

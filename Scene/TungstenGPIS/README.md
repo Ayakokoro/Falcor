@@ -1,5 +1,7 @@
 # Tungsten GPIS 场景
 
+三维共享随机场可以通过 [ReCacheGPISPass](ReCache.md) 渲染。用 Mogwai 打开 [Dragon 的 ReCache 入口](../DragonGPIS/RenderReCache.py)，或给原有渲染脚本添加 `--renderer recache`。原来的默认渲染器保持不变。
+
 在 Mogwai 中打开对应目录的 `RenderGPIS.py`。它会加载同名的 `.gpis` 网格与 `.pyscene`，并创建 LatticeGPISPass、累积和色调映射。单独打开 `.pyscene` 时只能看到相机、环境和辅助网格。原来的 `Scene/Dragon` 仍可用于三角形网格渲染。
 
 | 入口 | 隐式对象 | 均值网格节点数 | 世界步长 | 最短与最长相关长度 |

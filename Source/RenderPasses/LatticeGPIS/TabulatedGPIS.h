@@ -9,6 +9,13 @@ class TabulatedGPIS
 public:
     TabulatedGPIS(Falcor::ref<Falcor::Device> device, const std::filesystem::path& path);
     Falcor::AABB bounds() const { return mBounds; }
+    uint32_t objectCount() const { return mHeader.objectCount; }
+    const TabulatedFormat::ObjectHeader& header(uint32_t id) const { return mObjects[id].header; }
+    Falcor::float3 validCells(uint32_t id) const
+    {
+        const auto& v = mObjects[id].validCells;
+        return Falcor::float3(v[0], v[1], v[2]);
+    }
     void bind(const Falcor::ShaderVar& field) const;
     void prepareOctree(Falcor::ref<Falcor::Device> device, float band, uint32_t leafSize);
     void prepareNodeBounds(Falcor::ref<Falcor::Device> device, float spacingInEll, float radiusInEll);
