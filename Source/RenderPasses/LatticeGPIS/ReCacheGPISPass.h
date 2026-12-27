@@ -8,11 +8,11 @@
 
 using namespace Falcor;
 
-/** One fresh, globally shared 3D realization per sample. The pass emits one linear HDR sample. */
+/** Cached or directly evaluated Global GPIS. Outputs one linear HDR sample per pixel. */
 class ReCacheGPISPass : public RenderPass
 {
 public:
-    FALCOR_PLUGIN_CLASS(ReCacheGPISPass, "ReCacheGPISPass", "Trace one shared sparse-convolution GPIS realization per sample.");
+    FALCOR_PLUGIN_CLASS(ReCacheGPISPass, "ReCacheGPISPass", "Trace cached ReCache or uncached March3D sparse-convolution fields.");
     static ref<ReCacheGPISPass> create(ref<Device> device, const Properties& props)
     {
         return make_ref<ReCacheGPISPass>(device, props);
@@ -36,6 +36,8 @@ private:
         uint32_t maxScatters = 2, seed = 0;
         bool skipEmpty = true, freezeRealization = false;
         bool voxelSlope = true;
+        bool march3D = false, marchShared = false;
+        float marchStepInEll = .125f;
         bool sdfSunEnabled = false, sdfSkyLighting = true, sdfUseSceneEnvMap = true;
         std::string sdfBSDF = "ggx";
         float3 quadCenter = float3(0.f, 5.f, 0.f);
@@ -59,6 +61,9 @@ private:
             ar("seed", seed);
             ar("skipEmpty", skipEmpty);
             ar("voxelSlope", voxelSlope);
+            ar("march3D", march3D);
+            ar("marchShared", marchShared);
+            ar("marchStepInEll", marchStepInEll);
             ar("freezeRealization", freezeRealization);
             ar("sdfSunEnabled", sdfSunEnabled);
             ar("sdfBSDF", sdfBSDF);

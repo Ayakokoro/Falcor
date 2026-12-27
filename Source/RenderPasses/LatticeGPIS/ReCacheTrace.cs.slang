@@ -9,11 +9,17 @@ ParameterBlock<EnvMap> gSceneEnvMap;
 
 struct ReCacheParams
 {
+#ifdef RC_MARCH3D
+    uint realizationSeed, marchShared;
+    float marchStepInEll;
+#else
     uint4 dims[2];
     float2 widths;
+    uint skipEmpty;
+#endif
     uint2 frameDim;
     float3 cameraPosition, cameraU, cameraV, cameraW;
-    uint frameSeed, skipEmpty, maxScatters, primary, distance, normals;
+    uint frameSeed, maxScatters, primary, distance, normals;
     float3 sun, irradiance;
     float sky;
     float3 ground;
@@ -25,12 +31,14 @@ struct ReCacheParams
 #endif
 };
 uniform ReCacheParams CB;
+#ifndef RC_MARCH3D
 StructuredBuffer<RCTile> gTiles;
 StructuredBuffer<int> gTileMap;
 StructuredBuffer<uint> gActiveTiles, gActiveVoxels;
 StructuredBuffer<float4> gCorners;
 #ifdef RC_VOXEL_SLOPE
 StructuredBuffer<uint2> gIntervals;
+#endif
 #endif
 RWTexture2D<float4> gOutput;
 
@@ -59,6 +67,9 @@ float3 rcMeanGradient(float3 uv, float3 texel, float h, uint id)
                   rcMean(uv+z,id) - rcMean(uv-z,id)) * (.5f/h);
 }
 
+#ifdef RC_MARCH3D
+#include "March3D.slang"
+#else
 float rcMax4(float4 v) { return max(max(v.x,v.y),max(v.z,v.w)); }
 
 struct RCNoise
@@ -207,7 +218,7 @@ bool rcTile(uint index, uint id, float3 o, float3 d, float3 invDir, int3 directi
     return false;
 }
 
-bool rcTrace(float3 o, float3 d, float limit, bool shadow, out RCHit hit)
+bool rcTrace(float3 o, float3 d, float limit, bool shadow, uint fieldSeed, out RCHit hit)
 {
     hit = {};
     hit.t = limit;
@@ -248,6 +259,8 @@ bool rcTrace(float3 o, float3 d, float limit, bool shadow, out RCHit hit)
     }
     return found;
 }
+
+#endif
 
 float3 rcSky(float3 d)
 {
@@ -354,6 +367,14 @@ void main(uint3 thread : SV_DispatchThreadID)
     if (any(pixel >= CB.frameDim)) return;
     uint seed;
     float3 d = normalize(gpisCameraRay(pixel, CB.frameDim, CB.frameSeed, CB.cameraU, CB.cameraV, CB.cameraW, seed));
+    uint fieldSeed = 0;
+#ifdef RC_MARCH3D
+    // Draw one field per (pixel,sample), not per bounce. Shared mode is
+    // a diagnostic that uses exactly the seed of ReCache's corner pass.
+    uint pixelID = pixel.y * CB.frameDim.x + pixel.x;
+    fieldSeed = CB.marchShared != 0 ? CB.realizationSeed :
+        latticeHash(pixelID ^ latticeHash(CB.realizationSeed + 0xd1b54a35u));
+#endif
     float3 o = CB.cameraPosition;
     float3 L = 0.f, weight = 1.f;
     float escapeWeight = 1.f;
@@ -375,7 +396,14 @@ void main(uint3 thread : SV_DispatchThreadID)
         limit = min(limit,emitter);
 #endif
         RCHit hit;
-        bool surface = rcTrace(o,d,limit,false,hit);
+        bool surface = rcTrace(o,d,limit,false,fieldSeed,hit);
+#ifdef RC_MARCH3D
+        if (surface && hit.id == kRCAbsorbed)
+        {
+            if (CB.primary != 0) { gOutput[pixel] = float4(0.f,0.f,0.f,CB.distance != 0 ? -1.f : 0.f); return; }
+            break;
+        }
+#endif
 #ifdef RC_QUAD
         if (!surface && emitter < plane)
         {
@@ -485,7 +513,7 @@ void main(uint3 thread : SV_DispatchThreadID)
             if (cosL > 0.f && rcGround(o,l) >= shadowLimit && any(light > 0.f))
             {
                 RCHit unused;
-                if (!rcTrace(o,l,shadowLimit,true,unused))
+                if (!rcTrace(o,l,shadowLimit,true,fieldSeed,unused))
                 {
                     float pdf = cosL * .31830988618f;
                     float3 response = albedo * pdf;

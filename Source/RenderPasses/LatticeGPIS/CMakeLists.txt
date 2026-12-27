@@ -76,6 +76,8 @@ target_sources(LatticeGPISPass PRIVATE
     ReCacheLayout.h
     ReCacheLayout.cpp
     ReCacheCommon.slang
+    ReCacheConvolution.slang
+    March3D.slang
     ReCacheSetup.cs.slang
     ReCacheCorners.cs.slang
     ReCacheFlags.cs.slang

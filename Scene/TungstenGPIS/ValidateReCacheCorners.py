@@ -1,7 +1,7 @@
 """Run python -B Scene/TungstenGPIS/ValidateReCacheCorners.py after a Release build.
 
-Compare the production shared-memory kernel with direct double-precision
-summation, using two neighboring tiles, sigma=1, ell=1.5 and minEll=1.
+Compare cached corners and direct 3D queries with double-precision summation.
+Check tile seams, query order and realization seed replay.
 """
 import itertools
 import math
@@ -13,6 +13,7 @@ import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[2]
+SHADERS = ROOT / "Source/RenderPasses/LatticeGPIS"
 SEED = 1234
 MASK = 0xffffffff
 
@@ -37,17 +38,26 @@ def uniforms(cell, level_seed):
         state = (state * 6364136223846793005 + 1) & 0xffffffffffffffff
 
 
-def reference(p):
+def reference(p, sigma, ell, ell_min, object_id, seed):
     result = np.zeros(4)
-    ell = 1.5
+    if sigma <= 0:
+        return result
+    ell = max(ell, ell_min)
     radius = 3 * ell / math.sqrt(2)
-    for level, weight in enumerate((1/3, 2/3)):
-        seed = hash32(SEED + 0x1cda39a1) ^ (level * 0x9e3779b9)
-        h = 3 * 2**level / math.sqrt(2)
-        norm = weight * math.sqrt((2/math.pi)**1.5 * (h/ell)**3 / 10)
+    first = math.floor(math.log2(ell / ell_min))
+    a = ell / (ell_min * 2**first) - 1
+    if a < 1e-3 or a > 1 - 1e-3:
+        a = round(a)
+    base = hash32((seed + object_id * 0x85ebca6b + 0x1cda39a1) & MASK)
+    for level, weight in enumerate(((1-a)/(1+a), 2*a/(1+a)), start=first):
+        if weight == 0:
+            continue
+        level_seed = base ^ ((level * 0x9e3779b9) & MASK)
+        h = 3 * ell_min * 2**level / math.sqrt(2)
+        norm = sigma * weight * math.sqrt((2/math.pi)**1.5 * (h/ell)**3 / 10)
         axes = [range(math.floor((x-radius)/h), math.floor((x+radius)/h)+1) for x in p]
         for cell in itertools.product(*axes):
-            u = uniforms(cell, seed)
+            u = uniforms(cell, level_seed)
             for _ in range(10):
                 z, y, x = next(u), next(u), next(u)
                 d = (np.array(cell) + (x, y, z)) * h - p
@@ -60,7 +70,26 @@ def reference(p):
     return result
 
 
-def gpu():
+def make_queries(corners):
+    # Each row holds offset.xyz, sigma, ell, ellMin, objectID and padding.
+    rng = np.random.default_rng(SEED)
+    queries = np.zeros((len(corners) + 32, 8), dtype=np.float32)
+    queries[:len(corners), :3] = np.asarray(corners)[:, ::-1] * .5
+    queries[:len(corners), 3:6] = (1., 1.5, 1.)
+    q = queries[len(corners):]
+    q[:, :3] = rng.uniform(-2., 8., size=(len(q), 3))
+    q[:, 3] = rng.uniform(.2, 1., size=len(q))
+    q[:, 5] = rng.choice([.5, 1., 1.5], size=len(q))
+    q[:, 6] = np.arange(len(q)) % 2
+    ratios = rng.uniform(1., 6., size=len(q))
+    # Cover the minimum length clamp, both blend cutoffs and octave changes.
+    ratios[:6] = (.75, 1., 1.0005, 1.9995, 2., 4.)
+    q[:, 4] = q[:, 5] * ratios
+    q[-1, 3] = 0.
+    return queries
+
+
+def gpu(queries):
     release = ROOT / "build/windows-vs2022/bin/Release"
     os.environ["PATH"] = str(release) + os.pathsep + os.environ["PATH"]
     sys.path.insert(0, str(release / "python"))
@@ -69,10 +98,11 @@ def gpu():
 
     # Python ShaderVar lacks indexed uniform writes. Substitute only field
     # inputs in memory, compiling all generation code from the original file.
-    path = ROOT / "Source/RenderPasses/LatticeGPIS/ReCacheCorners.cs.slang"
+    path = SHADERS / "ReCacheCorners.cs.slang"
     source = path.read_text(encoding="utf8")
     for key, value in {
         '"ReCacheCommon.slang"': '"' + path.with_name("ReCacheCommon.slang").as_posix() + '"',
+        '"ReCacheConvolution.slang"': '"' + path.with_name("ReCacheConvolution.slang").as_posix() + '"',
         "gField.clipLevels[id].xyz": "float3(0.f)",
         "gField.objectParams[id].x": "1.f",
         "rcParameters(objectOrigin + offset, id)": "float2(1.f, 1.5f)",
@@ -105,16 +135,61 @@ def gpu():
     args.gCorners = corners
     args.gChunkCount = args.gRowWidth = len(chunks)
     shader.execute(threads_x=256 * len(chunks))
-    return corners.to_numpy().view(np.float32).reshape(2, 17, 17, 17, 4).copy()
+    cached = corners.to_numpy().view(np.float32).reshape(2, 17, 17, 17, 4).copy()
+
+    source = f'''#include "{SHADERS.as_posix()}/GPISCameraRay.slang"
+#include "{SHADERS.as_posix()}/ReCacheConvolution.slang"
+struct Probe {{ float4 offsetSigma, params; }};
+StructuredBuffer<Probe> gProbes;
+RWStructuredBuffer<float4> gResults;
+uniform uint gCount, gSeed;
+[numthreads(32, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{{
+    if (tid.x >= gCount) return;
+    Probe p = gProbes[tid.x];
+    gResults[tid.x] = rcDirectNoise(p.offsetSigma.xyz, p.offsetSigma.w, p.params.x,
+                                     p.params.y, uint(p.params.z), gSeed);
+}}
+'''
+    direct = f.ComputePass(device, string=source, cs_entry="main")
+    results = device.create_structured_buffer(struct_size=16, element_count=len(queries),
+                                              bind_flags=srv | f.ResourceBindFlags.UnorderedAccess)
+    direct.globals.gResults = results
+    direct.globals.gCount = len(queries)
+
+    def evaluate(points, seed):
+        direct.globals.gProbes = upload(points)
+        direct.globals.gSeed = seed
+        direct.execute(threads_x=len(points))
+        return results.to_numpy().view(np.float32).reshape(-1, 4).copy()
+
+    values = evaluate(queries, SEED)
+    changed = evaluate(queries, SEED + 1)
+    order = np.random.default_rng(SEED).permutation(len(queries))
+    replay = evaluate(queries[order], SEED)
+    if not np.array_equal(replay, values[order]):
+        raise RuntimeError("Direct 3D results changed after replaying the seed in shuffled query order")
+    if np.array_equal(values, changed):
+        raise RuntimeError("Direct 3D results did not change for a new realization seed")
+    return cached, values, changed
 
 
 if __name__ == "__main__":
-    a = gpu()
+    probes = [(0,0,0), (1,5,7), (7,7,14), (16,16,16), (15,16,12), (6,11,6), (11,16,15), (5,15,10)]
+    queries = make_queries(probes)
+    a, values, changed = gpu(queries)
     if not np.isfinite(a).all():
         raise RuntimeError("Non-finite ReCache corner")
     seam = np.max(np.abs(a[0, :, :, -1] - a[1, :, :, 0]))
-    probes = [(0,0,0), (1,5,7), (7,7,14), (16,16,16), (15,16,12), (6,11,6), (11,16,15), (5,15,10)]
-    error = max(np.max(np.abs(reference(np.array(zyx[::-1]) * .5) - a[(0,) + zyx])) for zyx in probes)
+    cached = np.array([a[(0,) + zyx] for zyx in probes])
+    for seed, actual in ((SEED, values), (SEED + 1, changed)):
+        expected = np.array([reference(q[:3], *q[3:6], int(q[6]), seed) for q in queries.astype(float)])
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-5)
+        print(f"{len(queries)} direct queries, seed {seed}, max CPU/GPU error {np.max(np.abs(actual-expected)):.3g}")
+        if seed == SEED:
+            error = np.max(np.abs(cached - expected[:len(probes)]))
+            np.testing.assert_allclose(cached, values[:len(probes)], rtol=0, atol=1e-5)
     print(f"{a.size//4} finite corners, max face difference {seam:.3g}, max CPU/GPU error {error:.3g}")
     if max(seam, error) > 1e-5:
         raise RuntimeError("ReCache corner validation exceeded 1e-5 absolute tolerance")

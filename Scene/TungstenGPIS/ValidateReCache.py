@@ -2,6 +2,7 @@
 
 Run from Falcor with the Release build and its matching Python interpreter.
     python -B Scene/TungstenGPIS/ValidateReCache.py DragonGPIS --reference --png
+    python -B Scene/TungstenGPIS/ValidateReCache.py DragonGPIS --march3d --primary --check-step --png
 
 Times cover one full GPU pass per spp. Setup, readback, averaging, validation
 and PNG encoding take place outside the capture. --reference disables only the
@@ -33,7 +34,10 @@ def timings(app, args, skip=True):
     events = profiler.end_capture()["events"]
     profiler.enabled = False
     result = {}
-    for label in ("GPIS", "ReCacheCorners", "ReCacheFlags", "ReCacheTrace"):
+    labels = ("GPIS", "ReCacheTrace") if args.march3d else ("GPIS", "ReCacheCorners", "ReCacheFlags", "ReCacheTrace")
+    if args.march3d and any(k.endswith(("/ReCacheCorners/gpu_time", "/ReCacheFlags/gpu_time")) for k in events):
+        raise RuntimeError("Direct 3D mode should not run any cache generation passes")
+    for label in labels:
         matches = [v["records"] for k, v in events.items() if k.endswith(f"/{label}/gpu_time")]
         if not matches and ((args.freeze and label in ("ReCacheCorners", "ReCacheFlags")) or
                             (not skip and label == "ReCacheFlags")):
@@ -72,6 +76,10 @@ def run(args):
                     sdfBSDF="conductor" if args.dragon_quad else ("lambert" if cloud else "ggx"),
                     quadSize=1. if args.dragon_quad else 0.,
                     sdfPrimaryAlbedo=args.primary, sdfPrimaryDistance=args.primary)
+    if args.march3d:
+        for k in ("kappa", "band", "voxelSlope", "skipEmpty"):
+            del settings[k]
+        settings.update(march3D=True, marchShared=args.march_shared, marchStepInEll=args.step_in_ell)
     device = f.Device(type=f.DeviceType.D3D12)
     app = f.Testbed(width=w, height=h, create_window=False, device=device)
     app.load_scene(folder / (name + ".pyscene"))
@@ -161,6 +169,24 @@ def run(args):
         reset(args.freeze, skip=False)
         info["without_flags"]["gpu_ms_per_spp"] = timings(app, args, skip=False)
 
+    if args.check_step:
+        def depths(step):
+            gp.set_properties(dict(marchStepInEll=step))
+            reset(args.freeze)
+            return np.stack([read()[..., 3].copy() for _ in range(args.check_spp)])
+
+        a, b = depths(args.step_in_ell), depths(args.step_in_ell / 2)
+        ma, mb = a >= 0, b >= 0
+        error = np.abs(a[ma & mb] - b[ma & mb])
+        if not error.size:
+            raise RuntimeError("No paired hits to compare")
+        info["step_check"] = dict(
+            rays=int(a.size), coarse_hits=int(ma.sum()), fine_hits=int(mb.sum()),
+            coarse_only=int((ma & ~mb).sum()), fine_only=int((mb & ~ma).sum()),
+            mean_abs_distance=float(error.mean()), max_abs_distance=float(error.max()),
+            p99_abs_distance=float(np.percentile(error, 99)))
+        print("Paired first hits after halving step", info["step_check"], flush=True)
+
     if args.compare_bounds:
         # Both variants use exactly the same cached 3D field. They can sample
         # different locations when the minimum step is the mean grid spacing.
@@ -188,7 +214,12 @@ def run(args):
     if args.cosine_env:
         label += "-cosine"
     stem = f"{name}_{w}x{h}_{label}_k{args.kappa:g}_b{args.band:g}_s{args.max_scatters}"
+    if args.march3d:
+        mode = "shared" if args.march_shared else "per-path"
+        stem = f"{name}_{w}x{h}_{label}_{mode}_dt{args.step_in_ell:g}_s{args.max_scatters}_{args.spp}spp"
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.save_linear:
+        np.save(args.out / (stem + ".npy"), average.astype(np.float32))
     if args.png:
         png(average if args.primary else display(average), args.out / (stem + ".png"))
     report = args.out / (stem + ".json")
@@ -201,14 +232,19 @@ def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("scene", nargs="?", default="DragonGPIS", choices=tuple(SCENES))
-    p.add_argument("--width", type=int, default=1024)
+    p.add_argument("--width", type=int, help="Default 1024, or 64 for expensive March3D")
+    p.add_argument("--march3d", action="store_true", help="Uncached 3D evaluation with one field per path")
+    p.add_argument("--march-shared", action="store_true", help="March3D control with the same global seed as ReCache")
+    p.add_argument("--step-in-ell", type=float, help="March3D step relative to the object's minimum ell (default 0.125)")
+    p.add_argument("--check-step", action="store_true", help="Compare paired primary distances at half the step")
+    p.add_argument("--save-linear", action="store_true", help="Save mean linear RGB in a float32 NumPy file")
     p.add_argument("--height", type=int, help="Defaults to the scene aspect ratio")
     p.add_argument("--frames", type=int, default=16, help="Timed samples per pixel")
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--spp", type=int, default=4, help="Untimed samples per pixel for mean and optional preview")
     p.add_argument("--max-scatters", type=int, default=2)
     p.add_argument("--seed", type=int, default=SEED)
-    p.add_argument("--band", type=float, default=3.)
+    p.add_argument("--band", type=float, help="Cache only (default 3)")
     p.add_argument("--kappa", type=float, help="Default 2, CoffeeMug 1 for memory use")
     p.add_argument("--dragon-quad", action="store_true", help="Use the Dragon conductor and one square light of power 300")
     p.add_argument("--cosine-env", action="store_true", help="Use cosine-weighted environment proposals for Cloud")
@@ -220,8 +256,24 @@ def main():
     bounds.add_argument("--tile-bound", action="store_true", help="Use the paper's tile bound for mean gradients")
     bounds.add_argument("--compare-bounds", action="store_true", help="Time tile bounds too and compare first hits")
     p.add_argument("--png", action="store_true")
-    p.add_argument("--out", type=Path, default=ROOT / "build/ReCache")
+    p.add_argument("--out", type=Path)
     args = p.parse_args()
+    if args.check_step and not (args.march3d and args.primary):
+        p.error("--check-step requires --march3d --primary")
+    if not args.march3d and (args.march_shared or args.step_in_ell is not None):
+        p.error("--march-shared and --step-in-ell require --march3d")
+    if args.march3d and (args.reference or args.tile_bound or args.compare_bounds or args.kappa is not None or args.band is not None):
+        p.error("March3D does not use cache flags, tiles, kappa or band clipping")
+    if args.step_in_ell is None:
+        args.step_in_ell = .125
+    if not np.isfinite(args.step_in_ell) or args.step_in_ell <= 0:
+        p.error("Use a positive finite --step-in-ell")
+    if args.width is None:
+        args.width = 64 if args.march3d else 1024
+    if args.out is None:
+        args.out = ROOT / ("build/March3D" if args.march3d else "build/ReCache")
+    if args.band is None:
+        args.band = 3.
     if args.dragon_quad and args.scene != "DragonGPIS":
         p.error("--dragon-quad requires DragonGPIS")
     if args.cosine_env and args.scene != "ReCacheCloud":

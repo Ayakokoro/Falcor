@@ -62,3 +62,28 @@ Cloud 默认按环境亮度采样，其他场景默认按余弦半球采样，�
 - 逐体素上界使用局部均值边差估计，两个原始 FP16 均值极值和一个 FP32 上界合计 8 字节。它保留同一个缓存场。最小步长和有限细分仍可能改变首碰。在各 3,145,728 条主射线中，两种上界的命中状态分别有 Dragon 54、Cloud 66、Statue 55 条不同，共同命中距离的平均绝对差分别为 2.74e-6、2.26e-5、6.24e-6 世界单位。
 - `--reference` 关闭本次随机场的块和体素标记，保留同一静态窄带和求交器。以上四组各 6 帧原始 RGBA 均逐位一致。该对照检查动态裁剪，无法度量静态截断、跨分辨率块边界插值差异或最小步长造成的误差。独立种子回放和冻结对照也会自动执行。
 - 合成角点测试在两块等分辨率网格上检查共享面，并在 8 个位置与双精度直接求和比较。9826 个角点均为有限值，最大共享面差异 1.04e-7，最大 CPU/GPU 差异 7.72e-7。
+
+## March3D 直接求值
+
+[论文 §3.1 图 3 和 §3.2](https://arxiv.org/html/2612.25430v1#S3.SS1) 描述了每条路径独立抽取三维场的对照。Falcor 的 `ReCacheGPISPass` 默认仍启用缓存。设置 `march3D=True` 时跳过布局、角点分配、标记和 DDA，使用 [March3D.slang](../../Source/RenderPasses/LatticeGPIS/March3D.slang) 在整个物体包围盒内步进。
+
+| 入口 | 场种子 | 求值方式 |
+|---|---|---|
+| `--march3d` | 每个像素、每个样本独立 | 世界空间逐点三维卷积 |
+| `--march3d --march-shared` | 每个样本全屏共享，与缓存模式相同 | 世界空间逐点三维卷积 |
+| 默认 | 每个样本全屏共享 | 角点预计算和三线性插值 |
+
+三个入口都保留路径内的 Global 语义。相机射线、反弹、阴影使用同一个场种子，求值不依赖查询顺序。`freezeRealization` 固定场种子的样本序号，仍更新相机和光照采样。共享直接求值可用于配对检查缓存，差异还包含裁剪、步进和起点处理。
+
+```powershell
+python -B Scene/TungstenGPIS/ValidateReCacheCorners.py
+python -B Scene/TungstenGPIS/ValidateReCache.py DragonGPIS --march3d --primary --check-step --check-spp 16 --width 128 --frames 3 --warmup 1 --spp 16 --png
+$options = @("--width","128","--dragon-quad","--warmup","2","--frames","4","--spp","16","--png","--save-linear","--out","build/March3D")
+python -B Scene/TungstenGPIS/ValidateReCache.py DragonGPIS --march3d @options
+python -B Scene/TungstenGPIS/ValidateReCache.py DragonGPIS --march3d --march-shared @options
+python -B Scene/TungstenGPIS/ValidateReCache.py DragonGPIS @options
+```
+
+- `--step-in-ell` 对应 `marchStepInEll`，默认步长为每个物体的 0.125 倍最短相关长度。检查正到非正的变号，末段截到包围盒或光源，最多二分 12 次，保留外侧端点。实际起点已在实体内时吸收，盒外光线在负值处进入包围盒则继续寻找下一次进入。步长和细分次数由本地实现选定。有限步长会漏掉短距离内的双重穿越。`--check-step` 以相同射线、相同随机场将步长减半，报告命中掩码和首碰距离变化。
+- 两种计算方式共用 [ReCacheConvolution.slang](../../Source/RenderPasses/LatticeGPIS/ReCacheConvolution.slang)。截断半径为局部 3ℓ/√2，值与法线梯度采用同一组双层权重。着色梯度在求值点固定局部核参数。保留原 Morton 和 PCG 流以便配对，包括 32 位初始状态使每格首个脉冲 z 偏移为零的已知限制。这个对照验证本地稀疏卷积的缓存近似，仍有有限脉冲、核截断和求交离散化误差。
+- `--save-linear` 导出 float32 线性 RGB 均值。直接模式默认宽 64，成本随光线长度和步数增加。建议先以小图测量耗时，特别是最短相关长度很小的资产。
