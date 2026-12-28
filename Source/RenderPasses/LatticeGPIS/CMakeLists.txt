@@ -107,6 +107,7 @@ target_sources(LatticeGPISPass PRIVATE
     FlatWeavePass.cpp
     FlatWeave.cs.slang
     GPISBSDF.slang
+    GPISEnvironment.slang
     BakedGPISPass.cpp
     BakedGPISPass.h
     BakedGPIS.cs.slang

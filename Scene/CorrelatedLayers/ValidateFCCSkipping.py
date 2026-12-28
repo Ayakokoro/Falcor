@@ -42,7 +42,7 @@ def setup(args):
     graph = app.create_render_graph("FCCSkipping")
     params = dict(sdfFile=str(field), fccMode="cached", fccFilter=args.filter, fccSparse=True, fccTileSize=args.tile_size,
                   band=args.band, seed=args.seed, freezeRealization=False, maxScatters=2, sdfBSDF="lambert" if iris else "ggx",
-                  useMIS=not iris, sdfUseSceneEnvMap=not iris, sdfSkyLighting=True, sdfSunSkyScale=.3 if iris else 1.)
+                  useNEE=not iris, useMIS=not iris, sdfUseSceneEnvMap=not iris, sdfSkyLighting=True, sdfSunSkyScale=.3 if iris else 1.)
     gp = graph.create_pass("GPIS", "ReCacheGPISPass", dict(
         **params, sdfSunDirection=f.float3(*sun), sdfSunIrradiance=f.float3(*light),
         sdfGroundHalfExtent=extent, sdfGroundAlbedo=f.float3(*ground)))

@@ -50,6 +50,9 @@ void ReCacheGPISPass::setProperties(const Properties& props)
                  all(isfinite(o.quadPower)) && all(o.quadPower >= 0.f) && !(o.quadSize > 0.f && o.sdfSunEnabled),
                  "Supply one directional key or one downward-facing square emitter with finite nonnegative power.");
     FALCOR_CHECK(o.maxScatters >= 1 && o.maxScatters <= 128, "Expected 1 to 128 scattering events.");
+    FALCOR_CHECK(o.shaderballSize > 0.f && std::isfinite(o.shaderballSize) &&
+                 o.shaderballEnvScale >= 0.f && std::isfinite(o.shaderballEnvScale),
+                 "Expected a finite positive shaderballSize and a finite nonnegative shaderballEnvScale.");
     FALCOR_CHECK(std::isfinite(length(o.sdfSunDirection)) && length(o.sdfSunDirection) > 1.e-6f &&
                  all(isfinite(o.sdfSunIrradiance)) && all(o.sdfSunIrradiance >= 0.f) &&
                  std::isfinite(o.sdfSunSkyScale) && o.sdfSunSkyScale >= 0.f, "Invalid ReCache lighting settings.");
@@ -73,8 +76,9 @@ void ReCacheGPISPass::setProperties(const Properties& props)
              o.kappa != mOptions.kappa || o.band != mOptions.band)
         invalidateLayout();
     if (o.sdfBSDF != mOptions.sdfBSDF || (o.quadSize > 0.f) != (mOptions.quadSize > 0.f) ||
+        o.shaderballReference != mOptions.shaderballReference ||
         o.voxelSlope != mOptions.voxelSlope || o.sampleMeanFaces != mOptions.sampleMeanFaces ||
-        o.cellMeanGradient != mOptions.cellMeanGradient || o.importanceSampleEnv != mOptions.importanceSampleEnv) mpTrace.reset();
+        o.cellMeanGradient != mOptions.cellMeanGradient) mpTrace.reset();
     mOptions = std::move(o);
     mReset = true;
 }
@@ -103,8 +107,10 @@ void ReCacheGPISPass::prepare(RenderContext* context)
         mpLayout = std::move(layout);
         mReset = true;
     }
-    bool env = mOptions.sdfUseSceneEnvMap && mpScene->getEnvMap();
-    if (env && mOptions.importanceSampleEnv)
+    bool env = !mOptions.shaderballReference && mOptions.sdfUseSceneEnvMap && mpScene->getEnvMap();
+    const bool importance = env && mOptions.useNEE && mOptions.importanceSampleEnv;
+    if (importance != bool(mpEnvironment)) mpTrace.reset();
+    if (importance)
     {
         if (!mpEnvironment || mpEnvironment->getEnvMap() != mpScene->getEnvMap())
         {
@@ -113,7 +119,7 @@ void ReCacheGPISPass::prepare(RenderContext* context)
         }
     }
     else mpEnvironment.reset();
-    const bool wave = mOptions.fccWavefront && mpFCC && mpFCC->sparse() &&
+    const bool wave = !mOptions.shaderballReference && mOptions.fccWavefront && mpFCC && mpFCC->sparse() &&
                       !mOptions.sdfPrimaryAlbedo && !mOptions.sdfPrimaryNormals;
     if (!mpTrace || mEnv != env || wave != bool(mpWavefront))
     {
@@ -121,9 +127,17 @@ void ReCacheGPISPass::prepare(RenderContext* context)
         if (wave) defines.add("RC_FCC_WAVE", "1");
         if (env) defines.add("RC_ENV", "1");
         if (mpEnvironment) defines.add("RC_ENV_IMPORTANCE", "1");
-        if (mOptions.sdfBSDF == "conductor") defines.add("RC_CONDUCTOR", "1");
-        if (mOptions.sdfBSDF == "lambert") defines.add("RC_LAMBERT", "1");
-        if (mOptions.quadSize > 0.f) defines.add("RC_QUAD", "1");
+        if (mOptions.shaderballReference)
+        {
+            defines.add("RC_MIRROR_REFERENCE", "1");
+            defines.add("RC_CONDUCTOR", "1");
+        }
+        else
+        {
+            if (mOptions.sdfBSDF == "conductor") defines.add("RC_CONDUCTOR", "1");
+            if (mOptions.sdfBSDF == "lambert") defines.add("RC_LAMBERT", "1");
+            if (mOptions.quadSize > 0.f) defines.add("RC_QUAD", "1");
+        }
         if (mOptions.cellMeanGradient) defines.add("RC_CELL_GRADIENT", "1");
         if (mOptions.sampleMeanFaces) defines.add("RC_MEAN_FACES", "1");
         if (mpFCC)
@@ -258,11 +272,13 @@ void ReCacheGPISPass::execute(RenderContext* context, const RenderData& data)
         cb["normals"] = uint32_t(o.sdfPrimaryNormals);
         cb["sun"] = normalize(o.sdfSunDirection);
         cb["irradiance"] = o.sdfSunEnabled ? o.sdfSunIrradiance : float3(0.f);
-        cb["sky"] = o.sdfSkyLighting ? o.sdfSunSkyScale : 0.f;
+        cb["sky"] = o.shaderballReference ? o.shaderballEnvScale : (o.sdfSkyLighting ? o.sdfSunSkyScale : 0.f);
         cb["ground"] = o.sdfGroundAlbedo;
-        cb["extent"] = o.sdfGroundEnabled ? o.sdfGroundHalfExtent : 0.f;
+        cb["extent"] = !o.shaderballReference && o.sdfGroundEnabled ? o.sdfGroundHalfExtent : 0.f;
+        cb["useNEE"] = uint32_t(o.useNEE);
         cb["useMIS"] = uint32_t(o.useMIS);
-        if (o.quadSize > 0.f)
+        if (o.shaderballReference) cb["gShaderballSize"] = o.shaderballSize;
+        else if (o.quadSize > 0.f)
         {
             cb["quad"] = float4(o.quadCenter, o.quadSize);
             cb["quadLe"] = o.quadPower / (3.14159265f * o.quadSize * o.quadSize);
@@ -295,8 +311,12 @@ void ReCacheGPISPass::renderUI(Gui::Widgets& w)
         changed |= w.checkbox("Sample mean grid faces", o.sampleMeanFaces);
         changed |= w.checkbox("Use cell-local mean gradient", o.cellMeanGradient);
     }
-    changed |= w.checkbox("Environment MIS", o.useMIS);
-    changed |= w.checkbox("Importance sample HDR environment", o.importanceSampleEnv);
+    changed |= w.checkbox("Environment and area light NEE", o.useNEE);
+    if (o.useNEE)
+    {
+        changed |= w.checkbox("Light and BSDF MIS", o.useMIS);
+        changed |= w.checkbox("Importance sample HDR environment", o.importanceSampleEnv);
+    }
     changed |= w.var("Scattering events", o.maxScatters, 1u, 128u);
     if (o.fccMode != "off")
     {
@@ -361,7 +381,7 @@ void ReCacheGPISPass::renderUI(Gui::Widgets& w)
             o.fccPieceCache != mOptions.fccPieceCache || o.fccHierarchy != mOptions.fccHierarchy ||
             o.fccPieceBounds != mOptions.fccPieceBounds) invalidateLayout();
         if (o.voxelSlope != mOptions.voxelSlope || o.sampleMeanFaces != mOptions.sampleMeanFaces ||
-            o.cellMeanGradient != mOptions.cellMeanGradient || o.importanceSampleEnv != mOptions.importanceSampleEnv) mpTrace.reset();
+            o.cellMeanGradient != mOptions.cellMeanGradient) mpTrace.reset();
         mOptions = o;
         mReset = true;
     }

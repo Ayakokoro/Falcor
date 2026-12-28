@@ -39,7 +39,7 @@ def scene_graphs(f, create):
         tiles = dict(fccSparse=True, fccTileSize=4, band=3.) if sparse else {}
         return make(graph=create("Iris - FCC " + label + suffix),renderer="ReCacheGPISPass",
                     **dict(lighting,sdfFile=str(path)), fccMode=mode, fccFilter="gaussian", maxScatters=2,
-                    sdfBSDF="lambert", useMIS=False, sdfUseSceneEnvMap=False, **tiles)
+                    sdfBSDF="lambert", useNEE=False, useMIS=False, sdfUseSceneEnvMap=False, **tiles)
     suffix = " - Varying 4d to 16d"
     return (a,b,fcc("cached"),fcc("direct"),fcc("cached",varying,suffix),
             fcc("cached",varying,suffix,sparse=True))

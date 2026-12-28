@@ -129,7 +129,7 @@ def run(args):
     graph = app.create_render_graph("SparseFCC")
     gp = graph.create_pass("GPIS", "ReCacheGPISPass", dict(
         sdfFile=str(field), fccMode="cached", fccFilter=args.filter, fccSparse=True, seed=args.seed,
-        maxScatters=2, sdfBSDF="lambert" if iris else "ggx", useMIS=not iris,
+        maxScatters=2, sdfBSDF="lambert" if iris else "ggx", useNEE=not iris, useMIS=not iris,
         sdfUseSceneEnvMap=not iris, sdfSkyLighting=True, sdfSunSkyScale=.3 if iris else 1.,
         sdfSunDirection=f.float3(*sun), sdfSunIrradiance=f.float3(*light),
         sdfGroundHalfExtent=extent, sdfGroundAlbedo=f.float3(*ground)))

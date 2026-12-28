@@ -194,12 +194,18 @@ void LatticeGPISPass::setProperties(const Properties& props)
     props.getTo("sdfSkyLighting", options.sdfSkyLighting);
     props.getTo("sdfSunEnabled", options.sdfSunEnabled);
     props.getTo("shaderballReference", options.shaderballReference);
+    props.getTo("useMirrorNEE", options.useMirrorNEE);
+    props.getTo("shaderballSize", options.shaderballSize);
+    props.getTo("shaderballEnvScale", options.shaderballEnvScale);
     props.getTo("sunriseSky", options.sunriseSky);
     props.getTo("sdfSunDirection", options.sdfSunDirection);
     props.getTo("sdfProbeDirection", options.sdfProbeDirection);
     props.getTo("sdfSunIrradiance", options.sdfSunIrradiance);
     props.getTo("sdfSunSkyScale", options.sdfSunSkyScale);
     props.getTo("sdfUseSceneEnvMap", options.sdfUseSceneEnvMap);
+    props.getTo("useNEE", options.useNEE);
+    props.getTo("useMIS", options.useMIS);
+    props.getTo("importanceSampleEnv", options.importanceSampleEnv);
     props.getTo("sdfGroundEnabled", options.sdfGroundEnabled);
     props.getTo("sdfGroundAlbedo", options.sdfGroundAlbedo);
     props.getTo("sdfGroundHalfExtent", options.sdfGroundHalfExtent);
@@ -527,6 +533,7 @@ void LatticeGPISPass::setOptions(Options options, const Properties& props)
         options.sdfShadowAnyHit != mOptions.sdfShadowAnyHit ||
         options.sdfSkyLighting != mOptions.sdfSkyLighting || options.sdfSunEnabled != mOptions.sdfSunEnabled ||
         options.shaderballReference != mOptions.shaderballReference ||
+        options.useMirrorNEE != mOptions.useMirrorNEE ||
         options.sdfGroundEnabled != mOptions.sdfGroundEnabled ||
         options.sunriseSky != mOptions.sunriseSky || options.randomLatticePhase != mOptions.randomLatticePhase ||
         options.decodesDensity() != mOptions.decodesDensity() || options.refineDensityRoots != mOptions.refineDensityRoots ||
@@ -619,9 +626,13 @@ void LatticeGPISPass::Options::validate(const AABB& bounds, const DensityClipmap
     {
         FALCOR_CHECK(std::isfinite(length(sdfSunDirection)) && length(sdfSunDirection) > 1.e-6f,
                      "sdfSunDirection must be a finite, nonzero direction towards the sun.");
-        FALCOR_CHECK(all(isfinite(sdfSunIrradiance)) && all(sdfSunIrradiance >= 0.f) &&
-                     std::isfinite(sdfSunSkyScale) && sdfSunSkyScale >= 0.f, "Sun irradiance and sky scale must be finite and nonnegative.");
+        FALCOR_CHECK(all(isfinite(sdfSunIrradiance)) && all(sdfSunIrradiance >= 0.f),
+                     "Sun irradiance must be finite and nonnegative.");
     }
+    if (sdfSunEnabled || (sdfSkyLighting && sdfUseSceneEnvMap))
+        FALCOR_CHECK(std::isfinite(sdfSunSkyScale) && sdfSunSkyScale >= 0.f, "Sky scale must be finite and nonnegative.");
+    FALCOR_CHECK(shaderballSize > 0.f && std::isfinite(shaderballSize) && shaderballEnvScale >= 0.f && std::isfinite(shaderballEnvScale),
+                 "Expected a finite positive shaderballSize and a finite nonnegative shaderballEnvScale.");
     FALCOR_CHECK(russianRouletteStartBounce >= 1 && russianRouletteStartBounce <= 20,
                  "Russian roulette start bounce must be in [1, 20].");
     // Fixed assets validate their bounds, sampled parameters and world-space knot precision on load.
@@ -761,12 +772,18 @@ Properties LatticeGPISPass::getProperties() const
     props["sdfSkyLighting"] = mOptions.sdfSkyLighting;
     props["sdfSunEnabled"] = mOptions.sdfSunEnabled;
     props["shaderballReference"] = mOptions.shaderballReference;
+    props["useMirrorNEE"] = mOptions.useMirrorNEE;
+    props["shaderballSize"] = mOptions.shaderballSize;
+    props["shaderballEnvScale"] = mOptions.shaderballEnvScale;
     props["sunriseSky"] = mOptions.sunriseSky;
     props["sdfSunDirection"] = mOptions.sdfSunDirection;
     props["sdfProbeDirection"] = mOptions.sdfProbeDirection;
     props["sdfSunIrradiance"] = mOptions.sdfSunIrradiance;
     props["sdfSunSkyScale"] = mOptions.sdfSunSkyScale;
     props["sdfUseSceneEnvMap"] = mOptions.sdfUseSceneEnvMap;
+    props["useNEE"] = mOptions.useNEE;
+    props["useMIS"] = mOptions.useMIS;
+    props["importanceSampleEnv"] = mOptions.importanceSampleEnv;
     props["sdfGroundEnabled"] = mOptions.sdfGroundEnabled;
     props["sdfGroundAlbedo"] = mOptions.sdfGroundAlbedo;
     props["sdfGroundHalfExtent"] = mOptions.sdfGroundHalfExtent;
@@ -994,7 +1011,8 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     const bool shaderball = tabulated && mOptions.shaderballReference;
     const bool useSun = !shaderball && mOptions.sdfSunEnabled &&
                         (tabulated || unifiedTerrain || bakedCloud || (mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader()));
-    const bool useGround = (useSun || shaderball) && (mpSdfLevel || tabulated) && mOptions.sdfGroundEnabled;
+    const bool useSky = !shaderball && !useSun && (mpSdfLevel || tabulated) && mOptions.sdfSkyLighting;
+    const bool useGround = (useSun || useSky || shaderball) && (mpSdfLevel || tabulated) && mOptions.sdfGroundEnabled;
     FALCOR_CHECK(bool(visibilityPair) == bool(cosinePair), "Connect visibilityPair and cosinePair together.");
     if (visibilityPair)
     {
@@ -1004,11 +1022,29 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         FALCOR_CHECK(std::isfinite(length(mOptions.sdfProbeDirection)) && length(mOptions.sdfProbeDirection) > 1.e-6f,
                      "sdfProbeDirection must be a finite, nonzero direction.");
     }
-    const bool useSceneEnvMap = useSun && (mpSdfLevel || tabulated) && mOptions.sdfUseSceneEnvMap && mpScene && mpScene->getEnvMap();
-    if (useSceneEnvMap != mUsingSceneEnvMap)
+    const bool useSceneEnvMap = (useSun || useSky) && (mpSdfLevel || tabulated) &&
+                                mOptions.sdfUseSceneEnvMap && mpScene && mpScene->getEnvMap();
+    const bool diagnostic = mOptions.sdfPrimaryAlbedo || mOptions.sdfPrimaryDistance || mOptions.sdfPrimaryNormals ||
+                            ((mpSdfMaterial || tabulated) && (mOptions.sdfPrimaryRM || (useSun && mOptions.sdfDirectOnly)));
+    // Weave and joint materials also depend on individual component gradients.
+    // Their conditional albedo is not determined by the total gradient alone.
+    const bool mirrorNEE = shaderball && mOptions.useMirrorNEE && !mpField->tabulated()->hasWeave() &&
+                           !mpField->tabulated()->hasJointGrid();
+    const bool useNEE = mOptions.useNEE && !diagnostic && (!shaderball || useGround || mirrorNEE) &&
+                        (tabulated || unifiedTerrain || bakedCloud ||
+                         (mpSdfLevel && mpSdfMaterial && !mOptions.usesDualFieldShader()));
+    const bool importance = useNEE && useSceneEnvMap && mOptions.importanceSampleEnv;
+    if (useSceneEnvMap != mUsingSceneEnvMap || useNEE != mUsingNEE || importance != bool(mpEnvironment))
     {
         mUsingSceneEnvMap = useSceneEnvMap;
+        mUsingNEE = useNEE;
         mpTrace = nullptr;
+        mReset = true;
+    }
+    if (!importance) mpEnvironment.reset();
+    else if (!mpEnvironment || mpEnvironment->getEnvMap() != mpScene->getEnvMap())
+    {
+        mpEnvironment = std::make_unique<EnvMapSampler>(mpDevice, mpScene->getEnvMap());
         mReset = true;
     }
     if (!mpTrace)
@@ -1046,7 +1082,7 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
                 defines.add("GPIS_KNOT_SUBDIVISIONS", std::to_string(mActiveKnotSubdivisions));
                 if (mpField->tabulated()->hasLinearProfiles()) defines.add("GPIS_LINEAR_PROFILES", "1");
             }
-            if (useSun && mOptions.sdfShadowAnyHit) defines.add("GPIS_SHADOW_ANY_HIT", "1");
+            if ((useSun || useNEE) && mOptions.sdfShadowAnyHit) defines.add("GPIS_SHADOW_ANY_HIT", "1");
         }
         if (mOptions.usesBakedMountain()) defines.add("GPIS_BAKED_MOUNTAIN", "1");
         if (bakedCloud) defines.add("GPIS_BAKED_CLOUD", "1");
@@ -1063,7 +1099,10 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
         if (mpSdfLevel || tabulated) defines.add("GPIS_SDF_LOD", "1");
         if (shaderball) defines.add("GPIS_SHADERBALL_REFERENCE", "1");
         else if (useSun) defines.add("GPIS_SDF_SUN", "1");
-        else if ((mpSdfLevel || tabulated) && mOptions.sdfSkyLighting) defines.add("GPIS_SDF_SKY", "1");
+        else if (useSky) defines.add("GPIS_SDF_SKY", "1");
+        if (useNEE) defines.add("GPIS_NEE", "1");
+        if (useNEE && mirrorNEE) defines.add("GPIS_MIRROR_NEE", "1");
+        if (importance) defines.add("GPIS_ENV_IMPORTANCE", "1");
         if (useGround) defines.add("GPIS_SDF_GROUND", "1");
         if (useSceneEnvMap) defines.add("GPIS_SDF_SCENE_ENV", "1");
         if (useSun && (unifiedTerrain || (bakedCloud && native->isFixedCloudGrid())) && mOptions.sunriseSky)
@@ -1175,8 +1214,15 @@ void LatticeGPISPass::execute(RenderContext* context, const RenderData& renderDa
     {
         cb["gSunDirection"] = normalize(mOptions.sdfSunDirection);
         cb["gSunIrradiance"] = mOptions.sdfSunIrradiance;
-        cb["gSunSkyScale"] = mOptions.sdfSunSkyScale;
     }
+    if (useSun || useSceneEnvMap) cb["gSunSkyScale"] = mOptions.sdfSunSkyScale;
+    if (useNEE) cb["gUseMIS"] = uint32_t(mOptions.useMIS);
+    if (shaderball)
+    {
+        cb["gShaderballSize"] = mOptions.shaderballSize;
+        cb["gShaderballEnvScale"] = mOptions.shaderballEnvScale;
+    }
+    if (importance) mpEnvironment->bindShaderData(root["gImportance"]);
     if (useGround)
     {
         cb["gGroundAlbedo"] = mOptions.sdfGroundAlbedo;
@@ -1315,12 +1361,21 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     auto editSun = [&](Options& options)
     {
         bool changed = widget.checkbox("Directional sunlight", options.sdfSunEnabled);
+        changed |= widget.checkbox("Environment and area light NEE", options.useNEE);
+        widget.tooltip("Sample continuous lights explicitly. A directional sun is always evaluated separately.");
+        if (options.useNEE)
+        {
+            changed |= widget.checkbox("Light and BSDF MIS", options.useMIS);
+            if (options.sdfUseSceneEnvMap)
+                changed |= widget.checkbox("Importance sample HDR environment", options.importanceSampleEnv);
+        }
         if (options.sdfSunEnabled)
         {
             changed |= widget.var("Towards sun", options.sdfSunDirection, -1.f, 1.f, .01f);
             changed |= widget.var("Sun irradiance", options.sdfSunIrradiance, 0.f, 100.f, .05f);
-            changed |= widget.var("Sky fill", options.sdfSunSkyScale, 0.f, 10.f, .01f);
         }
+        if (options.sdfSunEnabled || (options.sdfSkyLighting && options.sdfUseSceneEnvMap))
+            changed |= widget.var("Sky fill", options.sdfSunSkyScale, 0.f, 10.f, .01f);
         return changed;
     };
     if (mpFixedVolume)
@@ -1463,7 +1518,22 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
     Options options = mOptions;
     if (mpField && mpField->tabulated())
     {
-        bool changed = editSun(options);
+        bool changed = widget.checkbox("Mirror and square emitter", options.shaderballReference);
+        if (options.shaderballReference)
+        {
+            changed |= widget.var("Emitter side length", options.shaderballSize, .01f, 100.f, .05f);
+            changed |= widget.var("Constant environment", options.shaderballEnvScale, 0.f, 10.f, .01f);
+            changed |= widget.checkbox("Area light NEE", options.useNEE);
+            if (options.useNEE)
+            {
+                if (!mpField->tabulated()->hasWeave() && !mpField->tabulated()->hasJointGrid())
+                    changed |= widget.checkbox("Guide transverse mirror gradients", options.useMirrorNEE);
+                changed |= widget.checkbox("Light and reflection MIS", options.useMIS);
+            }
+        }
+        else changed |= editSun(options);
+        if (!options.sdfSunEnabled && !options.shaderballReference)
+            changed |= widget.checkbox("Sky and distant light", options.sdfSkyLighting);
         changed |= widget.checkbox("Sparse octree", options.tabulatedOctree);
         widget.tooltip("Skip same-sign GPIS regions outside the statistical band. Disable for full cell traversal.");
         if (options.tabulatedOctree)
@@ -1475,10 +1545,10 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
             widget.tooltip("Smaller widths can miss more crossings. Changing this value rebuilds the tree.");
             widget.text(fmt::format("Octree words: {}", mpField->tabulated()->octreeNodeCount()));
         }
-        changed |= widget.checkbox("Use scene environment", options.sdfUseSceneEnvMap);
+        if (!options.shaderballReference) changed |= widget.checkbox("Use scene environment", options.sdfUseSceneEnvMap);
         changed |= widget.checkbox("Ground", options.sdfGroundEnabled);
-        changed |= editBSDF(options);
-        if (options.sdfBSDF == SdfBSDF::GGXFixed)
+        if (!options.shaderballReference) changed |= editBSDF(options);
+        if (!options.shaderballReference && options.sdfBSDF == SdfBSDF::GGXFixed)
         {
             changed |= widget.var("Roughness", options.sdfRoughness, 0.f, 1.f, .01f);
             changed |= widget.var("Metallic", options.sdfMetallic, 0.f, 1.f, .01f);
@@ -1526,9 +1596,9 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
                 if (options.tabulatedOctree) changed |= editNodeMargin(options);
             }
         }
-        if (options.sdfSunEnabled && !options.shaderballReference)
+        if ((options.sdfSunEnabled && !options.shaderballReference) || options.useNEE)
         {
-            changed |= widget.checkbox("Any-hit sun visibility (experimental)", options.sdfShadowAnyHit);
+            changed |= widget.checkbox("Any-hit shadow visibility (experimental)", options.sdfShadowAnyHit);
             widget.tooltip("Skip root refinement for occlusion queries. This shader variant can be slower. Leave off for normal use.");
         }
         changed |= widget.checkbox("Russian roulette", options.useRussianRoulette);
@@ -1551,7 +1621,7 @@ void LatticeGPISPass::renderUI(Gui::Widgets& widget)
         changed |= widget.dropdown("Baked SDF LOD", options.sdfLOD);
         const bool supportsSun = mpSdfMaterial && !options.usesDualFieldShader();
         if (supportsSun) changed |= editSun(options);
-        if (supportsSun && options.sdfSunEnabled)
+        if (supportsSun && (options.sdfSunEnabled || options.sdfSkyLighting))
         {
             changed |= widget.checkbox("Use scene environment", options.sdfUseSceneEnvMap);
             widget.tooltip("Multiply scene environment radiance by Sky fill. With no environment, use the built-in sky.");

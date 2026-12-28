@@ -59,7 +59,10 @@ private:
         float3 sdfGroundAlbedo = float3(.2f);
         float sdfGroundHalfExtent = 10.f;
         bool sdfPrimaryAlbedo = false, sdfPrimaryDistance = false, sdfPrimaryNormals = false;
-        bool useMIS = true, importanceSampleEnv = false;
+        bool useNEE = true, useMIS = true, importanceSampleEnv = false;
+        // Controlled comparison with Lattice's tilted emitter and ideal mirror.
+        bool shaderballReference = false;
+        float shaderballSize = 5.f, shaderballEnvScale = 1.f;
         FCCSparseOptions sparseOptions() const
         {
             return {fccSparse ? fccTileSize : 0u, band, fccRealizationCull, fccAdaptive, fccHierarchy, fccPieceCache, fccPieceBounds};
@@ -106,8 +109,12 @@ private:
             ar("sdfPrimaryAlbedo", sdfPrimaryAlbedo);
             ar("sdfPrimaryDistance", sdfPrimaryDistance);
             ar("sdfPrimaryNormals", sdfPrimaryNormals);
+            ar("useNEE", useNEE);
             ar("useMIS", useMIS);
             ar("importanceSampleEnv", importanceSampleEnv);
+            ar("shaderballReference", shaderballReference);
+            ar("shaderballSize", shaderballSize);
+            ar("shaderballEnvScale", shaderballEnvScale);
         }
     };
     void invalidateLayout();

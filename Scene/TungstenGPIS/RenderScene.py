@@ -26,32 +26,39 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         if cloud and renderer != "recache":
             raise ValueError("The ReCacheCloud launcher requires --renderer recache.")
         make_graph = run_path(str(ROOT / "scripts" / "LatticeGPIS.py"))["render_graph_LatticeGPIS"]
+        mirror = traversal.get("shaderballReference", False)
         if renderer == "lattice":
             traversal.setdefault("latticePairCapacity", pair_capacity)
             traversal.setdefault("latticeMode", 0)
             traversal.update(sdfBSDF="ggx", latticeBaseEll=lattice_base_ell, latticeSpacingInEll=.5,
-                             kernelRadiusInEll=3., sdfSkyLighting=True)
+                             kernelRadiusInEll=3., sdfSkyLighting=not mirror)
         if renderer in ("lattice", "macrofacet"):
             traversal.update(useRussianRoulette=True, russianRouletteStartBounce=3)
         elif renderer == "recache":
             if traversal.get("fccMode", "off") == "off":
                 traversal.setdefault("kappa", 1. if name == "CoffeeMug" else 2.)
-            if name == "DragonGPIS" and not traversal.pop("directional", False):
+            if mirror:
+                traversal.update(sdfBSDF="conductor", sdfSkyLighting=False)
+                traversal.setdefault("maxScatters", 20)
+            elif name == "DragonGPIS" and not traversal.pop("directional", False):
                 traversal.update(sdfBSDF="conductor", quadSize=1.)
-            if cloud:
+            if cloud and not mirror:
                 traversal.update(sdfBSDF="lambert")
-                traversal.setdefault("importanceSampleEnv", True)
         else:
             raise ValueError("Expected renderer 'lattice', 'macrofacet' or 'recache'.")
+        if renderer in ("lattice", "recache"):
+            traversal.setdefault("useNEE", True)
+            traversal.setdefault("useMIS", True)
+            traversal.setdefault("importanceSampleEnv", True)
         pass_type = {"lattice": "LatticeGPISPass", "macrofacet": "MacrofacetGPISPass",
                      "recache": "ReCacheGPISPass"}[renderer]
         # GPIS traces the fields from the binary. The .pyscene supplies the camera
         # and HDR environment. The Dragon ReCache preset also uses the source square emitter.
         return make_graph(
             graph=graph, renderer=pass_type, sdfFile=str(asset.resolve(strict=True)),
-            sdfUseSceneEnvMap=True, sdfSunEnabled=not cloud and not traversal.get("quadSize"),
+            sdfUseSceneEnvMap=not mirror, sdfSunEnabled=not mirror and not cloud and not traversal.get("quadSize"),
             sdfSunDirection=f.float3(*sun_direction), sdfSunIrradiance=f.float3(*sun_irradiance),
-            sdfSunSkyScale=1.0, sdfGroundEnabled=not primary and not cloud,
+            sdfSunSkyScale=1.0, sdfGroundEnabled=not primary and not cloud and not mirror,
             sdfGroundAlbedo=f.float3(*ground_albedo), sdfGroundHalfExtent=ground_half_extent,
             sdfPrimaryAlbedo=primary,
             **traversal,
@@ -102,7 +109,16 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     parser.add_argument("--max-scatters", type=int, help="ReCache scattering events. Default 2.")
     parser.add_argument("--freeze-realization", action="store_true", help="ReCache diagnostics, trace one fixed surface.")
     parser.add_argument("--tile-bound", action="store_true", help="ReCache paper's per-tile mean gradient bound.")
-    parser.add_argument("--cosine-env", action="store_true", help="Cloud diagnostics using cosine-weighted environment proposals.")
+    parser.add_argument("--nee", action=argparse.BooleanOptionalAction,
+                        help="Explicitly sample continuous lights (default on). A directional sun remains explicit.")
+    parser.add_argument("--mis", action=argparse.BooleanOptionalAction,
+                        help="Combine light and BSDF samples with the power heuristic (default on with NEE).")
+    parser.add_argument("--mirror", action="store_true",
+                        help="Ideal mirror with a tilted square emitter and no ground. FCC/ReCache retain the global gradient.")
+    parser.add_argument("--mirror-size", type=float, help="Square side at fixed power with --mirror (default 1).")
+    parser.add_argument("--mirror-env-scale", type=float, help="Constant background scale with --mirror (default 0).")
+    parser.add_argument("--cosine-env", action="store_true",
+                        help="Use cosine-weighted environment proposals instead of HDR importance sampling.")
     parser.add_argument("--directional", action="store_true", help="Use the existing Dragon GGX and directional light with ReCache.")
     parser.add_argument("--phase", choices=("conductor", "ggx"), help="Macrofacet scattering. Defaults to ideal conductor.")
     parser.add_argument("--tracking", choices=("integral", "delta", "fixed"),
@@ -146,6 +162,20 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     if args.node_sigma and (args.no_octree or args.renderer != "lattice" or args.lattice_mode or args.knot_subdivisions):
         parser.error("--node-sigma requires the octree and the single-level lattice with face evaluation.")
     stem = name + ("-primary" if args.primary else "")
+    if args.mirror:
+        if args.renderer == "macrofacet" or args.cosine_env or args.directional or args.fcc_wavefront:
+            parser.error("--mirror uses the built-in square light and the non-wavefront Lattice, ReCache or FCC path.")
+        if args.renderer == "recache":
+            if args.nee or args.mis:
+                parser.error("Global mirrors use the cached gradient. Omit --nee and --mis for --mirror.")
+            args.nee = args.mis = False
+        args.mirror_size = 1. if args.mirror_size is None else args.mirror_size
+        args.mirror_env_scale = 0. if args.mirror_env_scale is None else args.mirror_env_scale
+        if not 0 < args.mirror_size < math.inf or not 0 <= args.mirror_env_scale < math.inf:
+            parser.error("Expected a finite positive --mirror-size and a finite nonnegative --mirror-env-scale.")
+        stem += f"-mirror-q{args.mirror_size:g}-env{args.mirror_env_scale:g}"
+    elif args.mirror_size is not None or args.mirror_env_scale is not None:
+        parser.error("--mirror-size and --mirror-env-scale require --mirror.")
     if getattr(args, "lod", 0):
         label = f"L{args.lod}-{args.lod_method or 'project'}"
         asset = ROOT / "build" / "TungstenGPIS" / "lod" / name / (label + ".gpis")
@@ -155,6 +185,8 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     elif getattr(args, "lod_method", None):
         parser.error("--lod-method requires --lod 1 through 4.")
     if args.renderer == "macrofacet":
+        if args.nee is not None or args.mis is not None or args.cosine_env:
+            parser.error("--nee, --mis and --cosine-env apply to Lattice, FCC and ReCache.")
         if args.denoise != "off" or args.lattice_mode or args.pair_capacity != pair_capacity or args.knot_subdivisions or args.adaptive_steps:
             parser.error("The Macrofacet renderer does not use lattice options or GPIS first-hit denoising.")
         stem += "-macrofacet-" + (args.phase or "conductor")
@@ -191,8 +223,6 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
             parser.error("FCC does not use --kappa or --tile-bound.")
         if fcc and args.octree_sigma is not None and not args.fcc_sparse:
             parser.error("In FCC mode, --octree-sigma requires --fcc-sparse.")
-        if args.cosine_env and not cloud:
-            parser.error("--cosine-env is for the ReCacheCloud preset.")
         if args.directional and name != "DragonGPIS":
             parser.error("--directional only applies to ReCache Dragon.")
         if (args.denoise != "off" or args.lattice_mode or args.pair_capacity != pair_capacity or args.knot_subdivisions
@@ -215,15 +245,24 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
                 stem += "-wave"
             if args.directional:
                 stem += "-directional"
-            if args.cosine_env:
-                stem += "-cosine"
             if args.max_scatters is not None:
                 stem += f"-s{args.max_scatters}"
         if args.freeze_realization:
             stem += "-frozen"
     elif (args.kappa is not None or args.max_scatters is not None or args.freeze_realization or args.directional
-          or args.tile_bound or args.cosine_env or args.fcc_mode or args.fcc_filter):
+          or args.tile_bound or args.fcc_mode or args.fcc_filter):
         parser.error("ReCache options require --renderer recache.")
+    if args.renderer != "macrofacet":
+        args.nee = args.nee is not False
+        args.mis = args.nee and args.mis is not False
+        if args.mirror and args.renderer == "recache":
+            stem += "-global"
+        elif not args.nee:
+            stem += "-no-nee"
+        elif not args.mis:
+            stem += "-nee-only"
+        if args.nee and args.cosine_env:
+            stem += "-cosine"
     if args.lattice_mode:
         stem += f"-lattice{args.lattice_mode}"
     if args.octree_leaf_size is not None:
@@ -272,8 +311,6 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
                                  fccHierarchy=args.fcc_hierarchy, fccWavefront=args.fcc_wavefront)
         else:
             traversal["voxelSlope"] = not args.tile_bound
-        if cloud:
-            traversal["importanceSampleEnv"] = not args.cosine_env
         if args.directional:
             traversal["directional"] = True
         if args.kappa is not None:
@@ -286,6 +323,12 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
             if not 0 <= args.max_bounces <= 128:
                 parser.error("--max-bounces must be in [0, 128].")
             traversal["maxBounces"] = args.max_bounces
+    if args.mirror:
+        traversal.update(shaderballReference=True, shaderballSize=args.mirror_size, shaderballEnvScale=args.mirror_env_scale)
+        if args.renderer == "lattice":
+            traversal["useMirrorNEE"] = True
+    if args.renderer != "macrofacet":
+        traversal.update(useNEE=args.nee, useMIS=args.mis, importanceSampleEnv=not args.cosine_env)
     if args.octree_sigma is not None:
         traversal["band" if args.renderer == "recache" else "tabulatedOctreeSigma"] = args.octree_sigma
     graph = setup(app.create_render_graph(name), args.primary, renderer=args.renderer, denoise=args.denoise, **traversal)
@@ -320,13 +363,16 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
                           pass_settings={key: opts[key] for key in ("fccMode", "fccFilter", "fccSparse", "fccTileSize",
                                                                      "fccRealizationCull", "fccAdaptive",
                                                                      "fccPieceCache", "fccPieceBounds", "fccHierarchy", "fccWavefront",
-                                                                     "band", "maxScatters", "freezeRealization")})
+                                                                     "band", "maxScatters", "freezeRealization",
+                                                                     "useNEE", "useMIS", "importanceSampleEnv")})
             output.with_suffix(".json").write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
         label = f"{method}, {opts['maxScatters']} scatter events, frozen {opts['freezeRealization']}"
         print(f"{output} ({width} x {height}, {args.samples} spp, {label})", flush=True)
         return
     label = (f"lattice mode {args.lattice_mode}, adaptive steps requested {args.adaptive_steps}" if args.renderer == "lattice"
              else f"macrofacet {traversal['phase']} {traversal['tracking']}")
+    if args.mirror:
+        label += f", mirror, side {args.mirror_size:g}, env {args.mirror_env_scale:g}, NEE {args.nee}, MIS {args.mis}"
     if args.no_octree:
         label += ", octree off"
     else:

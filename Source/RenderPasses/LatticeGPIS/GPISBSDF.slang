@@ -56,10 +56,11 @@ float3 evalGPISBSDF(GPISOpaqueBSDF bsdf, float3 n, float3 v, float3 l, out float
     return diffuse * cosPdf + F * (D * G / (4.f * nv));
 }
 
-bool sampleGPISBSDF(GPISOpaqueBSDF bsdf, float3 n, float3 v, uint flightSeed, out float3 l, out float3 weight)
+bool sampleGPISBSDF(GPISOpaqueBSDF bsdf, float3 n, float3 v, uint flightSeed, out float3 l, out float3 weight, out float pdf)
 {
     l = float3(0.f);
     weight = float3(0.f);
+    pdf = 0.f;
     if (dot(n, v) <= 1.e-6f) return false;
 
     // Disjoint keys keep the BSDF proposal independent of the GPIS and material draws.
@@ -83,9 +84,14 @@ bool sampleGPISBSDF(GPISOpaqueBSDF bsdf, float3 n, float3 v, uint flightSeed, ou
 
     // A VNDF reflection below the surface has zero contribution. Retrying
     // would change the proposal density.
-    float pdf;
     float3 value = evalGPISBSDF(bsdf, n, v, l, pdf);
     if (!(pdf > 0.f)) return false;
     weight = value / pdf;
     return true;
+}
+
+bool sampleGPISBSDF(GPISOpaqueBSDF bsdf, float3 n, float3 v, uint flightSeed, out float3 l, out float3 weight)
+{
+    float pdf;
+    return sampleGPISBSDF(bsdf, n, v, flightSeed, l, weight, pdf);
 }

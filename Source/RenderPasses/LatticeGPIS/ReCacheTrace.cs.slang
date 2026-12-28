@@ -6,6 +6,9 @@ ParameterBlock<EnvMap> gSceneEnvMap;
 #endif
 #include "ReCacheCommon.slang"
 #include "GPISBSDF.slang"
+#ifdef RC_MIRROR_REFERENCE
+#include "ShaderballLighting.slang"
+#endif
 
 struct ReCacheParams
 {
@@ -24,7 +27,10 @@ struct ReCacheParams
     float sky;
     float3 ground;
     float extent;
-    uint useMIS;
+    uint useNEE, useMIS;
+#ifdef RC_MIRROR_REFERENCE
+    float gShaderballSize;
+#endif
 #ifdef RC_QUAD
     float4 quad; // centre.xyz and side length, with outward normal -Y
     float3 quadLe;
@@ -331,54 +337,7 @@ float rcGround(float3 p, float3 d)
 
 float rcDraw(uint bits) { return (float(latticeHash(bits) >> 9) + .5f) / 8388608.f; }
 
-#ifdef RC_ENV_IMPORTANCE
-// Falcor's EnvMapSampler creates an equal-area luminance pyramid. The GPIS
-// pass binds only the environment, so no global triangle scene is needed.
-struct RCImportance
-{
-    SamplerState importanceSampler;
-    Texture2D<float> importanceMap;
-    float2 importanceInvDim;
-    uint importanceBaseMip;
-};
-uniform RCImportance gImportance;
-
-float rcEnvPdf(float3 d)
-{
-    float2 uv = ndir_to_oct_equal_area_unorm(gSceneEnvMap.toLocal(d));
-    float w = gImportance.importanceMap.SampleLevel(gImportance.importanceSampler, uv, 0);
-    float mean = gImportance.importanceMap.Load(int3(0,0,gImportance.importanceBaseMip));
-    return max(w,0.f) * .07957747155f / max(mean,1.e-30f);
-}
-
-// Choose one half, retaining the residual uniform for the finer levels.
-uint rcSplit(inout float u, float a, float b)
-{
-    float p = a / max(a+b,1.e-30f);
-    bool right = u >= p;
-    u = min(.99999994f, (right ? u-p : u) / max(1.e-30f, right ? 1.f-p : p));
-    return uint(right);
-}
-
-float3 rcEnvDirection(uint key)
-{
-    float u = rcDraw(key), v = rcDraw(key ^ 0x27d4eb2fu);
-    uint2 cell = 0;
-    [loop] for (int level = int(gImportance.importanceBaseMip)-1; level >= 0; --level)
-    {
-        cell *= 2;
-        float a = gImportance.importanceMap.Load(int3(cell,level));
-        float b = gImportance.importanceMap.Load(int3(cell+uint2(1,0),level));
-        float c = gImportance.importanceMap.Load(int3(cell+uint2(0,1),level));
-        float e = gImportance.importanceMap.Load(int3(cell+1,level));
-        uint x = rcSplit(u,a+c,b+e);
-        uint y = rcSplit(v,x == 0 ? a : b,x == 0 ? c : e);
-        cell += uint2(x,y);
-    }
-    float2 uv = (float2(cell)+float2(u,v)) * gImportance.importanceInvDim;
-    return gSceneEnvMap.toWorld(oct_to_ndir_equal_area_unorm(uv));
-}
-#endif
+#include "GPISEnvironment.slang"
 
 float3 rcCosine(float3 n, uint key)
 {
@@ -389,9 +348,12 @@ float3 rcCosine(float3 n, uint key)
     return normalize(t*h.x + b*h.y + n*h.z);
 }
 
-float rcPower(float a, float b)
+float rcEscapeWeight(float bsdfPdf, float lightPdf)
 {
-    return a*a / max(a*a + b*b, 1.e-30f);
+    // Only emission at the next escape is weighted. A hit along this
+    // direction still carries the full throughput into the next vertex.
+    if (lightPdf <= 0.f) return 1.f;
+    return CB.useMIS != 0u ? gpisPowerWeight(bsdfPdf,lightPdf) : 0.f;
 }
 
 #ifdef RC_QUAD
@@ -405,6 +367,13 @@ float rcLightDistance(float3 p, float3 d)
 float rcLightPdf(float t, float cosLight)
 {
     return t*t / (CB.quad.w * CB.quad.w * max(cosLight,1.e-10f));
+}
+
+float rcQuadWeight(float lastPdf, float pEnv, float t, float cosLight)
+{
+    // Camera rays and delta reflections have no competing light proposal.
+    if (CB.useNEE == 0u || lastPdf == 0.f) return 1.f;
+    return rcEscapeWeight(lastPdf,(1.f-pEnv)*rcLightPdf(t,cosLight));
 }
 #endif
 
@@ -436,13 +405,14 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float escapeWeight = 1.f;
 #ifdef RC_QUAD
     float lastPdf = 0.f;
-    bool sunOn = true;
+    bool sampleKey = CB.useNEE != 0u;
 #else
-    bool sunOn = any(CB.irradiance > 0.f);
+    // BSDF sampling cannot hit a directional delta light.
+    bool sampleKey = any(CB.irradiance > 0.f);
 #endif
-    // One NEE proposal per non-delta vertex. Environment and square-light
-    // proposals compete with BSDF sampling, a directional key is a delta.
-    float pEnv = CB.useMIS != 0 && CB.sky > 0.f ? (sunOn ? .25f : 1.f) : 0.f;
+    // One light sample per non-delta vertex. Each solid-angle PDF must
+    // include the probability of choosing its emitter.
+    float pEnv = CB.useNEE != 0u && CB.sky > 0.f ? (sampleKey ? .25f : 1.f) : 0.f;
 #ifdef RC_FCC_WAVE
     uint4 ranks = uint4(0u);
     bool survived = false;
@@ -464,8 +434,26 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     [loop] for (uint bounce = 0; bounce <= CB.maxScatters; ++bounce)
 #endif
     {
+#ifdef RC_MIRROR_REFERENCE
+        // Match Lattice's per-flight roulette and tilted square, including
+        // the back face as an opaque black surface. Keep the global gradient.
+        if (bounce >= 3u)
+        {
+            float y = luminance(weight);
+            if (y <= 0.f) break;
+            float survival = clamp(y, .05f, .95f);
+            uint flightSeed = latticeHash(seed + (bounce + 1u) * 0x9e3779b9u);
+            if (rcDraw(flightSeed ^ 0xa511e9b3u) >= survival) break;
+            weight /= survival;
+        }
+        float plane = 1.e30f;
+        float limit;
+        float3 mirrorLight = shaderballLight(o, d, limit, CB.gShaderballSize, CB.sky);
+        if (CB.primary != 0) limit = 1.e30f;
+#else
         float plane = CB.primary != 0 ? 1.e30f : rcGround(o,d);
         float limit = plane;
+#endif
 #ifdef RC_QUAD
         float emitter = CB.primary != 0 ? 1.e30f : rcLightDistance(o,d);
         limit = min(limit,emitter);
@@ -492,7 +480,7 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 #ifdef RC_QUAD
         if (!surface && emitter < plane)
         {
-            float mis = lastPdf > 0.f ? rcPower(lastPdf,(1.f-pEnv)*rcLightPdf(emitter,d.y)) : 1.f;
+            float mis = rcQuadWeight(lastPdf,pEnv,emitter,d.y);
             L += weight * mis * CB.quadLe;
             break;
         }
@@ -505,7 +493,11 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 gOutput[pixel] = float4(0.f,0.f,0.f,CB.distance != 0 ? -1.f : 0.f);
                 return;
             }
+#ifdef RC_MIRROR_REFERENCE
+            L += weight * mirrorLight;
+#else
             L += weight * escapeWeight * rcSky(d);
+#endif
             break;
         }
         if (bounce == CB.maxScatters) break;
@@ -545,7 +537,11 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         // Delta reflection. The tabulated metal tint is the RGB normal-incidence reflectance.
         if (!floorHit)
         {
+#ifdef RC_MIRROR_REFERENCE
+            weight *= albedo;
+#else
             weight *= evalFresnelSchlick(albedo, float3(1.f), saturate(dot(n,-d)));
+#endif
             d = normalize(reflect(d,n));
             escapeWeight = 1.f;
 #ifdef RC_QUAD
@@ -563,7 +559,7 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         bool diffuse = floorHit;
 #endif
         GPISOpaqueBSDF bsdf = makeGPISBSDF(albedo,rm,dot(n,-d));
-        if (sunOn || pEnv > 0.f)
+        if (sampleKey || pEnv > 0.f)
         {
             bool env = pEnv > 0.f && rcDraw(key ^ 0x8a166efdu) < pEnv;
             float3 l = CB.sun;
@@ -574,8 +570,9 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             if (env)
             {
 #ifdef RC_ENV_IMPORTANCE
-                l = rcEnvDirection(key ^ 0x93c467e3u);
-                lightPdf = pEnv * rcEnvPdf(l);
+                uint envKey = key ^ 0x93c467e3u;
+                l = gpisSampleEnv(float2(rcDraw(envKey),rcDraw(envKey ^ 0x27d4eb2fu)));
+                lightPdf = pEnv * gpisEnvPdf(l);
 #else
                 l = rcCosine(n,key ^ 0x93c467e3u);
                 lightPdf = pEnv * saturate(dot(n,l)) * .31830988618f;
@@ -598,7 +595,7 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             }
 #endif
             float cosL = dot(n,l);
-            if (cosL > 0.f && rcGround(o,l) >= shadowLimit && any(light > 0.f))
+            if (cosL > 0.f && lightPdf > 0.f && rcGround(o,l) >= shadowLimit && any(light > 0.f))
             {
 #ifndef RC_FCC_WAVE
                 RCHit unused;
@@ -608,8 +605,8 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     float pdf = cosL * .31830988618f;
                     float3 response = albedo * pdf;
                     if (!diffuse) response = evalGPISBSDF(bsdf,n,-d,l,pdf);
-                    if (continuous) light *= rcPower(lightPdf,pdf);
-                    float3 direct = weight * response * light / max(1.e-20f,lightPdf);
+                    if (continuous && CB.useMIS != 0u) light *= gpisPowerWeight(lightPdf,pdf);
+                    float3 direct = weight * response * light / lightPdf;
 #ifdef RC_FCC_WAVE
                     uint bin = fccRayBin(o,l,shadowLimit);
                     if (bin == kFccMissBin) L += direct;
@@ -630,19 +627,18 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         }
 
         float3 next, bsdfWeight;
+        float pdf;
         if (diffuse)
         {
             next = rcCosine(n,key ^ 0x4831a73bu);
             bsdfWeight = albedo;
+            pdf = max(0.f,dot(n,next)) * .31830988618f;
         }
-        else if (!sampleGPISBSDF(bsdf,n,-d,key,next,bsdfWeight)) break;
-        float cosPdf = max(0.f,dot(n,next)) * .31830988618f;
-        float pdf = cosPdf;
-        if (!diffuse) evalGPISBSDF(bsdf,n,-d,next,pdf);
+        else if (!sampleGPISBSDF(bsdf,n,-d,key,next,bsdfWeight,pdf)) break;
 #ifdef RC_ENV_IMPORTANCE
-        escapeWeight = pEnv > 0.f ? rcPower(pdf,pEnv*rcEnvPdf(next)) : 1.f;
+        escapeWeight = rcEscapeWeight(pdf,pEnv*gpisEnvPdf(next));
 #else
-        escapeWeight = pEnv > 0.f ? rcPower(pdf,pEnv*cosPdf) : 1.f;
+        escapeWeight = rcEscapeWeight(pdf,pEnv * max(0.f,dot(n,next)) * .31830988618f);
 #endif
 #ifdef RC_QUAD
         lastPdf = pdf;
@@ -666,7 +662,7 @@ void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         limit = rcLightDistance(o,d);
         if (limit < plane)
         {
-            float mis = lastPdf > 0.f ? rcPower(lastPdf,(1.f-pEnv)*rcLightPdf(limit,d.y)) : 1.f;
+            float mis = rcQuadWeight(lastPdf,pEnv,limit,d.y);
             terminal = weight * mis * CB.quadLe;
         }
         else

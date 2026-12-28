@@ -1322,12 +1322,22 @@ bool intersectUnifiedGrid(float3 origin, float3 direction, float tNear, float tF
                     // Correct only the accumulated roundoff of the two Hermite pieces.
                     raw += (axial - dot(raw, direction)) * direction;
                     materialHit.foldSlope = folds.x;
-#elif GPIS_LATTICE_MODE
-                        raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, flight.transverseSD(at, h.value.y, hb), seed);
-#elif GPIS_FIXED_CLOUD_PAIR
-                        raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.transverseVariance), seed);
 #else
-                        raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sqrt(n.variance) / h.value.z, seed);
+                    {
+#if GPIS_LATTICE_MODE
+                        float sd = flight.transverseSD(at, h.value.y, hb);
+#elif GPIS_FIXED_CLOUD_PAIR
+                        float sd = sqrt(n.transverseVariance);
+#else
+                        float sd = sqrt(n.variance) / h.value.z;
+#endif
+                        raw = latticeRawSurfaceGradient(direction, grad, axial, 0.f, sd, seed);
+#ifdef GPIS_MIRROR_NEE
+                        materialHit.gradientDrift = grad;
+                        materialHit.axialSlope = axial;
+                        materialHit.transverseSD = sd;
+#endif
+                    }
 #endif
                     hitGradient = dot(raw, raw) > 0.f ? raw : -direction;
 #if GPIS_BAKED_MATERIAL

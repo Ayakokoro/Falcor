@@ -121,6 +121,23 @@ diffuse hits. sdfSunDirection points from the hit towards the sun in world
 space, sdfSunIrradiance gives RGB irradiance on a perpendicular surface, and
 sdfSunSkyScale sets the ambient sky strength. The sun is off by default.
 
+For shaded unified fields, useNEE=True samples continuous direct lighting.
+useMIS=True combines that proposal with BSDF sampling using squared solid-angle
+PDFs. With useMIS=False only the light proposal estimates direct emission
+where it has support. With useNEE=False only BSDF escapes contribute to
+continuous illumination. Directional sunlight remains explicit in all modes.
+importanceSampleEnv=True uses the scene HDR luminance pyramid when available.
+
+For ordinary tabulated .gpis objects, set shaderballReference=True and
+useMirrorNEE=True to guide the two transverse mirror-gradient components
+toward the built-in square light. This requires useNEE=True. With useMIS=True,
+the competing PDF is induced by the conditional gradient distribution. Set
+shaderballSize to the side length (default 5, fixed power) and shaderballEnvScale
+to 0 for a black environment (default 1). The ground is controlled separately.
+Weave and joint-grid materials retain their original reflection sampler.
+All three default to True in LatticeGPISPass. Camera and mirror escapes have
+unit weight. Primary diagnostics and sdfDirectOnly bypass environment sampling.
+
 With --material, the baker samples the mesh and fits material coefficients
 against each level's own mean and gradient. Material density scales with the
 geometry by default. To control it independently, set --coarse-material-resolution

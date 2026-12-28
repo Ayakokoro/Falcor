@@ -2,6 +2,7 @@
 #include "Falcor.h"
 #include "Core/Pass/ComputePass.h"
 #include "RenderGraph/RenderPass.h"
+#include "Rendering/Lights/EnvMapSampler.h"
 #include "DensityClipmap.h"
 #include "MeshClipmap.h"
 #include "MeshDistanceField.h"
@@ -62,12 +63,16 @@ private:
         bool sdfSkyLighting = false;
         bool sdfSunEnabled = false;
         bool shaderballReference = false; // Shared quad, environment and mirror for tabulated comparisons.
+        bool useMirrorNEE = false; // Guide the transverse GPIS gradient using the square emitter.
+        float shaderballSize = 5.f; // Side length at fixed radiant power.
+        float shaderballEnvScale = 1.f;
         bool sunriseSky = false; // Camera sky and aerial perspective for the textured spatial clipmap.
         float3 sdfSunDirection = float3(-.90f, .36f, .24f); // World direction from the hit towards the light.
         float3 sdfProbeDirection = float3(0.f, 1.f, 0.f); // Second shadow probe, only used by the paired visibility outputs.
         float3 sdfSunIrradiance = float3(6.8f, 6.1f, 5.f);
         float sdfSunSkyScale = .22f;
         bool sdfUseSceneEnvMap = false;
+        bool useNEE = true, useMIS = true, importanceSampleEnv = true;
         bool sdfGroundEnabled = false;
         float3 sdfGroundAlbedo = float3(.33f, .305f, .255f);
         float sdfGroundHalfExtent = 600.f; // Square centered at world origin on y = 0.
@@ -186,6 +191,8 @@ private:
     ref<ComputePass> mpStatistics;
     float3 mStatEye = {}, mStatU = {}, mStatV = {}, mStatW = {};
     bool mUsingSceneEnvMap = false;
+    bool mUsingNEE = false;
+    std::unique_ptr<EnvMapSampler> mpEnvironment;
     ref<Buffer> mpStationaryWeights;
     ref<Buffer> mpAdaptiveKernels;
     ref<Buffer> mpTransverseLookup, mpTransverseAxes;

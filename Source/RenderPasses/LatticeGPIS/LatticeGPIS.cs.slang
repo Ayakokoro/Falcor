@@ -52,6 +52,9 @@ import Utils.Math.MathHelpers;
 #if GPIS_BAKED_MATERIAL
 #include "GPISBSDF.slang"
 #endif
+#ifdef GPIS_NEE
+#include "GPISEnvironment.slang"
+#endif
 
 #if GPIS_TEXTURED_MESH || GPIS_SECOND_FIELD || GPIS_UNIFIED_FIELD || GPIS_BAKED_MATERIAL
 float3 sampleGPISDiffuse(float3 normal, uint key)
@@ -119,7 +122,16 @@ struct PassParameters
     float3 gProbeDirection;
 #endif
     float3 gSunIrradiance;
+#endif
+#if GPIS_SDF_SUN || defined(GPIS_SDF_SCENE_ENV)
     float gSunSkyScale;
+#endif
+#ifdef GPIS_NEE
+    uint gUseMIS;
+#endif
+#ifdef GPIS_SHADERBALL_REFERENCE
+    float gShaderballSize;
+    float gShaderballEnvScale;
 #endif
 #ifdef GPIS_SDF_GROUND
     float3 gGroundAlbedo;
@@ -180,17 +192,34 @@ void writeEmptyGuides(uint2 pixel)
 
 #include "ShaderballLighting.slang"
 
-float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
+float latticeQuadSide()
+{
+#ifdef GPIS_SHADERBALL_REFERENCE
+    return CB.gShaderballSize;
+#else
+    return 5.f;
+#endif
+}
+
+float3 incidentLight(float3 origin, float3 direction, bool fromGround, out float lightDistance)
 {
 #if GPIS_MESH_CLIPMAP && (!GPIS_SDF_LOD || GPIS_SDF_SKY || GPIS_SDF_SUN)
     lightDistance = 1.e30f;
     float sky = saturate(0.5f + 0.5f * direction.y);
     float3 environment = lerp(float3(0.09f, 0.08f, 0.07f), float3(0.55f, 0.68f, 0.86f), sky);
-#if GPIS_SDF_SUN
+#if GPIS_SDF_SUN || defined(GPIS_SDF_SCENE_ENV)
     // The delta light is sampled explicitly at each shaded hit.
 #if GPIS_SUNRISE_SKY
     return sunriseIndirect(direction, sky);
 #elif defined(GPIS_SDF_SCENE_ENV)
+#if GPIS_TABULATED && defined(GPIS_SDF_GROUND)
+    // The light and BSDF proposals must evaluate the same ground filter.
+    if (fromGround)
+    {
+        float lod = max(0.f, log2(float(gSceneEnvMap.getDimensions().x) / 32.f));
+        return CB.gSunSkyScale * gSceneEnvMap.eval(direction, lod);
+    }
+#endif
     return CB.gSunSkyScale * gSceneEnvMap.eval(direction);
 #else
     return CB.gSunSkyScale * environment;
@@ -200,7 +229,11 @@ float3 incidentLight(float3 origin, float3 direction, out float lightDistance)
     return environment + key * float3(3.f, 2.8f, 2.5f);
 #endif
 #else
+#ifdef GPIS_SHADERBALL_REFERENCE
+    return shaderballLight(origin, direction, lightDistance, CB.gShaderballSize, CB.gShaderballEnvScale);
+#else
     return shaderballLight(origin, direction, lightDistance);
+#endif
 #endif
 }
 
@@ -222,13 +255,67 @@ float groundDistance(float3 origin, float3 direction)
 #include "StatisticalGuides.slang"
 #endif
 
-#if GPIS_SDF_SUN
-bool sunVisible(float3 hit, float3 gradient, uint flightSeed, UnifiedPath path, float spacing, bool conditioned, float3 toLight)
+#ifdef GPIS_NEE
+#if GPIS_SDF_LOD && !GPIS_SDF_SKY && !GPIS_SDF_SUN
+#define GPIS_QUAD_NEE 1
+static const float kQuadProbability = .75f;
+#endif
+
+float latticeLightPdf(float3 origin, float3 normal, float3 d)
+{
+#ifdef GPIS_ENV_IMPORTANCE
+    return gpisEnvPdf(d);
+#else
+    float pdf = saturate(dot(normal, d)) * .31830988618f;
+#ifdef GPIS_QUAD_NEE
+    // The cosine proposal can also land on the square. Evaluate the
+    // complete density of this mixture in solid angle for either draw.
+    pdf *= 1.f - kQuadProbability;
+    float t;
+    shaderballLight(origin,d,t,latticeQuadSide());
+    if (t < 1.e30f) pdf += kQuadProbability * shaderballPdf(d, t, latticeQuadSide());
+#endif
+    return pdf;
+#endif
+}
+
+float3 latticeLightDirection(float3 origin, float3 normal, uint key)
+{
+#if defined(GPIS_ENV_IMPORTANCE) || defined(GPIS_QUAD_NEE)
+    uint2 bits = uint2(latticeHash(key), latticeHash(key ^ 0x27d4eb2fu));
+    float2 uv = (float2(bits >> 9) + .5f) / 8388608.f;
+#endif
+#ifdef GPIS_ENV_IMPORTANCE
+    return gpisSampleEnv(uv);
+#else
+#ifdef GPIS_QUAD_NEE
+    if ((float(latticeHash(key ^ 0xb61a976du) >> 9) + .5f) / 8388608.f < kQuadProbability)
+    {
+        return normalize(shaderballPoint(uv, latticeQuadSide()) - origin);
+    }
+#endif
+    return sampleGPISDiffuse(normal, key);
+#endif
+}
+
+float latticeEscapeWeight(float3 origin, float3 normal, float3 d, float bsdfPdf)
+{
+    float lightPdf = latticeLightPdf(origin, normal, d);
+    // Preserve directions outside the support of the importance pyramid.
+    if (lightPdf <= 0.f) return 1.f;
+    return CB.gUseMIS != 0u ? gpisPowerWeight(bsdfPdf, lightPdf) : 0.f;
+}
+#endif
+
+#if GPIS_SDF_SUN || defined(GPIS_NEE)
+bool lightVisible(float3 hit, float3 gradient, uint flightSeed, UnifiedPath path, float spacing, bool conditioned,
+                  float3 toLight, float limit = 1.e30f)
 {
 #ifdef GPIS_SDF_GROUND
-    if (groundDistance(hit, toLight) > 0.f) return false;
+    float plane = groundDistance(hit, toLight);
+    if (plane > 0.f && plane < limit) return false;
 #endif
-    float2 span = float2(0.f, 1.e30f);
+    float2 span = float2(0.f, limit);
     if (!clipBox(hit, toLight, gField.boundsMin, gField.boundsMax, span)) return true;
     // Condition a new 1D flight at the exact root using its unnormalized
     // gradient. An origin offset would invalidate the birth constraint.
@@ -248,6 +335,56 @@ bool sunVisible(float3 hit, float3 gradient, uint flightSeed, UnifiedPath path, 
                                 , ignoredMaterial
 #endif
                                 );
+}
+#endif
+
+#ifdef GPIS_MIRROR_NEE
+// At a fixed first crossing a = grad(F).d is known. The two transverse
+// gradient components u are Gaussian. Reflection maps them to a direction l
+// with K = 1 - dot(d,l), grad(F) = a (d-l)/K and |du/dw| = (a/K)^2.
+// Compute log2(p_gradient / p_light) to avoid inf * 0 near grazing angles.
+float mirrorLogRatio(SdfMaterialHit h, float3 d, float3 g, float k, float lightPdf)
+{
+    float3 z = cross(d, g - h.gradientDrift) / h.transverseSD;
+    float logScale = log2(abs(h.axialSlope)) - log2(k) - log2(h.transverseSD);
+    return 2.f * logScale - 2.65149613f - .72134752f * dot(z,z) - log2(lightPdf);
+}
+
+float mirrorEscapeWeight(SdfMaterialHit h, float3 origin, float3 d, float3 g, float3 reflected)
+{
+    // The square is the only competing proposal. The environment always
+    // retains the full natural reflection, even in the light-only estimator.
+    float t;
+    shaderballLight(origin, reflected, t, CB.gShaderballSize);
+    if (t >= 1.e30f) return 1.f;
+    if (CB.gUseMIS == 0u) return 0.f;
+    float k = 2.f * h.axialSlope * h.axialSlope / dot(g,g);
+    float ratio = mirrorLogRatio(h, d, g, k, shaderballPdf(reflected, t, CB.gShaderballSize));
+    return 1.f / (1.f + exp2(-2.f * ratio));
+}
+
+float3 mirrorDirect(SdfMaterialHit h, float3 origin, float3 d, uint seed, UnifiedPath path, float spacing)
+{
+    uint2 bits = uint2(latticeHash(seed ^ 0x19c528a1u), latticeHash(seed ^ 0x7460fb9bu));
+    float2 uv = (float2(bits >> 9) + .5f) / 8388608.f;
+    float3 offset = shaderballPoint(uv, CB.gShaderballSize) - origin;
+    float t = length(offset);
+    if (t <= 0.f) return 0.f;
+    float3 l = offset / t;
+    if (dot(l, kShaderballNormal) >= 0.f) return 0.f;
+    float3 delta = d - l;
+    float k = .5f * dot(delta, delta);
+    if (k <= 0.f) return 0.f;
+    float3 guidedGradient = (h.axialSlope / k) * delta;
+    float ratio = mirrorLogRatio(h, d, guidedGradient, k, shaderballPdf(l,t,CB.gShaderballSize));
+    // With r=p_gradient/p_light the direct weight r/(1+r^2) is at most .5.
+    float small = exp2(-abs(ratio));
+    float factor = CB.gUseMIS != 0u ? small / (1.f + small*small) : exp2(ratio);
+    if (!(factor > 0.f)) return 0.f;
+    // This proposal has its own normal. Do not reject it using the normal
+    // of the continuation sample. Its Renewal+ birth slope is exactly -a.
+    if (!lightVisible(origin, guidedGradient, seed ^ 0xa8f524d7u, path, spacing, true, l, t)) return 0.f;
+    return shaderballEmission(CB.gShaderballSize) * factor;
 }
 #endif
 
@@ -300,8 +437,9 @@ void tracePixel(uint2 pixel, uint groupIndex)
     float3 throughput = float3(1.f);
     float3 radiance = float3(0.f);
     float3 gradient = float3(0.f);
-#ifdef GPIS_SDF_GROUND
     bool previousGround = false;
+#ifdef GPIS_NEE
+    float escapeWeight = 1.f;
 #endif
 #if GPIS_SECOND_FIELD
     bool previousWasCloud = false;
@@ -322,16 +460,7 @@ void tracePixel(uint2 pixel, uint groupIndex)
             throughput /= survival;
         }
         float lightDistance;
-        float3 light = incidentLight(origin, direction, lightDistance);
-#if GPIS_TABULATED && defined(GPIS_SDF_SCENE_ENV) && defined(GPIS_SDF_GROUND)
-        // Filter only the diffuse ground's incoming environment. Small hot
-        // luminaires otherwise dominate the noise when sampled by cosine alone.
-        if (previousGround)
-        {
-            float lod = max(0.f, log2(float(gSceneEnvMap.getDimensions().x) / 32.f));
-            light = CB.gSunSkyScale * gSceneEnvMap.eval(direction, lod);
-        }
-#endif
+        float3 light = incidentLight(origin, direction, previousGround, lightDistance);
         if (CB.gSdfPrimaryAlbedo != 0u) lightDistance = 1.e30f;
         float2 span = float2(0.f, lightDistance);
         bool hit = false;
@@ -439,6 +568,9 @@ void tracePixel(uint2 pixel, uint groupIndex)
 #if GPIS_SUNRISE_SKY
             if (bounce == 0) light = sunriseBackground(direction);
 #endif
+#ifdef GPIS_NEE
+            light *= escapeWeight;
+#endif
             radiance += throughput * light;
             break;
         }
@@ -447,6 +579,11 @@ void tracePixel(uint2 pixel, uint groupIndex)
         {
             sunriseHaze(direction, distance, length(gField.boundsMax - gField.boundsMin), radiance, throughput);
         }
+#endif
+#ifdef GPIS_NEE
+        // The previous proposal only competes with a direct escape. A
+        // surface hit starts a new estimate with the full path throughput.
+        escapeWeight = 1.f;
 #endif
         origin += distance * direction;
 #ifdef GPIS_SDF_GROUND
@@ -515,10 +652,22 @@ void tracePixel(uint2 pixel, uint groupIndex)
 #endif
         if (CB.gSdfPrimaryAlbedo != 0u) { gOutput[pixel] = float4(albedo, hitAlpha); return; }
 #ifdef GPIS_SHADERBALL_REFERENCE
-        throughput *= albedo;
-        if (groundHit) direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0x165667b1u));
-        else direction = normalize(reflect(direction, normal));
-#else
+        if (!groundHit)
+        {
+            throughput *= albedo;
+            float3 reflected = normalize(reflect(direction, normal));
+#ifdef GPIS_MIRROR_NEE
+            // Degenerate gradient distributions remain delta reflections.
+            if (bounce < 20u && materialHit.transverseSD > 0.f && abs(materialHit.axialSlope) > 0.f)
+            {
+                radiance += throughput * mirrorDirect(materialHit, origin, direction, flightSeed, path, spacing);
+                escapeWeight = mirrorEscapeWeight(materialHit, origin, direction, gradient, reflected);
+            }
+#endif
+            direction = reflected;
+            continue;
+        }
+#endif
 #if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
         // Reuse one material draw for direct light and the continuation ray.
         bool useBSDF = CB.gSdfUseBSDF != 0u && !groundHit;
@@ -536,19 +685,57 @@ void tracePixel(uint2 pixel, uint groupIndex)
         traceLight = traceLight || bounce == 0;
         float visibleA = 0.f;
 #endif
-        if (cosLight > 0.f && traceLight)
+#endif
+#if GPIS_SDF_SUN || defined(GPIS_NEE)
+        // One deterministic sun proposal and one continuous light proposal.
+        // Share the same compiled visibility traversal, not the random draw.
+#ifdef GPIS_NEE
+        uint endStrategy = 1u;
+        bool sampleContinuous = bounce < 20u;
+#if (GPIS_SDF_SUN || defined(GPIS_SDF_SCENE_ENV)) && !GPIS_SUNRISE_SKY
+        sampleContinuous = sampleContinuous && CB.gSunSkyScale > 0.f;
+#endif
+        endStrategy += uint(sampleContinuous);
+#else
+        const uint endStrategy = 1u;
+#endif
+        [loop] for (uint strategy = GPIS_SDF_SUN != 0 ? 0u : 1u; strategy < endStrategy; ++strategy)
         {
-            if (sunVisible(origin, gradient, flightSeed, path, spacing, !groundHit, CB.gSunDirection))
+            float lightPdf = 1.f, limit = 1.e30f;
+            uint shadowKey = flightSeed;
+#if GPIS_SDF_SUN
+            if (strategy == 0u && !traceLight) continue;
+            float3 l = CB.gSunDirection, Li = CB.gSunIrradiance;
+#else
+            float3 l = 0.f, Li = 0.f;
+#endif
+#ifdef GPIS_NEE
+            if (strategy == 1u)
+            {
+                l = latticeLightDirection(origin, normal, flightSeed ^ 0x93c467e3u);
+                if (dot(normal,l) <= 0.f) continue;
+                lightPdf = latticeLightPdf(origin,normal,l);
+                if (lightPdf <= 0.f) continue;
+                Li = incidentLight(origin,l,groundHit,limit);
+                if (!any(Li > 0.f)) continue;
+                shadowKey ^= 0x3c6ef372u;
+            }
+#endif
+            float cosL = saturate(dot(normal,l));
+            if (cosL > 0.f && lightVisible(origin,gradient,shadowKey,path,spacing,!groundHit,l,limit))
             {
 #ifdef GPIS_VISIBILITY_PAIR
-                visibleA = 1.f;
+                if (strategy == 0u) visibleA = 1.f;
 #endif
-                float3 response = float3(cosLight * 0.31830988618f);
+                float pdf = cosL * .31830988618f;
+                float3 response = float3(pdf);
 #if GPIS_BAKED_MATERIAL && !GPIS_BAKED_CLOUD
-                float ignoredPdf;
-                if (useBSDF) response = evalGPISBSDF(bsdf, normal, -direction, CB.gSunDirection, ignoredPdf);
+                if (useBSDF) response = evalGPISBSDF(bsdf, normal, -direction, l, pdf);
 #endif
-                radiance += throughput * CB.gSunIrradiance * response;
+#ifdef GPIS_NEE
+                if (strategy == 1u && CB.gUseMIS != 0u) Li *= gpisPowerWeight(lightPdf,pdf);
+#endif
+                radiance += throughput * Li * response / lightPdf;
             }
         }
 #ifdef GPIS_VISIBILITY_PAIR
@@ -558,7 +745,7 @@ void tracePixel(uint2 pixel, uint groupIndex)
             // Probe B never changes the light transport or the continuation stream.
             float cosB = saturate(dot(normal, CB.gProbeDirection));
             float visibleB = 0.f;
-            if (cosB > 0.f && sunVisible(origin, gradient, flightSeed ^ 0x426e0aabu, path, spacing, true, CB.gProbeDirection))
+            if (cosB > 0.f && lightVisible(origin, gradient, flightSeed ^ 0x426e0aabu, path, spacing, true, CB.gProbeDirection))
                 visibleB = 1.f;
             gVisibilityPair[pixel] = float4(1.f, visibleA, visibleB, visibleA * visibleB);
             gCosinePair[pixel] = float4(visibleA * cosLight, visibleB * cosB, cosLight, cosB);
@@ -570,13 +757,19 @@ void tracePixel(uint2 pixel, uint groupIndex)
         if (useBSDF)
         {
             float3 nextDirection, weight;
-            if (!sampleGPISBSDF(bsdf, normal, -direction, flightSeed, nextDirection, weight)) break;
+            float pdf;
+            if (!sampleGPISBSDF(bsdf, normal, -direction, flightSeed, nextDirection, weight, pdf)) break;
+#ifdef GPIS_NEE
+            escapeWeight = latticeEscapeWeight(origin, normal, nextDirection, pdf);
+#endif
             throughput *= weight;
             direction = nextDirection;
             continue;
         }
 #endif
         direction = sampleGPISDiffuse(normal, seed ^ ((bounce + 1u) * 0x165667b1u));
+#ifdef GPIS_NEE
+        escapeWeight = latticeEscapeWeight(origin, normal, direction, saturate(dot(normal,direction)) * .31830988618f);
 #endif
 #else
         if (bounce == 0) writePrimaryGuides(pixel, normal, distance, float3(0.15f, 0.8f, 0.5f), float2(0.f, 1.f), groundHit, cloudWeight);

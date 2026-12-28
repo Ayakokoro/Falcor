@@ -363,6 +363,11 @@ struct SdfMaterialHit
 #if GPIS_TABULATED
     int objectIndex;
     float localEll;
+#ifdef GPIS_MIRROR_NEE
+    float3 gradientDrift;  // Before projecting out the axial drift.
+    float axialSlope;     // Derivative of the actual cubic at the hit.
+    float transverseSD;   // Per-axis SD used for this hit's Gaussian pair.
+#endif
 #endif
 };
 

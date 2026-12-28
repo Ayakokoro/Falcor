@@ -27,7 +27,9 @@ python -B Scene/Statue/RenderGPIS.py --renderer recache --width 1024 --samples 2
 | `--tile-bound` | 按论文使用每块均值梯度上界。默认使用更局部的每体素上界。 |
 | `--freeze-realization` | 固定一个三维随机场，继续采样路径。仅适合检查单次几何。 |
 | `--directional` | Dragon 改用项目原有 GGX 和方向光，默认是铜色理想反射和方形面光源。 |
-| `--cosine-env` | Cloud 的环境光采样对照。默认使用 Falcor 的等面积亮度层级做重要性采样。 |
+| `--nee` / `--no-nee` | 默认显式采样连续光源。关闭时由 BSDF 延续路径估计连续光源的直接贡献。方向光始终显式处理。 |
+| `--mis` / `--no-mis` | 默认在 NEE 开启时合并光源和 BSDF 采样。单独关闭 MIS 后，由光源采样负责其支持域内的直接贡献。 |
+| `--cosine-env` | 使用余弦半球采样环境光。默认使用 Falcor 的等面积 HDR 亮度层级。 |
 | `--primary` | 只显示首碰反照率和覆盖率。 |
 
 ## FCC 模式
@@ -88,7 +90,91 @@ python -B Scene/TungstenGPIS/ValidateReCache.py DragonGPIS @options
 
 论文用 RTX 4080 SUPER 和 CUDA。Dragon 使用现有 Falcor 场的包围盒、平面地面、Schlick 铜色反射与向下的单位方形光源。Statue 延续项目中用方向光加环境贴图近似室内灯光的方案。云使用 Chen 场景 `cloud2.vdb` 重采样到 501×301×301，反照率 0.7，原 JSON 指定的 HDR 不在目录，使用同名 4K EXR。光照、场导出和硬件均有差异，表中数字只能比较量级。
 
-Cloud 默认按环境亮度采样，其他场景默认按余弦半球采样，两者均与 BSDF 采样做幂启发式 MIS。两组 2048 spp 云图中，以线性亮度超过 3×3 邻域中值 1.0 为亮点判据，排除一圈边界，余弦半球采样有 1413 个亮点，环境重要性采样为 0 个。全图平均亮度分别为 0.63266 和 0.63112。未裁剪 HDR 值或使用降噪。
+场景入口默认按环境亮度采样，用 `--cosine-env` 切到余弦半球采样。两组 2048 spp 云图中，以线性亮度超过 3×3 邻域中值 1.0 为亮点判据，排除一圈边界，余弦半球采样有 1413 个亮点，环境重要性采样为 0 个。全图平均亮度分别为 0.63266 和 0.63112。未裁剪 HDR 值或使用降噪。
+
+### Lattice、FCC 与 ReCache 的直接光照
+
+下列命令在相同的 Dragon 相机、方向光和环境光下比较三种估计器。最后一条验证命令单独关闭方向光。
+
+```powershell
+$lighting = @("--width", "1024", "--samples", "64")
+python -B Scene/DragonGPIS/RenderGPIS.py @lighting --renderer lattice --nee --mis
+python -B Scene/DragonGPIS/RenderGPIS.py @lighting --renderer lattice --no-nee
+python -B Scene/DragonGPIS/RenderReCache.py @lighting --fcc-mode cached --fcc-sparse --fcc-tile-size 8 --directional --nee --mis
+python -B Scene/CorrelatedLayers/ValidateLatticeLighting.py --width 128 --spp 128 --renderers lattice fcc recache --modes bsdf nee mis cosine --env-only
+```
+
+场景入口将 `useNEE`、`useMIS`、`importanceSampleEnv` 默认设为真。直接创建 `ReCacheGPISPass` 时保留原有的 `importanceSampleEnv=False` 默认值。此前用 `useMIS=False` 关闭环境光提议的脚本应显式设置 `useNEE=False`。
+
+一维 Lattice 每个非镜面顶点可分别采样方向光和连续光源。阴影沿新的一维路径从命中点出发，使用同一份未归一化梯度和原有条件化规则。全局 FCC 与 ReCache 每次从可用光源中选择一个，联合概率包含光源选择概率，阴影沿用当前三维随机场。方形光源的面积密度转换为立体角密度，遮挡查询只进行到光源。两个提议使用相同的光照求值、材质和法线。
+
+令光源与 BSDF 的立体角密度为 $p_L,p_B$。MIS 使用 $w_L=p_L^2/(p_L^2+p_B^2)$ 以及 $w_B=1-w_L$。BSDF 的权重仅用于下一段直接看到的光源，后续表面散射仍使用完整吞吐量。相机和理想镜面直接看到光源时权重为 1。方向光没有连续 BSDF 竞争项。关闭 MIS 后遇到光源提议不覆盖的方向，保留 BSDF 逃逸贡献。
+
+验证脚本在 `build/LatticeLighting` 输出线性 RGB、逐像素亮度方差、预览和统计报告。方差比只比较同一渲染器内的不同估计器。每次先对一整帧求亮度均值，再按帧计算配对标准误，以保留共享随机场造成的像素相关性。
+
+### 一维 Lattice 的镜面横向梯度采样
+
+`--mirror` 启用理想镜面、固定功率方形面光源和黑色环境，关闭地面和方向光。默认灯面边长为 1。未指定该选项时沿用各渲染器原来的场景设置。
+
+```powershell
+$mirror = @("--mirror", "--width", "512", "--samples", "64", "--mirror-size", "1")
+python -B Scene/DragonGPIS/RenderGPIS.py @mirror --no-nee
+python -B Scene/DragonGPIS/RenderGPIS.py @mirror --nee --no-mis
+python -B Scene/DragonGPIS/RenderGPIS.py @mirror --nee --mis
+python -B Scene/CorrelatedLayers/ValidateMirrorGradient.py --width 256 --spp 128 --seed 21074351 37103917 --size 1 --warmup 5 --frames 21 --check-sigma 4
+```
+
+直接创建 `LatticeGPISPass` 时，设置 `shaderballReference=True`、`useMirrorNEE=True`、`useNEE=True`、`useMIS=True`。用 `shaderballSize=1` 和 `shaderballEnvScale=0` 复现实验灯光。为兼容旧图，直接创建通道时保留边长 5、常量环境倍率 1、`useMirrorNEE=False` 的默认设置。该方法适用于具有各向同性横向梯度的普通表格场，支持单层和两种双层模式。织物和联合网格的材质还依赖各核梯度，保留原始反射采样。
+
+固定已实现的一维路径后，令 $d$ 为单位入射方向，$a$ 为交点处 Hermite 多项式对世界距离的导数。横向梯度的二维高斯分布由当前命中的漂移 $m$ 和每轴标准差 $s$ 给出，双层时使用实际混合后的标准差。对指向采样灯点的单位方向 $l$，设 $K=1-d\cdot l$。由镜面反射反解的未归一化梯度和反射方向的立体角密度为
+
+$$
+g_* = \frac{a(d-l)}{K},\qquad
+p_G(l)=\frac{a^2}{2\pi s^2 K^2}\exp\left(-\frac{\|d\times(g_*-m)\|^2}{2s^2}\right).
+$$
+
+灯面均匀采样使用 $p_L=t^2/(A|n_L\cdot l|)$。直接贡献乘以 $p_G/p_L$，开启 MIS 后再乘 $p_L^2/(p_G^2+p_L^2)$。从同一交点向灯面追踪一条阴影射线，起点条件为 $g_*\cdot l=-a$。自然反射保留原始梯度，只对下一段直达方灯的贡献使用互补权重。环境光与后续间接光保留完整权重。轴向斜率或横向方差为零时只保留自然反射。
+
+验证脚本在 `build/FCC/MirrorGradient` 输出预览、逐帧均值、线性 RGB、逐像素方差和 GPU 时间。等时方差比用方差比乘以每帧 GPU 耗时比估算。配对均值检验用于发现亮度偏移，不能证明无偏性。
+
+### FCC 与 ReCache 的全局镜面对照
+
+全局模式下，`--mirror` 使用相同的倾斜灯面和固定反射率。FCC 使用三次多项式的解析梯度，ReCache 使用缓存角点插值得到的着色梯度。镜面直接沿反射方向追踪，每帧生成一个全局随机场，同帧所有像素与反弹共享该场。这个预设使用普通追踪路径，默认最多 20 次散射，从第 3 次开始俄罗斯轮盘赌。
+
+```powershell
+python -B Scene/DragonGPIS/RenderReCache.py --mirror --width 512 --samples 64
+python -B Scene/DragonGPIS/RenderReCache.py --mirror --width 512 --samples 64 --fcc-mode cached --fcc-sparse --fcc-tile-size 8
+```
+
+下面的对照脚本从一维报告中读取灯面边长、相机分辨率、帧种子区间与采样数，并在相同条件下分别渲染两种全局场。
+
+```powershell
+python -B Scene/CorrelatedLayers/ValidateMirrorGradient.py --width 512 --spp 64 --seed 4031301 --warmup 3 --frames 9 --out build/FCC/MirrorGradient/preview
+python -B Scene/CorrelatedLayers/ValidateGlobalMirror.py --reference build/FCC/MirrorGradient/preview --out build/FCC/MirrorGradient/global64
+```
+
+### Dragon 镜面等时测量
+
+按下面的顺序在同一块 GPU 上串行运行，各方法独立计时 300 秒。默认配置为 512 × 256，方灯边长 1，黑色环境，无地面，首个计时种子为 4031301。
+
+```powershell
+foreach ($method in @("recache", "fcc", "mis", "bsdf")) {
+    python -B Scene/CorrelatedLayers/ValidateMirrorTime.py $method --seconds 300
+    if ($LASTEXITCODE -ne 0) { throw "Render failed for $method" }
+}
+python -B Scene/CorrelatedLayers/ReportMirrorTime.py
+```
+
+脚本使用墙钟时间。加载、编译和预热不计时。每种方法单独启动进程，执行 8 帧预热并等待 GPU 完成，再计入场生成、路径追踪、GPU 补偿求和、分批同步和中间读回。使用截止时已完成的最后一批结果，扣除预热帧的累计贡献。若已有同配置的 64 spp 报告，`first64_check` 会给出前 64 个计时样本的线性 RGB 差异。输出保存在 `build/FCC/MirrorGradient/time300`。
+
+对每个像素，令 $y_j$ 为第 $j$ 批的平均线性亮度，$n_j$ 为该批样本数，$B$ 为批数，$N=\sum_j n_j$。最终图像的随机误差可由批均值估计。
+
+$$
+\bar y=\frac{1}{N}\sum_{j=1}^B n_j y_j,\qquad
+\widehat{\mathrm{Var}}(\bar y)=\frac{\sum_{j=1}^B n_j(y_j-\bar y)^2}{(B-1)N}.
+$$
+
+RMS 噪声为上式逐像素取平均后开平方。全图平均亮度的标准误由每批的全图均值计算，以保留同一帧像素间的相关性。两项指标仅衡量各自模型的采样波动，无法衡量不同随机场模型的系统偏差。
 
 ## 实现与误差
 

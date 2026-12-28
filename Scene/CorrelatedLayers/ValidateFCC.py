@@ -84,7 +84,7 @@ def render(app, f, path, args, method, primary):
     settings = dict(fccMode="cached" if method == "cached" else "direct", fccFilter=args.filter,
                     marchShared=method == "shared", freezeRealization=args.freeze, seed=args.seed,
                     sdfPrimaryNormals=primary, sdfPrimaryDistance=primary, maxScatters=2,
-                    sdfBSDF="lambert", useMIS=False, sdfGroundEnabled=not primary,
+                    sdfBSDF="lambert", useNEE=False, useMIS=False, sdfGroundEnabled=not primary,
                     sdfSunEnabled=not primary, sdfSkyLighting=not primary, sdfUseSceneEnvMap=False)
     gp = graph.create_pass("GPIS", "ReCacheGPISPass", dict(
         **settings, sdfFile=str(path), sdfGroundHalfExtent=1000., sdfGroundAlbedo=f.float3(.075, .135, .19),
