@@ -50,16 +50,7 @@ float2 latticeGaussianPair(int pairIndex, uint seed)
     return sqrt(-2.f * log(u.x)) * float2(c, s);
 }
 
-float4 latticeHermite(float2 left, float2 right)
-{
-    float difference = right.x - left.x;
-    return float4(left, 3.f * difference - 2.f * left.y - right.y, left.y + right.y - 2.f * difference);
-}
-
-float2 latticePolynomialJet(float4 p, float u)
-{
-    return float2(((p.w * u + p.z) * u + p.y) * u + p.x, (3.f * p.w * u + 2.f * p.z) * u + p.y);
-}
+#include "CubicCrossing.slang"
 
 bool hasDefaultStencil(LatticeKernel kernel)
 {

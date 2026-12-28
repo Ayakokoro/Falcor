@@ -4,6 +4,7 @@
 #include "RenderGraph/RenderPass.h"
 #include "Rendering/Lights/EnvMapSampler.h"
 #include "ReCacheLayout.h"
+#include "FCCField.h"
 #include "TabulatedGPIS.h"
 
 using namespace Falcor;
@@ -12,7 +13,7 @@ using namespace Falcor;
 class ReCacheGPISPass : public RenderPass
 {
 public:
-    FALCOR_PLUGIN_CLASS(ReCacheGPISPass, "ReCacheGPISPass", "Trace cached ReCache or uncached March3D sparse-convolution fields.");
+    FALCOR_PLUGIN_CLASS(ReCacheGPISPass, "ReCacheGPISPass", "Trace Global GPIS with ReCache, March3D or FCC box splines.");
     static ref<ReCacheGPISPass> create(ref<Device> device, const Properties& props)
     {
         return make_ref<ReCacheGPISPass>(device, props);
@@ -36,7 +37,12 @@ private:
         uint32_t maxScatters = 2, seed = 0;
         bool skipEmpty = true, freezeRealization = false;
         bool voxelSlope = true;
+        std::string fccMode = "off", fccFilter = "gaussian";
+        bool fccSparse = false;
+        bool fccRealizationCull = true, fccAdaptive = true;
+        uint32_t fccTileSize = 16;
         bool march3D = false, marchShared = false;
+        bool sampleMeanFaces = false, cellMeanGradient = false;
         float marchStepInEll = .125f;
         bool sdfSunEnabled = false, sdfSkyLighting = true, sdfUseSceneEnvMap = true;
         std::string sdfBSDF = "ggx";
@@ -61,8 +67,16 @@ private:
             ar("seed", seed);
             ar("skipEmpty", skipEmpty);
             ar("voxelSlope", voxelSlope);
+            ar("fccMode", fccMode);
+            ar("fccFilter", fccFilter);
+            ar("fccSparse", fccSparse);
+            ar("fccRealizationCull", fccRealizationCull);
+            ar("fccAdaptive", fccAdaptive);
+            ar("fccTileSize", fccTileSize);
             ar("march3D", march3D);
             ar("marchShared", marchShared);
+            ar("sampleMeanFaces", sampleMeanFaces);
+            ar("cellMeanGradient", cellMeanGradient);
             ar("marchStepInEll", marchStepInEll);
             ar("freezeRealization", freezeRealization);
             ar("sdfSunEnabled", sdfSunEnabled);
@@ -90,6 +104,7 @@ private:
     Options mOptions;
     std::unique_ptr<TabulatedGPIS> mpField;
     std::unique_ptr<ReCacheLayout> mpLayout;
+    std::unique_ptr<FCCField> mpFCC;
     ref<Buffer> mpCorners, mpActiveTiles, mpActiveVoxels;
     ref<Sampler> mpLinear;
     std::unique_ptr<EnvMapSampler> mpEnvironment;

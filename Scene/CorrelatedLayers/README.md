@@ -8,7 +8,31 @@
 
 执行下方命令后，打开 [离线交互报告](../../build/CorrelatedLayers/report.html)。图像、曲线和测量摘要内嵌在 HTML 中。表格另存为 `layers.csv`、`angles.csv`、`renewal-checks.csv`、`timings.csv`、`scale.csv` 与 `assets.csv`。核心 GPU 比较使用同一版 Falcor 的 `LatticeGPISPass` 与 `MacrofacetGPISPass`。格点缓存默认关闭。Macrofacet 在正均值、变振幅区域增加了体素范围检查。
 
-在 Mogwai 中打开 [RenderGPIS.py](RenderGPIS.py) 即可切换 Iris 的两个渲染图。脚本会在缺少场文件时生成该场。使用现有场景的命令行入口时，可用 `python -B Scene/ChessSet/RenderGPIS.py --width 512 --samples 16 --knot-subdivisions 1` 开启格点缓存。该入口需要在 Python 路径中加入 Falcor 绑定，具体命令见文末。
+在 Mogwai 中打开 [RenderGPIS.py](RenderGPIS.py) 可切换 Iris 的 Lattice、Macrofacet、FCC Cached 和 FCC Direct。FCC 还提供相关长度从 4 倍到 16 倍层距的非平稳场景，使用全局一致的三维随机场，详见 [FCC 配置与验证](../../tools/GlobalLattice/README.md#falcor-中的-fcc)。脚本会在缺少场文件时生成该场。使用现有场景的命令行入口时，可用 `python -B Scene/ChessSet/RenderGPIS.py --width 512 --samples 16 --knot-subdivisions 1` 开启格点缓存。该入口需要在 Python 路径中加入 Falcor 绑定，具体命令见文末。
+
+## 非平稳 FCC 稀疏缓存对照
+
+在 Mogwai 的 [RenderGPIS.py](RenderGPIS.py) 中切换 `Iris - FCC Cached - Varying 4d to 16d` 和 `Iris - FCC Sparse - Varying 4d to 16d`。两者使用同一份相关长度从 4d 到 16d 的场，d 表示层间距。稀疏模式的块边长为 4 个最细 FCC 笛卡尔格距，半带宽为 3σ。其他场景的选项见 [FCC 稀疏缓存](../TungstenGPIS/ReCache.md#fcc-稀疏缓存)。
+
+在 Falcor 根目录运行以下同种子对照。先用很宽的带宽减少统计裁剪的影响，检验跨块、跨尺度的系数读取，再测量默认带宽下的误差与耗时。
+
+```powershell
+python -B Scene/CorrelatedLayers/ValidateSparseFCC.py --scene Iris --tile-size 4 --band 100000 --lit --require-close
+python -B Scene/CorrelatedLayers/ValidateSparseFCC.py --scene Iris --tile-size 4 --band 3 --lit
+```
+
+结果按场景和参数写入 `build/FCC/Sparse`。每组 `report.json` 记录命中掩码差异、共同命中射线的首碰距离和法线夹角误差，以及建场、追踪和完整通道的 GPU 时间。`--lit` 增加光照对照。`means.npz` 保存透射率、命中条件下的平均距离和带符号法线等数组。稠密缓存超出容量时可加 `--sparse-only` 单独测量稀疏路径，此时没有配对误差。
+
+### 稀疏 FCC 逐场裁剪与自适应跳过
+
+`ValidateSparseFCC.py` 固定关闭两项运行时加速，单独检查缓存布局。正常渲染中，启用稀疏 FCC 后两项加速默认都开启。使用 [ValidateFCCSkipping.py](ValidateFCCSkipping.py) 按同一稀疏布局、相同种子比较四种组合。
+
+```powershell
+python -B Scene/CorrelatedLayers/ValidateFCCSkipping.py --scene DragonGPIS --width 1024 --tile-size 8 --warmup 5 --frames 11 --spp 4 --require-close
+python -B Scene/CorrelatedLayers/ValidateFCCSkipping.py --scene Iris --width 128 --tile-size 4 --band 100000 --spp 8 --require-close
+```
+
+结果放在 `build/FCC/Skipping`。每组比较首碰距离、法线、透射率和两次散射光照，GPU 计时分为 FCCGenerate、可选的 FCCFlags 与 ReCacheTrace。`--timing-only` 只测光照时间。`--require-close` 复用 ValidateFCC 的逐样本阈值。见[推导和开关](../../tools/GlobalLattice/README.md#逐场裁剪与跨均值体素跳过)。
 
 ## 主要结果
 

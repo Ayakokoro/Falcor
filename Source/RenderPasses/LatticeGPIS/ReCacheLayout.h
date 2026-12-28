@@ -1,7 +1,15 @@
 #pragma once
 #include "Falcor.h"
+#include <vector>
 
 class TabulatedGPIS;
+
+/** X-major FCC tile map. Negative entries cull positive (-1) or negative (-2)
+    space. Nonnegative entries select the finest contributing dyadic level.
+    The requested width may double to keep the map within its size limit. */
+std::vector<int32_t> classifyFCCTiles(Falcor::ref<Falcor::Device> device, Falcor::RenderContext* ctx,
+                                      const TabulatedGPIS& field, uint32_t id, float band, float pitch,
+                                      uint32_t levels, float& width, Falcor::uint3& dims);
 
 /** Static, camera-independent ReCache data. All per-realization writes live in the render pass. */
 class ReCacheLayout

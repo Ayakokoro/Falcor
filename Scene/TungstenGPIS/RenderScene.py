@@ -1,6 +1,7 @@
 """Shared Mogwai and headless entry for the converted Tungsten GPIS scenes."""
 
 import argparse
+import json
 import math
 from pathlib import Path
 from runpy import run_path
@@ -33,7 +34,8 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         if renderer in ("lattice", "macrofacet"):
             traversal.update(useRussianRoulette=True, russianRouletteStartBounce=3)
         elif renderer == "recache":
-            traversal.setdefault("kappa", 1. if name == "CoffeeMug" else 2.)
+            if traversal.get("fccMode", "off") == "off":
+                traversal.setdefault("kappa", 1. if name == "CoffeeMug" else 2.)
             if name == "DragonGPIS" and not traversal.pop("directional", False):
                 traversal.update(sdfBSDF="conductor", quadSize=1.)
             if cloud:
@@ -79,6 +81,14 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
 
     parser = argparse.ArgumentParser(description=f"Render {name} with Lattice GPIS, Macrofacet or ReCache.")
     parser.add_argument("--renderer", choices=("lattice", "macrofacet", "recache"), default=default_renderer or "lattice")
+    parser.add_argument("--fcc-mode", choices=("off", "cached", "direct"), help="FCC tracing in --renderer recache. Default off.")
+    parser.add_argument("--fcc-filter", choices=("gaussian", "compact"), help="FCC coefficient filter. Default gaussian.")
+    parser.add_argument("--fcc-sparse", action="store_true", help="Use adaptive sparse tiles with --renderer recache --fcc-mode cached.")
+    parser.add_argument("--fcc-tile-size", type=int, help="Sparse tile side in finest Cartesian FCC steps (1 to 256, default 16).")
+    parser.add_argument("--fcc-realization-cull", action=argparse.BooleanOptionalAction,
+                        help="Cull tiles for the current realization with --fcc-sparse (default on).")
+    parser.add_argument("--fcc-adaptive", action=argparse.BooleanOptionalAction,
+                        help="Enable adaptive traversal with --fcc-sparse (default on).")
     parser.add_argument("--kappa", type=float, help="ReCache voxels per correlation length. Default 2, CoffeeMug 1.")
     parser.add_argument("--max-scatters", type=int, help="ReCache scattering events. Default 2.")
     parser.add_argument("--freeze-realization", action="store_true", help="ReCache diagnostics, trace one fixed surface.")
@@ -110,7 +120,7 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     parser.add_argument("--knot-subdivisions", type=int, choices=(0, 1, 2), default=0,
                         help="Single-level convolution at voxel faces (0), knots (1) or half steps (2). "
                              "Unsupported length profiles fall back to faces. Source spacing stays at 0.5 ell_min.")
-    parser.add_argument("--octree-sigma", type=float, help="Statistical half-band for octree skipping in local sigma.")
+    parser.add_argument("--octree-sigma", type=float, help="Statistical half-band in local sigma for the octree, ReCache or sparse FCC tiles. Sparse FCC defaults to 3.")
     if name in ("ChessSet", "DragonGPIS"):
         parser.add_argument("--lod", type=int, choices=range(5), default=0, help="Baked GPIS level, 0 for the original field.")
         parser.add_argument("--lod-method", choices=("point", "project", "variance", "gradient", "acf"),
@@ -145,7 +155,33 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
             stem += "-direct"
     elif args.phase or args.tracking or args.max_bounces is not None or args.direct_only:
         parser.error("--phase, --tracking, --max-bounces and --direct-only require --renderer macrofacet.")
+    fcc = args.fcc_mode in ("cached", "direct")
+    if args.fcc_tile_size is not None and not args.fcc_sparse:
+        parser.error("--fcc-tile-size requires --fcc-sparse.")
+    if not args.fcc_sparse and (args.fcc_realization_cull is not None or args.fcc_adaptive is not None):
+        parser.error("FCC realization culling and adaptive traversal options require --fcc-sparse.")
+    if args.fcc_sparse:
+        if args.renderer != "recache" or args.fcc_mode != "cached":
+            parser.error("--fcc-sparse requires --renderer recache --fcc-mode cached.")
+        if args.fcc_realization_cull is None:
+            args.fcc_realization_cull = True
+        if args.fcc_adaptive is None:
+            args.fcc_adaptive = True
+        if args.fcc_tile_size is None:
+            args.fcc_tile_size = 16
+        if args.octree_sigma is None:
+            args.octree_sigma = 3.
+        if not 1 <= args.fcc_tile_size <= 256:
+            parser.error("--fcc-tile-size must be in [1, 256].")
+        if not math.isfinite(args.octree_sigma) or args.octree_sigma <= 0:
+            parser.error("--octree-sigma must be finite and positive for sparse FCC.")
     if args.renderer == "recache":
+        if args.fcc_filter and not fcc:
+            parser.error("--fcc-filter requires --fcc-mode cached or direct.")
+        if fcc and (args.kappa is not None or args.tile_bound):
+            parser.error("FCC does not use --kappa or --tile-bound.")
+        if fcc and args.octree_sigma is not None and not args.fcc_sparse:
+            parser.error("In FCC mode, --octree-sigma requires --fcc-sparse.")
         if args.cosine_env and not cloud:
             parser.error("--cosine-env is for the ReCacheCloud preset.")
         if args.directional and name != "DragonGPIS":
@@ -153,9 +189,23 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         if (args.denoise != "off" or args.lattice_mode or args.pair_capacity != pair_capacity or args.knot_subdivisions
                 or args.adaptive_steps or args.no_octree or args.octree_leaf_size is not None):
             parser.error("ReCache uses its own two-level grid. Disable lattice, octree and denoiser options.")
-        stem += "-recache" + ("-frozen" if args.freeze_realization else "")
+        stem += f"-fcc-{args.fcc_mode}-{args.fcc_filter or 'gaussian'}" if fcc else "-recache"
+        if args.fcc_sparse:
+            stem += f"-sparse-t{args.fcc_tile_size}-b{args.octree_sigma:g}-{width}x{height}-{args.samples}spp"
+            if not args.fcc_realization_cull:
+                stem += "-no-realization-cull"
+            if not args.fcc_adaptive:
+                stem += "-no-adaptive"
+            if args.directional:
+                stem += "-directional"
+            if args.cosine_env:
+                stem += "-cosine"
+            if args.max_scatters is not None:
+                stem += f"-s{args.max_scatters}"
+        if args.freeze_realization:
+            stem += "-frozen"
     elif (args.kappa is not None or args.max_scatters is not None or args.freeze_realization or args.directional
-          or args.tile_bound or args.cosine_env):
+          or args.tile_bound or args.cosine_env or args.fcc_mode or args.fcc_filter):
         parser.error("ReCache options require --renderer recache.")
     if args.lattice_mode:
         stem += f"-lattice{args.lattice_mode}"
@@ -195,7 +245,14 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
                          latticeKnotSubdivisions=args.knot_subdivisions, latticeAdaptiveSteps=args.adaptive_steps,
                          latticeNodeSigma=args.node_sigma)
     elif args.renderer == "recache":
-        traversal = dict(freezeRealization=args.freeze_realization, voxelSlope=not args.tile_bound)
+        traversal = dict(freezeRealization=args.freeze_realization)
+        if fcc:
+            traversal.update(fccMode=args.fcc_mode, fccFilter=args.fcc_filter or "gaussian")
+            if args.fcc_sparse:
+                traversal.update(fccSparse=True, fccTileSize=args.fcc_tile_size,
+                                 fccRealizationCull=args.fcc_realization_cull, fccAdaptive=args.fcc_adaptive)
+        else:
+            traversal["voxelSlope"] = not args.tile_bound
         if cloud:
             traversal["importanceSampleEnv"] = not args.cosine_env
         if args.directional:
@@ -234,7 +291,16 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     write_png(output, preview)
     if args.renderer == "recache":
         opts = graph.get_pass("GPIS").properties
-        label = f"ReCache kappa {opts['kappa']}, {opts['maxScatters']} scatter events, frozen {opts['freezeRealization']}"
+        method = f"FCC {opts['fccMode']} {opts['fccFilter']}" if fcc else f"ReCache kappa {opts['kappa']}"
+        if args.fcc_sparse:
+            method += f" sparse, tile {opts['fccTileSize']}, band {opts['band']:g} sigma"
+            method += f", realization culling {opts['fccRealizationCull']}, adaptive {opts['fccAdaptive']}"
+            record = dict(scene=name, asset=str(asset), width=width, height=height, args=vars(args),
+                          pass_settings={key: opts[key] for key in ("fccMode", "fccFilter", "fccSparse", "fccTileSize",
+                                                                     "fccRealizationCull", "fccAdaptive",
+                                                                     "band", "maxScatters", "freezeRealization")})
+            output.with_suffix(".json").write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+        label = f"{method}, {opts['maxScatters']} scatter events, frozen {opts['freezeRealization']}"
         print(f"{output} ({width} x {height}, {args.samples} spp, {label})", flush=True)
         return
     label = (f"lattice mode {args.lattice_mode}, adaptive steps requested {args.adaptive_steps}" if args.renderer == "lattice"

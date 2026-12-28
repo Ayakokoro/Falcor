@@ -84,6 +84,90 @@ std::vector<float4> reduceTiles(ref<Device> device, RenderContext* ctx, const Ta
     raw.resize(dense);
     return raw;
 }
+
+// Expand a box minimum of radius r to radius 2r (0 -> 1 on the first
+// iteration). Three 1D passes include edge and corner neighbours as well
+// as faces. Clamping at the object boundary mirrors the parameter sampler.
+void expandFCCMinima(std::vector<float>& values, std::vector<float>& scratch, uint3 dims, uint32_t shift)
+{
+    uint32_t stride = 1;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        uint32_t n = dims[axis];
+        if (n == 1) continue;
+        for (uint32_t i = 0; i < values.size(); ++i)
+        {
+            uint32_t x = (i / stride) % n;
+            float lo = values[i - std::min(x, shift) * stride];
+            float hi = values[i + std::min(n - 1 - x, shift) * stride];
+            scratch[i] = std::min(values[i], std::min(lo, hi));
+        }
+        values.swap(scratch);
+        stride *= n;
+    }
+}
+}
+
+std::vector<int32_t> classifyFCCTiles(ref<Device> device, RenderContext* ctx, const TabulatedGPIS& field,
+                                      uint32_t id, float band, float pitch, uint32_t levels, float& width, uint3& dims)
+{
+    FALCOR_CHECK(std::isnormal(width) && width > 0.f && levels > 0, "Invalid FCC tile layout.");
+    const auto& h = field.header(id);
+    const float3 size = field.validCells(id) * h.voxelWidth;
+    for (;;)
+    {
+        double entries = 1.;
+        for (int a = 0; a < 3; ++a)
+        {
+            double n = std::ceil(double(size[a]) / width);
+            dims[a] = uint32_t(std::clamp(n, 1., double(kMaxMapEntries + 1u)));
+            entries *= dims[a];
+        }
+        if (entries <= kMaxMapEntries) break;
+        width *= 2.f;
+        FALCOR_CHECK(std::isfinite(width), "FCC tile map size overflow.");
+    }
+
+    const auto stats = reduceTiles(device, ctx, field, id, band, width, dims);
+    std::vector<int32_t> map(stats.size(), 0);
+    for (uint32_t i = 0; i < stats.size(); ++i)
+    {
+        // reduceBricks includes all trilinear basis nodes intersecting the
+        // tile and a relative FP guard. This is a statistical band test.
+        if (stats[i].x > 0.f) map[i] = -1;
+        else if (stats[i].y > 0.f) map[i] = -2;
+    }
+    if (levels == 1) return map;
+
+    // Include even culled tiles: their coefficients can influence a retained
+    // tile. Every level m site contributing inside the tile lies within 2h_m
+    // of it on each axis (M6 support). Over this expanded box the trilinear
+    // ell is bounded below by the smallest basis-node value. If that bound
+    // is >= 2 ell_m, all these sites have zero fccLevelWeight at level m.
+    std::vector<float> minima(stats.size()), scratch(stats.size());
+    for (uint32_t i = 0; i < stats.size(); ++i) minima[i] = stats[i].z;
+    const uint32_t maxRadius = std::max({dims.x, dims.y, dims.z}) - 1;
+    uint32_t radius = 0;
+    for (uint32_t level = 1; level < levels; ++level)
+    {
+        const double support = std::ldexp(double(pitch), int(level)); // 2 h_(level-1)
+        while (radius < maxRadius && double(radius) * width < support)
+        {
+            const uint32_t shift = std::max(radius, 1u);
+            expandFCCMinima(minima, scratch, dims, shift);
+            radius += shift;
+        }
+        const float threshold = std::ldexp(h.minEll, int(level));
+        bool advanced = false;
+        for (uint32_t i = 0; i < map.size(); ++i)
+        {
+            if (map[i] != int32_t(level - 1) || minima[i] < threshold) continue;
+            map[i] = int32_t(level);
+            advanced = true;
+        }
+        if (!advanced) break;
+    }
+    return map;
 }
 
 ReCacheLayout::ReCacheLayout(ref<Device> device, RenderContext* ctx, const TabulatedGPIS& field,

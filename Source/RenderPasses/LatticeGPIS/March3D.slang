@@ -43,10 +43,17 @@ bool rcTrace(float3 o, float3 d, float limit, bool shadow, uint fieldSeed, out R
         // Numerical reference settings. Sample the last partial step too.
         float stepSize = CB.marchStepInEll * gField.objectParams[id].x;
         float lengthT = stop - start;
+#ifdef RC_MEAN_FACES
+        RCMeanFaces faces;
+        faces.init(entry, d, object);
+#endif
         float t = 0.f;
         [loop] while (t < lengthT)
         {
             float next = min(lengthT, t + stepSize);
+#ifdef RC_MEAN_FACES
+            next = faces.clipStep(t, next);
+#endif
             if (next <= t) break;
             float cur = rcDirectField(entry + next*d, id, fieldSeed).x;
             if (prev > 0.f && cur <= 0.f)

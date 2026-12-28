@@ -10,13 +10,20 @@ sys.path.insert(0, str(ROOT / "Scene/TungstenGPIS"))
 from DenoiseReport import png
 
 
-def iris(gap=.125, count=16):
+def iris(gap=.125, count=16, varying=False):
     # A continuous field. No resetting the stochastic realization at a plate.
     n = 140
     h = 1./n
     sigma = h/4.
     ell = 4*h/gap
     xy = np.arange(-n-6, n+7) * h
+    name = f"Iris-{gap:g}"
+    if varying:
+        # Two octaves in log2(ell), with flat regions at both ends. The
+        # middle node at x=0 lies exactly on the shared octave boundary.
+        t = np.clip((xy + .6) / 1.2, 0., 1.)
+        ell = (ell * np.exp2(2*t*t*(3.-2.*t)))[None, None, :]
+        name = f"Iris-varying-{1./gap:g}-{4./gap:g}"
     x, y = np.meshgrid(xy, xy)
     r, theta = np.hypot(x, y), np.arctan2(y, x)
     nodes = np.full((4*count+1, len(xy), len(xy)), 8., np.float32)
@@ -41,7 +48,7 @@ def iris(gap=.125, count=16):
         k = 2 + 4*j
         nodes[k] = z
         nodes[k-1] = nodes[k+1] = .5*(8.+z)
-    return field(OUT / "fields" / f"Iris-{gap:g}.gpis", sigma*nodes, sigma, ell, h,
+    return field(OUT / "fields" / f"{name}.gpis", sigma*nodes, sigma, ell, h,
                  (xy[0], 1.+xy[0], -2*count*h), (.83, .29, .065))
 
 

@@ -40,6 +40,7 @@ add_library(GPISDensityStorage STATIC
     GPISCameraRay.slang
     MeshSurfaceUV.slang
     SunriseLighting.slang
+    CubicCrossing.slang
     LatticeNoise.slang
     Intersection.slang
     UnifiedGPIS.slang
@@ -78,6 +79,16 @@ target_sources(LatticeGPISPass PRIVATE
     ReCacheCommon.slang
     ReCacheConvolution.slang
     March3D.slang
+    FCCField.h
+    FCCField.cpp
+    FCCSparseLayout.h
+    FCCSparseLayout.cpp
+    FCCBasis.slang
+    FCCRefine.slang
+    FCCNoise.slang
+    FCCGenerate.cs.slang
+    FCCFlags.cs.slang
+    FCCTraversal.slang
     ReCacheSetup.cs.slang
     ReCacheCorners.cs.slang
     ReCacheFlags.cs.slang

@@ -114,7 +114,13 @@ void buildIntervals(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     bool live = local < tile.n * tile.n * tile.n;
     uint id = tile.objectID;
     float4 object = gField.clipLevels[id];
+#ifdef RC_FCC_INTERVALS
+    // FCC supplies object-local offsets to avoid losing the low bits of
+    // small subcells far from the world origin.
+    float3 base = tile.origin / object.w;
+#else
     float3 base = (tile.origin - object.xyz) / object.w;
+#endif
     float pitch = gRcWidths[id] / (float(tile.n) * object.w);
     float3 cell = float3(rcCoord(local, tile.n));
     int3 cells = gField.objectCells[id].xyz;

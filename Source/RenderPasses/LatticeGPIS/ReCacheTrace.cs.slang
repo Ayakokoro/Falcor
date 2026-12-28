@@ -9,7 +9,7 @@ ParameterBlock<EnvMap> gSceneEnvMap;
 
 struct ReCacheParams
 {
-#ifdef RC_MARCH3D
+#if defined(RC_MARCH3D) || defined(RC_FCC)
     uint realizationSeed, marchShared;
     float marchStepInEll;
 #else
@@ -31,7 +31,7 @@ struct ReCacheParams
 #endif
 };
 uniform ReCacheParams CB;
-#ifndef RC_MARCH3D
+#if !defined(RC_MARCH3D) && !defined(RC_FCC)
 StructuredBuffer<RCTile> gTiles;
 StructuredBuffer<int> gTileMap;
 StructuredBuffer<uint> gActiveTiles, gActiveVoxels;
@@ -60,14 +60,55 @@ float rcMean(float3 uv, uint id)
 
 float3 rcMeanGradient(float3 uv, float3 texel, float h, uint id)
 {
+#ifdef RC_CELL_GRADIENT
+    // Derivative of the actual trilinear mean on the selected cell. A
+    // centred stencil can straddle both sides of a thin sheet.
+    float3 p = uv / texel - .5f;
+    int3 i = clamp(int3(floor(p)), int3(0), gField.objectCells[id].xyz - 1);
+    SdfCell cell;
+    cell.z0 = float4(clipNode(id, i).x, clipNode(id, i + int3(1,0,0)).x,
+                     clipNode(id, i + int3(0,1,0)).x, clipNode(id, i + int3(1,1,0)).x);
+    cell.z1 = float4(clipNode(id, i + int3(0,0,1)).x, clipNode(id, i + int3(1,0,1)).x,
+                     clipNode(id, i + int3(0,1,1)).x, clipNode(id, i + 1).x);
+    return cell.gradient(saturate(p - float3(i))) / h;
+#else
     float3 x = float3(texel.x, 0, 0);
     float3 y = float3(0, texel.y, 0);
     float3 z = float3(0, 0, texel.z);
     return float3(rcMean(uv+x,id) - rcMean(uv-x,id), rcMean(uv+y,id) - rcMean(uv-y,id),
                   rcMean(uv+z,id) - rcMean(uv-z,id)) * (.5f/h);
+#endif
 }
 
-#ifdef RC_MARCH3D
+#ifdef RC_MEAN_FACES
+// Optional diagnostic for narrow troughs in the trilinear mean. Split a
+// proposed step at each mean-grid plane, independently of the noise grid.
+// This still cannot guarantee crossings strictly inside a mean cell.
+struct RCMeanFaces
+{
+    float3 edge, stride;
+
+    [mutating] void init(float3 entry, float3 d, float4 object)
+    {
+        float3 u = (entry - object.xyz) / object.w;
+        float3 dist = select(d > 0.f, floor(u) + 1.f - u, u - ceil(u) + 1.f);
+        stride = select(d != 0.f, object.w / abs(d), float3(1.e30f));
+        edge = dist * stride;
+    }
+
+    [mutating] float clipStep(float t, float proposed)
+    {
+        edge += select(edge <= t, stride, float3(0.f));
+        return min(proposed, min(edge.x, min(edge.y, edge.z)));
+    }
+};
+#endif
+
+#if defined(RC_FCC)
+#include "CubicCrossing.slang"
+#include "FCCNoise.slang"
+#include "FCCTraversal.slang"
+#elif defined(RC_MARCH3D)
 #include "March3D.slang"
 #else
 float rcMax4(float4 v) { return max(max(v.x,v.y),max(v.z,v.w)); }
@@ -136,9 +177,16 @@ bool rcCross(RCTile tile, uint id, uint3 voxel, float invWidth, float3 o, float3
     float prev = rcMean(uv, id) + cell.value(saturate(p));
     float t = 0.f;
     float dt = stop-start;
+#ifdef RC_MEAN_FACES
+    RCMeanFaces faces;
+    faces.init(entry, d, object);
+#endif
     [loop] while (t < dt)
     {
         float next = min(dt, t + max(abs(prev)*invL, object.w));
+#ifdef RC_MEAN_FACES
+        next = faces.clipStep(t, next);
+#endif
         if (next <= t) break;
         float cur = rcMean(uv + duv*next, id) + cell.value(saturate(p + dp*next));
         if (prev > 0.f && cur <= 0.f)
@@ -368,9 +416,9 @@ void main(uint3 thread : SV_DispatchThreadID)
     uint seed;
     float3 d = normalize(gpisCameraRay(pixel, CB.frameDim, CB.frameSeed, CB.cameraU, CB.cameraV, CB.cameraW, seed));
     uint fieldSeed = 0;
-#ifdef RC_MARCH3D
-    // Draw one field per (pixel,sample), not per bounce. Shared mode is
-    // a diagnostic that uses exactly the seed of ReCache's corner pass.
+#if defined(RC_MARCH3D) || defined(RC_FCC)
+    // Keep a single field throughout the path. Shared mode replays the
+    // frame seed used by the corresponding cache generation pass.
     uint pixelID = pixel.y * CB.frameDim.x + pixel.x;
     fieldSeed = CB.marchShared != 0 ? CB.realizationSeed :
         latticeHash(pixelID ^ latticeHash(CB.realizationSeed + 0xd1b54a35u));
@@ -397,7 +445,7 @@ void main(uint3 thread : SV_DispatchThreadID)
 #endif
         RCHit hit;
         bool surface = rcTrace(o,d,limit,false,fieldSeed,hit);
-#ifdef RC_MARCH3D
+#if defined(RC_MARCH3D) || defined(RC_FCC)
         if (surface && hit.id == kRCAbsorbed)
         {
             if (CB.primary != 0) { gOutput[pixel] = float4(0.f,0.f,0.f,CB.distance != 0 ? -1.f : 0.f); return; }

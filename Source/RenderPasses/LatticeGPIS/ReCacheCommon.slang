@@ -27,11 +27,16 @@ uint3 rcCoord(uint index, uint n)
 SamplerState gLinear;
 
 // Grids with a single texel on a parameter axis broadcast via clamp sampling.
-float2 rcParameters(float3 world, uint objectID)
+float2 rcParametersLocal(float3 local, uint objectID)
 {
     float4 object = gField.clipLevels[objectID];
-    float3 uv = ((world - object.xyz) / object.w + .5f) / float3(gField.objectCells[objectID].xyz + 1);
+    float3 uv = (local / object.w + .5f) / float3(gField.objectCells[objectID].xyz + 1);
     if (objectID == 0)
         return float2(gField.sigma0.SampleLevel(gLinear, uv, 0), gField.ell0.SampleLevel(gLinear, uv, 0));
     return float2(gField.sigma1.SampleLevel(gLinear, uv, 0), gField.ell1.SampleLevel(gLinear, uv, 0));
+}
+
+float2 rcParameters(float3 world, uint objectID)
+{
+    return rcParametersLocal(world - gField.clipLevels[objectID].xyz, objectID);
 }

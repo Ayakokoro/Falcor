@@ -30,6 +30,29 @@ python -B Scene/Statue/RenderGPIS.py --renderer recache --width 1024 --samples 2
 | `--cosine-env` | Cloud 的环境光采样对照。默认使用 Falcor 的等面积亮度层级做重要性采样。 |
 | `--primary` | 只显示首碰反照率和覆盖率。 |
 
+## FCC 模式
+
+在 `--renderer recache` 下，`--fcc-mode direct` 逐点计算卷积系数，`--fcc-mode cached` 默认缓存各层的完整系数网格。两者都支持 `--fcc-filter gaussian` 和 `--fcc-filter compact`。相关长度变化时自动启用二进制尺度。FCC 使用独立的建场与三次求交路径，`--kappa` 和 `--tile-bound` 仅适用于原始 ReCache。见 [FCC 模型、运行方法和验证](../../tools/GlobalLattice/README.md#非平稳-fcc-的二进制尺度)。
+
+### FCC 稀疏缓存
+
+```powershell
+python -B Scene/DragonGPIS/RenderReCache.py --fcc-mode cached --fcc-sparse --width 192 --samples 8
+python -B Scene/DragonGPIS/RenderReCache.py --fcc-mode cached --fcc-sparse --no-fcc-realization-cull --no-fcc-adaptive --width 192 --samples 8
+python -B Scene/ChessSet/RenderGPIS.py --renderer recache --fcc-mode cached --fcc-sparse --fcc-tile-size 16 --octree-sigma 3 --width 192 --samples 8
+```
+
+`--fcc-sparse` 只适用于 FCC Cached。每个物体用最短相关长度确定最细格距，各块根据局部相关长度范围选择所需的尺度，仅为活跃块及其重建所需的邻域分配系数页。相邻块共用同一层的全局格点系数。
+
+* `--fcc-tile-size` 设置块边长，以最细 FCC 笛卡尔格距为单位，默认 16，范围为 1 到 256。较小的块可以更精细地筛选尺度和空区，也会增加块索引与遍历开销。
+* `--octree-sigma` 设置静态筛选的半带宽，默认 3σ。窄带外仍可能出现低概率交点。可增大带宽并与稠密缓存对照，详见 [Iris 验证](../CorrelatedLayers/README.md#非平稳-fcc-稀疏缓存对照)。
+* `--fcc-realization-cull` 在静态筛选之后，按本次采样的随机场进一步剔除块。默认开启，可用 `--no-fcc-realization-cull` 关闭。
+* `--fcc-adaptive` 启用自适应遍历。默认开启，可用 `--no-fcc-adaptive` 关闭。
+
+后两项仅用于稀疏缓存。上面两条 Dragon 命令可对比同时开启和同时关闭时的结果。单独关闭其中一项可测量各自的影响，实际加速取决于场景。
+
+默认结果位于 `build/TungstenGPIS`。稀疏模式的文件名包含 `sparse`、块边长、半带宽、图像尺寸和采样数。关闭上述加速项会在默认文件名中附加 `-no-realization-cull` 或 `-no-adaptive`。PNG 与线性 RGBA 的 NPY 旁会保存同名 JSON，其中 `pass_settings` 记录渲染通道实际使用的 `fccRealizationCull`、`fccAdaptive` 等设置。使用 `--output` 可指定 PNG 路径。
+
 ## 可复现实验
 
 ```powershell
@@ -87,3 +110,12 @@ python -B Scene/TungstenGPIS/ValidateReCache.py DragonGPIS @options
 - `--step-in-ell` 对应 `marchStepInEll`，默认步长为每个物体的 0.125 倍最短相关长度。检查正到非正的变号，末段截到包围盒或光源，最多二分 12 次，保留外侧端点。实际起点已在实体内时吸收，盒外光线在负值处进入包围盒则继续寻找下一次进入。步长和细分次数由本地实现选定。有限步长会漏掉短距离内的双重穿越。`--check-step` 以相同射线、相同随机场将步长减半，报告命中掩码和首碰距离变化。
 - 两种计算方式共用 [ReCacheConvolution.slang](../../Source/RenderPasses/LatticeGPIS/ReCacheConvolution.slang)。截断半径为局部 3ℓ/√2，值与法线梯度采用同一组双层权重。着色梯度在求值点固定局部核参数。保留原 Morton 和 PCG 流以便配对，包括 32 位初始状态使每格首个脉冲 z 偏移为零的已知限制。这个对照验证本地稀疏卷积的缓存近似，仍有有限脉冲、核截断和求交离散化误差。
 - `--save-linear` 导出 float32 线性 RGB 均值。直接模式默认宽 64，成本随光线长度和步数增加。建议先以小图测量耗时，特别是最短相关长度很小的资产。
+
+## 薄层均值场的可选对照
+
+Iris 的层间距为 4h，原始相关长度为 32h。默认 March3D 一步可跨过整个间距。以下两个 `ReCacheGPISPass` 属性同时适用于缓存追踪和直接步进，可在 Python 创建 pass 时设置，或在 UI 中切换，默认均为关闭。
+
+- `sampleMeanFaces=True` 将候选步进截到下一张均值体素边界，显式检查狭窄谷底。三线性场在体素内部可能出现同号双穿越，仍应做步长收敛检查。
+- `cellMeanGradient=True` 在命中单元内对三线性均值求解析梯度，避免 ±h 中心差分跨过薄层两侧。噪声梯度沿用原算法，法线会影响次级路径和偏移方向。
+
+[对比页](../../build/March3D/Iris/index.html) 和 [复现说明](../../build/March3D/Iris/README.md) 包括三种相关长度下的主射线透射率、首碰统计、共享场对照和完整光照。

@@ -16,6 +16,7 @@ ReCacheGPISPass::ReCacheGPISPass(ref<Device> device, const Properties& props) : 
 void ReCacheGPISPass::invalidateLayout()
 {
     mpLayout.reset();
+    mpFCC.reset();
     mpCorners.reset();
     mpActiveTiles.reset();
     mpActiveVoxels.reset();
@@ -34,6 +35,11 @@ void ReCacheGPISPass::setProperties(const Properties& props)
         FALCOR_CHECK(known.has(key), "Unknown ReCacheGPISPass property '{}'.", key);
     auto read = [&](std::string_view key, auto& value) { props.getTo(key, value); };
     o.serialize(read);
+    FALCOR_CHECK(o.fccMode == "off" || o.fccMode == "direct" || o.fccMode == "cached",
+                 "Expected fccMode to be off, direct or cached.");
+    FALCOR_CHECK(o.fccFilter == "gaussian" || o.fccFilter == "compact", "Expected gaussian or compact FCC filter.");
+    FALCOR_CHECK(o.fccTileSize >= 1 && o.fccTileSize <= 256, "Expected fccTileSize in [1, 256].");
+    FALCOR_CHECK(!o.march3D || o.fccMode == "off", "Choose either March3D or FCC.");
     FALCOR_CHECK(o.kappa >= .25f && std::isfinite(o.kappa) && o.band > 0.f && std::isfinite(o.band),
                  "ReCache requires finite kappa >= 0.25 and finite positive band.");
     FALCOR_CHECK(std::isfinite(o.marchStepInEll) && o.marchStepInEll > 0.f, "Expected positive finite March3D step in min ell.");
@@ -58,10 +64,14 @@ void ReCacheGPISPass::setProperties(const Properties& props)
         invalidateLayout();
         mpField = std::move(field);
     }
-    else if (o.march3D != mOptions.march3D || o.kappa != mOptions.kappa || o.band != mOptions.band)
+    else if (o.march3D != mOptions.march3D || o.fccMode != mOptions.fccMode || o.fccFilter != mOptions.fccFilter ||
+             o.fccSparse != mOptions.fccSparse || o.fccTileSize != mOptions.fccTileSize ||
+             o.fccRealizationCull != mOptions.fccRealizationCull || o.fccAdaptive != mOptions.fccAdaptive ||
+             o.kappa != mOptions.kappa || o.band != mOptions.band)
         invalidateLayout();
     if (o.sdfBSDF != mOptions.sdfBSDF || (o.quadSize > 0.f) != (mOptions.quadSize > 0.f) ||
-        o.voxelSlope != mOptions.voxelSlope || o.importanceSampleEnv != mOptions.importanceSampleEnv) mpTrace.reset();
+        o.voxelSlope != mOptions.voxelSlope || o.sampleMeanFaces != mOptions.sampleMeanFaces ||
+        o.cellMeanGradient != mOptions.cellMeanGradient || o.importanceSampleEnv != mOptions.importanceSampleEnv) mpTrace.reset();
     mOptions = std::move(o);
     mReset = true;
 }
@@ -76,7 +86,11 @@ RenderPassReflection ReCacheGPISPass::reflect(const CompileData&)
 
 void ReCacheGPISPass::prepare(RenderContext* context)
 {
-    if (!mOptions.march3D && !mpLayout)
+    if (!mpFCC && mOptions.fccMode != "off")
+        mpFCC = std::make_unique<FCCField>(mpDevice, context, *mpField, mOptions.fccMode == "cached",
+                                            mOptions.fccFilter == "compact", mOptions.fccSparse ? mOptions.fccTileSize : 0u,
+                                            mOptions.band, mOptions.fccRealizationCull, mOptions.fccAdaptive);
+    if (!mOptions.march3D && !mpFCC && !mpLayout)
     {
         auto layout = std::make_unique<ReCacheLayout>(mpDevice, context, *mpField, mOptions.kappa, mOptions.band);
         mpCorners = mpDevice->createStructuredBuffer(16, std::max(1u, layout->cornerCount));
@@ -105,7 +119,16 @@ void ReCacheGPISPass::prepare(RenderContext* context)
         if (mOptions.sdfBSDF == "conductor") defines.add("RC_CONDUCTOR", "1");
         if (mOptions.sdfBSDF == "lambert") defines.add("RC_LAMBERT", "1");
         if (mOptions.quadSize > 0.f) defines.add("RC_QUAD", "1");
-        if (mOptions.march3D) defines.add("RC_MARCH3D", "1");
+        if (mOptions.cellMeanGradient) defines.add("RC_CELL_GRADIENT", "1");
+        if (mOptions.sampleMeanFaces) defines.add("RC_MEAN_FACES", "1");
+        if (mpFCC)
+        {
+            defines.add("RC_FCC", "1");
+            if (mpFCC->sparse()) mpFCC->sparse()->addDefines(defines);
+            if (mOptions.fccMode == "cached") defines.add("RC_FCC_CACHED", "1");
+            else if (mpFCC->multilevel()) defines.add("RC_FCC_MULTILEVEL", "1");
+        }
+        else if (mOptions.march3D) defines.add("RC_MARCH3D", "1");
         else if (mOptions.voxelSlope) defines.add("RC_VOXEL_SLOPE", "1");
         defines.add("RC_OBJECTS", std::to_string(mpField->objectCount()));
         mpTrace = ComputePass::create(mpDevice, "RenderPasses/LatticeGPIS/ReCacheTrace.cs.slang", "main", defines);
@@ -132,6 +155,18 @@ void ReCacheGPISPass::execute(RenderContext* context, const RenderData& data)
         mReset = false;
     }
     const auto& o = mOptions;
+    if (mpFCC && o.fccMode == "cached" && (!o.freezeRealization || mFrame == 0))
+    {
+        {
+            FALCOR_PROFILE(context, "FCCGenerate");
+            mpFCC->generate(context, *mpField, mpLinear, o.seed + mFrame);
+        }
+        if (mpFCC->sparse() && o.fccRealizationCull)
+        {
+            FALCOR_PROFILE(context, "FCCFlags");
+            mpFCC->flag(context);
+        }
+    }
     if (mpLayout && mpLayout->chunkCount > 0 && (!o.freezeRealization || mFrame == 0))
     {
         const auto& l = *mpLayout;
@@ -178,10 +213,11 @@ void ReCacheGPISPass::execute(RenderContext* context, const RenderData& data)
         r["gOutput"] = output;
         r["gLinear"] = mpLinear;
         auto cb = r["CB"];
-        if (o.march3D)
+        if (o.march3D || mpFCC)
         {
+            if (mpFCC) mpFCC->bind(r);
             cb["realizationSeed"] = o.seed + (o.freezeRealization ? 0u : mFrame);
-            cb["marchShared"] = uint32_t(o.marchShared);
+            cb["marchShared"] = uint32_t(o.marchShared || o.fccMode == "cached");
             cb["marchStepInEll"] = o.marchStepInEll;
         }
         else
@@ -231,10 +267,46 @@ void ReCacheGPISPass::renderUI(Gui::Widgets& w)
         w.text(fmt::format("{} tiles, {} noise corners, {} voxels", mpLayout->tileCount, mpLayout->cornerCount, mpLayout->voxelCount));
     bool changed = w.checkbox("Freeze realization", o.freezeRealization);
 
+    if (o.fccMode == "off")
+    {
+        changed |= w.checkbox("Sample mean grid faces", o.sampleMeanFaces);
+        changed |= w.checkbox("Use cell-local mean gradient", o.cellMeanGradient);
+    }
     changed |= w.checkbox("Environment MIS", o.useMIS);
     changed |= w.checkbox("Importance sample HDR environment", o.importanceSampleEnv);
     changed |= w.var("Scattering events", o.maxScatters, 1u, 128u);
-    if (o.march3D)
+    if (o.fccMode != "off")
+    {
+        if (mpFCC)
+        {
+            if (auto s = mpFCC->sparse())
+                w.text(fmt::format("{} of {} FCC tiles, {:.3f} MiB metadata", s->activeTiles, s->totalTiles,
+                                   double(s->metadataBytes) / (1u << 20)));
+            auto levels = mpFCC->levels();
+            w.text(fmt::format("FCC levels: {}", levels.x));
+            if (levels.y) w.text(fmt::format("Second object levels: {}", levels.y));
+            w.text(fmt::format("FCC cache: {:.3f} MiB, scratch: {:.3f} MiB", double(mpFCC->count()) / (1u << 18),
+                               double(mpFCC->scratchCount()) / (1u << 18)));
+        }
+        bool cached = o.fccMode == "cached", compact = o.fccFilter == "compact";
+        changed |= w.checkbox("Cache FCC coefficients", cached);
+        if (cached)
+        {
+            changed |= w.checkbox("Sparse adaptive FCC tiles", o.fccSparse);
+            if (o.fccSparse)
+            {
+                changed |= w.checkbox("Cull by realized FCC coefficients", o.fccRealizationCull);
+                changed |= w.checkbox("Adaptive mean-cell skipping", o.fccAdaptive);
+                changed |= w.var("Tile side / finest FCC pitch", o.fccTileSize, 1u, 256u);
+                changed |= w.var("Band in standard deviations", o.band, 1.f, 8.f, .25f);
+            }
+        }
+        changed |= w.checkbox("Compact FCC filter (13 taps)", compact);
+        if (!cached) changed |= w.checkbox("Share direct realization across paths", o.marchShared);
+        o.fccMode = cached ? "cached" : "direct";
+        o.fccFilter = compact ? "compact" : "gaussian";
+    }
+    else if (o.march3D)
     {
         changed |= w.checkbox("Share direct realization across paths", o.marchShared);
         changed |= w.var("March step / min ell", o.marchStepInEll, .001f, 1.f, .01f);
@@ -248,8 +320,12 @@ void ReCacheGPISPass::renderUI(Gui::Widgets& w)
     }
     if (changed)
     {
-        if (o.kappa != mOptions.kappa || o.band != mOptions.band) invalidateLayout();
-        if (o.voxelSlope != mOptions.voxelSlope || o.importanceSampleEnv != mOptions.importanceSampleEnv) mpTrace.reset();
+        if (o.kappa != mOptions.kappa || o.band != mOptions.band ||
+            o.fccMode != mOptions.fccMode || o.fccFilter != mOptions.fccFilter ||
+            o.fccSparse != mOptions.fccSparse || o.fccTileSize != mOptions.fccTileSize ||
+            o.fccRealizationCull != mOptions.fccRealizationCull || o.fccAdaptive != mOptions.fccAdaptive) invalidateLayout();
+        if (o.voxelSlope != mOptions.voxelSlope || o.sampleMeanFaces != mOptions.sampleMeanFaces ||
+            o.cellMeanGradient != mOptions.cellMeanGradient || o.importanceSampleEnv != mOptions.importanceSampleEnv) mpTrace.reset();
         mOptions = o;
         mReset = true;
     }
