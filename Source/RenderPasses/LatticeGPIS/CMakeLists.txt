@@ -83,12 +83,22 @@ target_sources(LatticeGPISPass PRIVATE
     FCCField.cpp
     FCCSparseLayout.h
     FCCSparseLayout.cpp
+    FCCPieceCache.h
+    FCCPieceCache.cpp
+    FCCPieceCache.slang
+    FCCPieceBounds.slang
+    FCCPieces.cs.slang
     FCCBasis.slang
     FCCRefine.slang
     FCCNoise.slang
     FCCGenerate.cs.slang
     FCCFlags.cs.slang
     FCCTraversal.slang
+    FCCQueue.slang
+    FCCQueue.cs.slang
+    FCCWavefront.h
+    FCCWavefront.cpp
+    FCCWavefront.slang
     ReCacheSetup.cs.slang
     ReCacheCorners.cs.slang
     ReCacheFlags.cs.slang

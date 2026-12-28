@@ -25,9 +25,10 @@ uint64_t volume(uint3 n)
 }
 
 FCCSparseLayout::FCCSparseLayout(ref<Device> device, RenderContext* context, const TabulatedGPIS& field,
-                                 float2 pitch, uint2 levels, uint32_t tileSize, float band, bool cull, bool adaptive)
-    : mAdaptive(adaptive)
+                                 float2 pitch, uint2 levels, const FCCSparseOptions& options)
+    : mAdaptive(options.adaptive), mHierarchy(options.hierarchy && options.cull)
 {
+    const auto& [tileSize, band, cull, adaptive, hierarchy, pieces, pieceBounds] = options;
     float3 size[2] = {};
     for (uint32_t id = 0; id < field.objectCount(); ++id)
         size[id] = field.validCells(id) * field.header(id).voxelWidth;
@@ -130,10 +131,36 @@ FCCSparseLayout::FCCSparseLayout(ref<Device> device, RenderContext* context, con
     mPages = upload(pages);
     mWork = upload(work);
     mLayouts = upload(layouts);
+    const uint4 originalDims[2] = {mTileDims[0], mTileDims[1]};
+    const float2 originalWidths = mWidths;
     if ((cull || adaptive) && activeTiles)
-        prepareSkipping(device, context, field, pitch, tiles, cull);
+        prepareSkipping(device, context, field, pitch, tiles);
     else
+    {
+        mHierarchy = false;
         mTiles = upload(tiles);
+    }
+    if (pieces && activeTiles)
+        mPieceCache = FCCPieceCache::create(device, pitch, levels, tiles, layouts, originalDims, originalWidths, size,
+                                           metadataBytes + 4ull * slots, mPageLog, cull && pieceBounds);
+    if (mFlagTiles)
+    {
+        DefineList flagDefines;
+        addDefines(flagDefines);
+        if (cull) flagDefines.add("RC_FCC_CULL", "1");
+        if (mPieceCache && mPieceCache->hasBounds()) flagDefines.add("RC_FCC_PIECE_BOUNDS", "1");
+        mFlagPass = ComputePass::create(device, "RenderPasses/LatticeGPIS/FCCFlags.cs.slang", "main", flagDefines);
+        // The adaptive-only map contains just static mean slope bounds.
+        if (!cull)
+        {
+            flag(context, nullptr);
+            // The packed slope map is sufficient for all subsequent frames.
+            metadataBytes -= mFlagTiles->getSize() + mIntervals->getSize();
+            mFlagPass.reset();
+            mFlagTiles.reset();
+            mIntervals.reset();
+        }
+    }
     logInfo("FCC sparse: {} of {} tiles, {} sigma, page side {}, {} coefficient slots, {} metadata bytes.",
             activeTiles, totalTiles, band, side, slots, metadataBytes);
 }
@@ -142,6 +169,7 @@ void FCCSparseLayout::addDefines(DefineList& defines) const
 {
     defines.add("RC_FCC_SPARSE", "1");
     if (mAdaptive) defines.add("RC_FCC_ADAPTIVE", "1");
+    if (mHierarchy) defines.add("RC_FCC_HIERARCHY", "1");
     defines.add("RC_FCC_PAGE_LOG", std::to_string(mPageLog));
 }
 
@@ -189,7 +217,7 @@ void FCCSparseLayout::generate(RenderContext* context, ComputePass* pass, Buffer
 // reads a single tag per subcell, while only static in-band tiles own
 // interval records and contribute work to the per-realization dispatch.
 void FCCSparseLayout::prepareSkipping(ref<Device> device, RenderContext* context, const TabulatedGPIS& field,
-                                      float2 pitch, const std::vector<int32_t>& tags, bool cull)
+                                      float2 pitch, const std::vector<int32_t>& tags)
 {
     // Same binary layout as RCTile, with local origin and two unused
     // members of buildIntervals repurposed as level and linear index.
@@ -223,7 +251,10 @@ void FCCSparseLayout::prepareSkipping(ref<Device> device, RenderContext* context
         mFirstTile[id] = uint32_t(tiles.size());
         mTileDims[id] = uint4(fine, first);
         mWidths[id] = coarseWidths[id] / n;
-        map.resize(first + size_t(volume(fine)), -1);
+        // A 4^3 macrocell never straddles a parent tile. Mark all statically
+        // empty children up front, including the negative interior.
+        const bool macro = mHierarchy && n >= 4;
+        map.resize(first + size_t(volume(fine)), macro ? -3 : -1);
         const bool large = mWidths[id] > 6.f * spacing;
         for (uint32_t t = 0; t < volume(dim); ++t)
         {
@@ -237,7 +268,7 @@ void FCCSparseLayout::prepareSkipping(ref<Device> device, RenderContext* context
                         for (uint32_t y = 0; y < n; ++y)
                         {
                             uint32_t row = first + n*cell.x + fine.x*(n*cell.y + y + fine.y*(n*cell.z + z));
-                            std::fill_n(map.begin() + row, n, -2);
+                            std::fill_n(map.begin() + row, n, macro ? -4 : -2);
                         }
                 continue;
             }
@@ -272,20 +303,7 @@ void FCCSparseLayout::prepareSkipping(ref<Device> device, RenderContext* context
     r["gRcGroupCount"] = uint32_t(jobs.size());
     r["gRcRow"] = row;
     setup->execute(context, uint3(128u * row, (uint32_t(jobs.size()) + row-1) / row, 1));
-    DefineList flagDefines;
-    addDefines(flagDefines);
-    if (cull) flagDefines.add("RC_FCC_CULL", "1");
-    mFlagPass = ComputePass::create(device, "RenderPasses/LatticeGPIS/FCCFlags.cs.slang", "main", flagDefines);
-    // The adaptive-only map contains just static mean slope bounds.
-    if (!cull)
-    {
-        flag(context, nullptr);
-        // The packed slope map is sufficient for all subsequent frames.
-        mFlagPass.reset();
-        mFlagTiles.reset();
-        mIntervals.reset();
-        metadataBytes -= sizeof(FlagTile) * tiles.size() + sizeof(uint2) * count;
-    }
+    mHierarchy = mHierarchy && (mDivisions.x >= 4 || mDivisions.y >= 4);
 }
 
 void FCCSparseLayout::flag(RenderContext* context, Buffer* output) const
@@ -300,6 +318,7 @@ void FCCSparseLayout::flag(RenderContext* context, Buffer* output) const
         r["gFccCache"] = ref<Buffer>(output);
         r["gFccPageMap"] = mPages;
         r["gLayouts"] = mLayouts;
+        if (mPieceCache && mPieceCache->hasBounds()) mPieceCache->bindBounds(r);
     }
     for (uint32_t id = 0; id < 2; ++id)
     {
@@ -316,7 +335,8 @@ void FCCSparseLayout::flag(RenderContext* context, Buffer* output) const
             r["gPitch"] = mPitch[id];
             r["gWidth"] = mWidths[id];
         }
-        uint32_t row = std::min(65535u * 128u, count);
+        // One complete 64-lane group per macrocell when n >= 4.
+        uint32_t row = std::min(65535u * (mHierarchy ? 64u : 128u), count);
         r["gRow"] = row;
         mFlagPass->execute(context, uint3(row, (count + row-1) / row, 1));
     }

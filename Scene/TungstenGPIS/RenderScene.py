@@ -89,6 +89,15 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
                         help="Cull tiles for the current realization with --fcc-sparse (default on).")
     parser.add_argument("--fcc-adaptive", action=argparse.BooleanOptionalAction,
                         help="Enable adaptive traversal with --fcc-sparse (default on).")
+    parser.add_argument("--fcc-piece-cache", action=argparse.BooleanOptionalAction,
+                        help="Cache FCC tetrahedral cubics per realization with --fcc-sparse (default on).")
+    parser.add_argument("--fcc-piece-bounds", action=argparse.BooleanOptionalAction,
+                        help="Cull fine cells with Bernstein bounds when --fcc-piece-cache and "
+                             "--fcc-realization-cull are active (default on).")
+    parser.add_argument("--fcc-hierarchy", action=argparse.BooleanOptionalAction,
+                        help="Skip uniform 4x4x4 groups of fine cells with --fcc-realization-cull (default on).")
+    parser.add_argument("--fcc-wavefront", action=argparse.BooleanOptionalAction,
+                        help="Bin secondary and shadow rays on the GPU with --fcc-sparse (default off).")
     parser.add_argument("--kappa", type=float, help="ReCache voxels per correlation length. Default 2, CoffeeMug 1.")
     parser.add_argument("--max-scatters", type=int, help="ReCache scattering events. Default 2.")
     parser.add_argument("--freeze-realization", action="store_true", help="ReCache diagnostics, trace one fixed surface.")
@@ -158,15 +167,15 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
     fcc = args.fcc_mode in ("cached", "direct")
     if args.fcc_tile_size is not None and not args.fcc_sparse:
         parser.error("--fcc-tile-size requires --fcc-sparse.")
-    if not args.fcc_sparse and (args.fcc_realization_cull is not None or args.fcc_adaptive is not None):
-        parser.error("FCC realization culling and adaptive traversal options require --fcc-sparse.")
+    for option in ("fcc_realization_cull", "fcc_adaptive", "fcc_piece_cache", "fcc_piece_bounds", "fcc_hierarchy",
+                   "fcc_wavefront"):
+        if getattr(args, option) is not None and not args.fcc_sparse:
+            parser.error(f"--{option.replace('_', '-')} requires --fcc-sparse.")
+        if args.fcc_sparse and getattr(args, option) is None:
+            setattr(args, option, option != "fcc_wavefront")
     if args.fcc_sparse:
         if args.renderer != "recache" or args.fcc_mode != "cached":
             parser.error("--fcc-sparse requires --renderer recache --fcc-mode cached.")
-        if args.fcc_realization_cull is None:
-            args.fcc_realization_cull = True
-        if args.fcc_adaptive is None:
-            args.fcc_adaptive = True
         if args.fcc_tile_size is None:
             args.fcc_tile_size = 16
         if args.octree_sigma is None:
@@ -196,6 +205,14 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
                 stem += "-no-realization-cull"
             if not args.fcc_adaptive:
                 stem += "-no-adaptive"
+            if not args.fcc_piece_cache:
+                stem += "-no-piece-cache"
+            if not args.fcc_piece_bounds:
+                stem += "-no-piece-bounds"
+            if not args.fcc_hierarchy:
+                stem += "-no-hierarchy"
+            if args.fcc_wavefront:
+                stem += "-wave"
             if args.directional:
                 stem += "-directional"
             if args.cosine_env:
@@ -250,7 +267,9 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
             traversal.update(fccMode=args.fcc_mode, fccFilter=args.fcc_filter or "gaussian")
             if args.fcc_sparse:
                 traversal.update(fccSparse=True, fccTileSize=args.fcc_tile_size,
-                                 fccRealizationCull=args.fcc_realization_cull, fccAdaptive=args.fcc_adaptive)
+                                 fccRealizationCull=args.fcc_realization_cull, fccAdaptive=args.fcc_adaptive,
+                                 fccPieceCache=args.fcc_piece_cache, fccPieceBounds=args.fcc_piece_bounds,
+                                 fccHierarchy=args.fcc_hierarchy, fccWavefront=args.fcc_wavefront)
         else:
             traversal["voxelSlope"] = not args.tile_bound
         if cloud:
@@ -295,9 +314,12 @@ def render(folder, mogwai, *, resolution, sun_direction, sun_irradiance, ground_
         if args.fcc_sparse:
             method += f" sparse, tile {opts['fccTileSize']}, band {opts['band']:g} sigma"
             method += f", realization culling {opts['fccRealizationCull']}, adaptive {opts['fccAdaptive']}"
+            method += f", requested piece cache {opts['fccPieceCache']}, piece bounds {opts['fccPieceBounds']}"
+            method += f", hierarchy {opts['fccHierarchy']}, wavefront {opts['fccWavefront']}"
             record = dict(scene=name, asset=str(asset), width=width, height=height, args=vars(args),
                           pass_settings={key: opts[key] for key in ("fccMode", "fccFilter", "fccSparse", "fccTileSize",
                                                                      "fccRealizationCull", "fccAdaptive",
+                                                                     "fccPieceCache", "fccPieceBounds", "fccHierarchy", "fccWavefront",
                                                                      "band", "maxScatters", "freezeRealization")})
             output.with_suffix(".json").write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
         label = f"{method}, {opts['maxScatters']} scatter events, frozen {opts['freezeRealization']}"

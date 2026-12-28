@@ -5,7 +5,7 @@
 using namespace Falcor;
 
 FCCField::FCCField(ref<Device> device, RenderContext* context, const TabulatedGPIS& field,
-                   bool cached, bool compact, uint32_t sparseTileSize, float band, bool cull, bool adaptive)
+                   bool cached, bool compact, const FCCSparseOptions& sparse)
 {
     // Both stencils use the phase-averaged normalization from
     // tools/GlobalLattice/covariance.py. The Cartesian pitch is the nearest
@@ -52,7 +52,7 @@ FCCField::FCCField(ref<Device> device, RenderContext* context, const TabulatedGP
                 // (j-e_x)/2. Include both padding sites even on shifted grids.
                 n[a] = uint32_t(cells) + 5;
             }
-            if (cached && !sparseTileSize)
+            if (cached && !sparse.tileSize)
             {
                 n.x = (n.x + 1u) / 2u;
                 uint64_t plane = uint64_t(n.x) * n.y;
@@ -70,9 +70,9 @@ FCCField::FCCField(ref<Device> device, RenderContext* context, const TabulatedGP
     }
     if (cached)
     {
-        if (sparseTileSize)
+        if (sparse.tileSize)
         {
-            mSparse = std::make_unique<FCCSparseLayout>(device, context, field, mPitch, mLevels, sparseTileSize, band, cull, adaptive);
+            mSparse = std::make_unique<FCCSparseLayout>(device, context, field, mPitch, mLevels, sparse);
             total = mSparse->slots;
         }
         FALCOR_CHECK(total + scratch[0] + scratch[1] <= (1ull << 30),
@@ -151,6 +151,7 @@ void FCCField::bind(const ShaderVar& root) const
         if (mSparse)
         {
             mSparse->bind(root);
+            if (auto pieces = mSparse->pieces()) pieces->bind(root);
             return;
         }
         for (uint32_t i = 0; i < 2; ++i)

@@ -50,7 +50,8 @@ def timings(app, args):
 
 def capture(app, graph, gp, args, primary, sparse):
     settings = dict(fccSparse=sparse, fccTileSize=args.tile_size, band=args.band, seed=args.seed,
-                    fccRealizationCull=False, fccAdaptive=False, sdfPrimaryNormals=primary,
+                    fccRealizationCull=False, fccAdaptive=False, fccPieceCache=False, fccHierarchy=False,
+                    sdfPrimaryNormals=primary,
                     sdfPrimaryDistance=primary, sdfGroundEnabled=not primary, sdfSunEnabled=not primary)
     gp.set_properties(settings)
     for key, value in settings.items():

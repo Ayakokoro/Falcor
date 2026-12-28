@@ -202,6 +202,45 @@ q_1=\frac{3(g(b)-g(a))}{b-a}-q_0-q_2.
 
 [四组消融实验](../../Scene/CorrelatedLayers/ValidateFCCSkipping.py) 以相同的静态带宽和分块比较，测试方法见[运行说明](../../Scene/CorrelatedLayers/README.md#稀疏-fcc-逐场裁剪与自适应跳过)。
 
+### 逐 realization 缓存三次多项式
+
+`fccPieceCache` 只处理稀疏 FCC Cached 的实际追踪层。CPU 按物体、层级与笛卡尔格坐标构建目录。每个立方体由五个四面体组成，相邻块引用相同的立方体记录。GPU 在各层卷积与粗到细合并完成后执行 [FCCPieces](../../Source/RenderPasses/LatticeGPIS/FCCPieces.cs.slang)，供同一 realization 的所有相机、反弹和阴影射线复用。
+
+设 \(w\in\mathbb R^{16}\) 为当前四面体的格点系数，\(A_r\) 为 [M6 样条表](../../Source/RenderPasses/LatticeGPIS/FCCBasis.slang) 对区域 \(r\) 的变换矩阵，\(p=A_rw\)。三次式共有 20 个单项式，以从零开始的数组下标记，
+
+\[
+ p_{14}=0,\quad p_{15}=-p_{12},\quad p_{17}=-p_8,\quad p_{18}=-p_6.
+\]
+
+因此每片可保留 16 个 FP32 数，每个立方体的多项式为 \(5\times64=320\) 字节。查表后仍以原来的局部坐标、反射方向与尺度求值。单独储存中间系数可能改变编译器的浮点融合，掠射命中及后续路径需要逐样本检查。冻结 realization 时只在第一次生成缓存。切换这些选项会重置布局。
+
+### 四面体 Bernstein 范围与两级 DDA
+
+若同时启用 `fccPieceBounds`、多项式缓存和逐场裁剪，预计算时使用四面体的重心坐标 \(\lambda_0,\ldots,\lambda_3\)，其中 \(\lambda_i\ge0\)，\(\sum_i\lambda_i=1\)。将三次噪声多项式写成
+
+\[
+ G_r(\lambda)=\sum_{|\alpha|=3}b_{r,\alpha}
+ \frac{3!}{\alpha_0!\cdots\alpha_3!}\prod_{i=0}^3\lambda_i^{\alpha_i}.
+\]
+
+这里 \(\alpha\) 是四维非负整数多重指标。将各单项式以 \((\sum_i\lambda_i)^{3-\deg}\) 补至三次，再按多项式系数收集即可得到 20 个控制值。基函数非负且和为一，因此最小与最大控制值封闭整片的噪声值。将同一立方体的五片合并，存储一个 FP32 范围。对细格 \(V\) 汇总覆盖它的立方体范围为 \([g^-,g^+]\)。若
+
+\[
+ \mu^-_V+g^->\varepsilon\quad \text{或}\quad \mu^+_V+g^+<-\varepsilon,
+\]
+
+整格分别处于正侧或负侧。[分类着色器](../../Source/RenderPasses/LatticeGPIS/FCCFlags.cs.slang) 先试原来的格点包络，对仍未排除且每轴至多覆盖两个立方体的细格再做此测试。裕量包含浮点舍入和边界位置误差。局部坐标下的偏导由控制值一阶差分给出，参考四面体每个轴向的偏导绝对值至多为控制范围宽度的三倍。缺失目录项时保留原判断。该界针对已生成的 M6 场，原有 3σ 空间裁剪的概率误差仍然存在。
+
+`fccHierarchy` 在逐场分类时对齐聚合 \(4^3\) 个同号细格，复用每个子格原有的标签。射线跨过这些空块后回到细网格，保留与原遍历相同的并列面处理以及出生在负内部时的吸收行为。细格划分每轴少于 4 的物体使用原遍历。多项式缓存包含目录、工作列表、可选范围及多项式，预算上限为 256 MiB，目录最多 \(2^{24}\) 项。超过限制时仍可使用两级遍历和原格点卷积系数。
+
+单独复核 [Bernstein 控制表](piece_bounds.py) 可执行以下命令，生成器用整数运算验证重心插值和全部控制权重。GPU 六组对照及冻结重放使用 [ValidateFCCTraceCache.py](../../Scene/CorrelatedLayers/ValidateFCCTraceCache.py)，[运行说明](../../Scene/CorrelatedLayers/README.md#fcc-追踪缓存与两级遍历)。
+
+```powershell
+python -B tools/GlobalLattice/piece_bounds.py Source/RenderPasses/LatticeGPIS/FCCPieceBounds.slang
+python -B Scene/CorrelatedLayers/ValidateFCCTraceCache.py --width 1024 --spp 4 --require-close
+python -B Scene/CorrelatedLayers/ValidateFCCTraceCache.py --scene Iris --freeze --modes baseline all --require-close
+```
+
 ### 恒定相关长度 GPU 验证
 
 在仓库根目录执行。第一步生成的 Slang 表已随源代码提供，只在更改样条时需要重新生成。

@@ -5,6 +5,7 @@
 #include "Rendering/Lights/EnvMapSampler.h"
 #include "ReCacheLayout.h"
 #include "FCCField.h"
+#include "FCCWavefront.h"
 #include "TabulatedGPIS.h"
 
 using namespace Falcor;
@@ -40,6 +41,8 @@ private:
         std::string fccMode = "off", fccFilter = "gaussian";
         bool fccSparse = false;
         bool fccRealizationCull = true, fccAdaptive = true;
+        bool fccPieceCache = true, fccHierarchy = true, fccPieceBounds = true;
+        bool fccWavefront = false;
         uint32_t fccTileSize = 16;
         bool march3D = false, marchShared = false;
         bool sampleMeanFaces = false, cellMeanGradient = false;
@@ -57,6 +60,10 @@ private:
         float sdfGroundHalfExtent = 10.f;
         bool sdfPrimaryAlbedo = false, sdfPrimaryDistance = false, sdfPrimaryNormals = false;
         bool useMIS = true, importanceSampleEnv = false;
+        FCCSparseOptions sparseOptions() const
+        {
+            return {fccSparse ? fccTileSize : 0u, band, fccRealizationCull, fccAdaptive, fccHierarchy, fccPieceCache, fccPieceBounds};
+        }
         template<typename Archive>
         void serialize(Archive& ar)
         {
@@ -72,6 +79,10 @@ private:
             ar("fccSparse", fccSparse);
             ar("fccRealizationCull", fccRealizationCull);
             ar("fccAdaptive", fccAdaptive);
+            ar("fccPieceCache", fccPieceCache);
+            ar("fccHierarchy", fccHierarchy);
+            ar("fccPieceBounds", fccPieceBounds);
+            ar("fccWavefront", fccWavefront);
             ar("fccTileSize", fccTileSize);
             ar("march3D", march3D);
             ar("marchShared", marchShared);
@@ -105,6 +116,7 @@ private:
     std::unique_ptr<TabulatedGPIS> mpField;
     std::unique_ptr<ReCacheLayout> mpLayout;
     std::unique_ptr<FCCField> mpFCC;
+    std::unique_ptr<FCCWavefront> mpWavefront;
     ref<Buffer> mpCorners, mpActiveTiles, mpActiveVoxels;
     ref<Sampler> mpLinear;
     std::unique_ptr<EnvMapSampler> mpEnvironment;

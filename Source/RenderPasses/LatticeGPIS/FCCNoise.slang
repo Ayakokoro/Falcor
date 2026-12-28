@@ -25,6 +25,12 @@ uniform float2 gFccTileWidths;
 uniform uint2 gFccFirstLayout;
 StructuredBuffer<int> gFccTileMap;
 StructuredBuffer<uint4> gFccPageLayouts;
+#ifdef RC_FCC_PIECES
+#include "FCCPieceCache.slang"
+StructuredBuffer<uint4> gFccCubeLayouts;
+StructuredBuffer<uint> gFccCubeMap;
+StructuredBuffer<FCCPackedPiece> gFccPieces;
+#endif
 
 float fccTileWidth(uint id) { return gFccTileWidths[id]; }
 
@@ -126,6 +132,12 @@ FCCPiece fccPieceAt(float3 local, uint id, uint fieldSeed, inout FCCStencil prev
     anchor = origin + float3(base) * pitch;
     scale = float(orient) / pitch;
     int region = fccRegion((q - float3(base)) * float(orient));
+#ifdef RC_FCC_PIECES
+    uint4 grid = gFccCubeLayouts[gFccFirstLayout[id] + level];
+    uint3 cell = uint3(base - odd + 1);
+    uint cube = gFccCubeMap[grid.w + cell.x + grid.x * (cell.y + grid.y * cell.z)];
+    return fccUnpackPiece(gFccPieces[(cube - 1u) * 5u + uint(region)]);
+#else
     float w[16];
 #ifdef RC_FCC_SPARSE
     uint4 layout = gFccPageLayouts[gFccFirstLayout[id] + level];
@@ -161,5 +173,6 @@ FCCPiece fccPieceAt(float3 local, uint id, uint fieldSeed, inout FCCStencil prev
     [unroll] for (int k = 0; k < 16; ++k) prev.w[k] = w[k];
 #endif
     return fccAssemble(region, w);
+#endif
 }
 #endif

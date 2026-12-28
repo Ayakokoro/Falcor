@@ -10,10 +10,11 @@ class FCCField
 {
 public:
     FCCField(Falcor::ref<Falcor::Device> device, Falcor::RenderContext* context, const TabulatedGPIS& field,
-             bool cached, bool compact, uint32_t sparseTileSize, float band, bool cull, bool adaptive);
+             bool cached, bool compact, const FCCSparseOptions& sparse);
     const FCCSparseLayout* sparse() const { return mSparse.get(); }
     void generate(Falcor::RenderContext* context, const TabulatedGPIS& field, Falcor::ref<Falcor::Sampler> sampler, uint32_t seed);
     void flag(Falcor::RenderContext* context) const { mSparse->flag(context, mCache.get()); }
+    void buildPieces(Falcor::RenderContext* context) const { mSparse->buildPieces(context, mCache.get()); }
     void bind(const Falcor::ShaderVar& root) const;
     bool multilevel() const { return mLevels.x > 1 || mLevels.y > 1; }
     Falcor::uint2 levels() const { return mLevels; }

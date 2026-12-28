@@ -17,6 +17,7 @@ void ReCacheGPISPass::invalidateLayout()
 {
     mpLayout.reset();
     mpFCC.reset();
+    mpWavefront.reset();
     mpCorners.reset();
     mpActiveTiles.reset();
     mpActiveVoxels.reset();
@@ -67,6 +68,8 @@ void ReCacheGPISPass::setProperties(const Properties& props)
     else if (o.march3D != mOptions.march3D || o.fccMode != mOptions.fccMode || o.fccFilter != mOptions.fccFilter ||
              o.fccSparse != mOptions.fccSparse || o.fccTileSize != mOptions.fccTileSize ||
              o.fccRealizationCull != mOptions.fccRealizationCull || o.fccAdaptive != mOptions.fccAdaptive ||
+             o.fccPieceCache != mOptions.fccPieceCache || o.fccHierarchy != mOptions.fccHierarchy ||
+             o.fccPieceBounds != mOptions.fccPieceBounds ||
              o.kappa != mOptions.kappa || o.band != mOptions.band)
         invalidateLayout();
     if (o.sdfBSDF != mOptions.sdfBSDF || (o.quadSize > 0.f) != (mOptions.quadSize > 0.f) ||
@@ -88,8 +91,7 @@ void ReCacheGPISPass::prepare(RenderContext* context)
 {
     if (!mpFCC && mOptions.fccMode != "off")
         mpFCC = std::make_unique<FCCField>(mpDevice, context, *mpField, mOptions.fccMode == "cached",
-                                            mOptions.fccFilter == "compact", mOptions.fccSparse ? mOptions.fccTileSize : 0u,
-                                            mOptions.band, mOptions.fccRealizationCull, mOptions.fccAdaptive);
+                                          mOptions.fccFilter == "compact", mOptions.sparseOptions());
     if (!mOptions.march3D && !mpFCC && !mpLayout)
     {
         auto layout = std::make_unique<ReCacheLayout>(mpDevice, context, *mpField, mOptions.kappa, mOptions.band);
@@ -111,9 +113,12 @@ void ReCacheGPISPass::prepare(RenderContext* context)
         }
     }
     else mpEnvironment.reset();
-    if (!mpTrace || mEnv != env)
+    const bool wave = mOptions.fccWavefront && mpFCC && mpFCC->sparse() &&
+                      !mOptions.sdfPrimaryAlbedo && !mOptions.sdfPrimaryNormals;
+    if (!mpTrace || mEnv != env || wave != bool(mpWavefront))
     {
         DefineList defines;
+        if (wave) defines.add("RC_FCC_WAVE", "1");
         if (env) defines.add("RC_ENV", "1");
         if (mpEnvironment) defines.add("RC_ENV_IMPORTANCE", "1");
         if (mOptions.sdfBSDF == "conductor") defines.add("RC_CONDUCTOR", "1");
@@ -125,12 +130,14 @@ void ReCacheGPISPass::prepare(RenderContext* context)
         {
             defines.add("RC_FCC", "1");
             if (mpFCC->sparse()) mpFCC->sparse()->addDefines(defines);
+            if (mpFCC->sparse() && mpFCC->sparse()->pieces()) defines.add("RC_FCC_PIECES", "1");
             if (mOptions.fccMode == "cached") defines.add("RC_FCC_CACHED", "1");
             else if (mpFCC->multilevel()) defines.add("RC_FCC_MULTILEVEL", "1");
         }
         else if (mOptions.march3D) defines.add("RC_MARCH3D", "1");
         else if (mOptions.voxelSlope) defines.add("RC_VOXEL_SLOPE", "1");
         defines.add("RC_OBJECTS", std::to_string(mpField->objectCount()));
+        mpWavefront = wave ? std::make_unique<FCCWavefront>(mpDevice, defines) : nullptr;
         mpTrace = ComputePass::create(mpDevice, "RenderPasses/LatticeGPIS/ReCacheTrace.cs.slang", "main", defines);
         mEnv = env;
         mReset = true;
@@ -160,6 +167,11 @@ void ReCacheGPISPass::execute(RenderContext* context, const RenderData& data)
         {
             FALCOR_PROFILE(context, "FCCGenerate");
             mpFCC->generate(context, *mpField, mpLinear, o.seed + mFrame);
+        }
+        if (mpFCC->sparse() && mpFCC->sparse()->pieces())
+        {
+            FALCOR_PROFILE(context, "FCCPieces");
+            mpFCC->buildPieces(context);
         }
         if (mpFCC->sparse() && o.fccRealizationCull)
         {
@@ -255,7 +267,18 @@ void ReCacheGPISPass::execute(RenderContext* context, const RenderData& data)
             cb["quad"] = float4(o.quadCenter, o.quadSize);
             cb["quadLe"] = o.quadPower / (3.14159265f * o.quadSize * o.quadSize);
         }
-        mpTrace->execute(context, uint3(dims, 1));
+        if (mpWavefront)
+        {
+            auto shadow = mpWavefront->shadowVars();
+            mpField->bind(shadow["gField"]);
+            mpFCC->bind(shadow);
+            shadow["gOutput"] = output;
+            shadow["CB"]["frameDim"] = dims;
+            shadow["CB"]["realizationSeed"] = o.seed + (o.freezeRealization ? 0u : mFrame);
+            mpWavefront->execute(context, mpTrace.get(), output.get(), o.maxScatters);
+        }
+        else
+            mpTrace->execute(context, uint3(dims, 1));
     }
     ++mFrame;
 }
@@ -280,8 +303,14 @@ void ReCacheGPISPass::renderUI(Gui::Widgets& w)
         if (mpFCC)
         {
             if (auto s = mpFCC->sparse())
+            {
                 w.text(fmt::format("{} of {} FCC tiles, {:.3f} MiB metadata", s->activeTiles, s->totalTiles,
                                    double(s->metadataBytes) / (1u << 20)));
+                if (s->pieces())
+                    w.text(fmt::format("FCC polynomial cache: {:.3f} MiB", double(s->pieces()->bytes()) / (1u << 20)));
+                else if (o.fccPieceCache && s->activeTiles)
+                    w.text("FCC polynomial cache over budget, using coefficients");
+            }
             auto levels = mpFCC->levels();
             w.text(fmt::format("FCC levels: {}", levels.x));
             if (levels.y) w.text(fmt::format("Second object levels: {}", levels.y));
@@ -297,6 +326,11 @@ void ReCacheGPISPass::renderUI(Gui::Widgets& w)
             {
                 changed |= w.checkbox("Cull by realized FCC coefficients", o.fccRealizationCull);
                 changed |= w.checkbox("Adaptive mean-cell skipping", o.fccAdaptive);
+                changed |= w.checkbox("Cache FCC cubic polynomials", o.fccPieceCache);
+                if (o.fccPieceCache && o.fccRealizationCull)
+                    changed |= w.checkbox("Cull with FCC Bernstein bounds", o.fccPieceBounds);
+                changed |= w.checkbox("Two-level FCC traversal", o.fccHierarchy);
+                changed |= w.checkbox("Group secondary and shadow rays", o.fccWavefront);
                 changed |= w.var("Tile side / finest FCC pitch", o.fccTileSize, 1u, 256u);
                 changed |= w.var("Band in standard deviations", o.band, 1.f, 8.f, .25f);
             }
@@ -323,7 +357,9 @@ void ReCacheGPISPass::renderUI(Gui::Widgets& w)
         if (o.kappa != mOptions.kappa || o.band != mOptions.band ||
             o.fccMode != mOptions.fccMode || o.fccFilter != mOptions.fccFilter ||
             o.fccSparse != mOptions.fccSparse || o.fccTileSize != mOptions.fccTileSize ||
-            o.fccRealizationCull != mOptions.fccRealizationCull || o.fccAdaptive != mOptions.fccAdaptive) invalidateLayout();
+            o.fccRealizationCull != mOptions.fccRealizationCull || o.fccAdaptive != mOptions.fccAdaptive ||
+            o.fccPieceCache != mOptions.fccPieceCache || o.fccHierarchy != mOptions.fccHierarchy ||
+            o.fccPieceBounds != mOptions.fccPieceBounds) invalidateLayout();
         if (o.voxelSlope != mOptions.voxelSlope || o.sampleMeanFaces != mOptions.sampleMeanFaces ||
             o.cellMeanGradient != mOptions.cellMeanGradient || o.importanceSampleEnv != mOptions.importanceSampleEnv) mpTrace.reset();
         mOptions = o;

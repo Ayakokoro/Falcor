@@ -408,10 +408,18 @@ float rcLightPdf(float t, float cosLight)
 }
 #endif
 
+#ifdef RC_FCC_WAVE
+#include "FCCWavefront.slang"
+#endif
+
 [numthreads(8,8,1)]
-void main(uint3 thread : SV_DispatchThreadID)
+void main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     uint2 pixel = thread.xy;
+#ifdef RC_FCC_WAVE
+    if (gFccBounce != 0u)
+        if (!fccDequeue(thread.xy, lane, 0u, pixel)) return;
+#endif
     if (any(pixel >= CB.frameDim)) return;
     uint seed;
     float3 d = normalize(gpisCameraRay(pixel, CB.frameDim, CB.frameSeed, CB.cameraU, CB.cameraV, CB.cameraW, seed));
@@ -435,7 +443,26 @@ void main(uint3 thread : SV_DispatchThreadID)
     // One NEE proposal per non-delta vertex. Environment and square-light
     // proposals compete with BSDF sampling, a directional key is a delta.
     float pEnv = CB.useMIS != 0 && CB.sky > 0.f ? (sunOn ? .25f : 1.f) : 0.f;
+#ifdef RC_FCC_WAVE
+    uint4 ranks = uint4(0u);
+    bool survived = false;
+    if (gFccBounce != 0u)
+    {
+        FCCPath path = gFccPaths[pixelID];
+        o = path.origin.xyz;
+        d = path.direction.xyz;
+        weight = path.throughput.xyz;
+        escapeWeight = path.throughput.w;
+#ifdef RC_QUAD
+        lastPdf = path.origin.w;
+#endif
+        L = gOutput[pixel].xyz;
+    }
+    uint bounce = gFccBounce;
+    do
+#else
     [loop] for (uint bounce = 0; bounce <= CB.maxScatters; ++bounce)
+#endif
     {
         float plane = CB.primary != 0 ? 1.e30f : rcGround(o,d);
         float limit = plane;
@@ -444,7 +471,17 @@ void main(uint3 thread : SV_DispatchThreadID)
         limit = min(limit,emitter);
 #endif
         RCHit hit;
+#if defined(RC_FCC_PIECES) && !defined(RC_FCC_WAVE)
+        // The coefficient fallback stays specialized for closest hits:
+        // a dynamic shadow mode slows down on-the-fly M6 assembly.
+        // At the depth limit a surface or ground contributes no light.
+        bool terminal = bounce == CB.maxScatters;
+        if (terminal && plane == limit && (plane < 1.e30f || CB.sky == 0.f)) break;
+        bool surface = rcTrace(o,d,limit,terminal,fieldSeed,hit);
+        if (surface && terminal) break;
+#else
         bool surface = rcTrace(o,d,limit,false,fieldSeed,hit);
+#endif
 #if defined(RC_MARCH3D) || defined(RC_FCC)
         if (surface && hit.id == kRCAbsorbed)
         {
@@ -514,6 +551,9 @@ void main(uint3 thread : SV_DispatchThreadID)
 #ifdef RC_QUAD
             lastPdf = 0.f;
 #endif
+#ifdef RC_FCC_WAVE
+            survived = true;
+#endif
             continue;
         }
 #endif
@@ -560,14 +600,31 @@ void main(uint3 thread : SV_DispatchThreadID)
             float cosL = dot(n,l);
             if (cosL > 0.f && rcGround(o,l) >= shadowLimit && any(light > 0.f))
             {
+#ifndef RC_FCC_WAVE
                 RCHit unused;
                 if (!rcTrace(o,l,shadowLimit,true,fieldSeed,unused))
+#endif
                 {
                     float pdf = cosL * .31830988618f;
                     float3 response = albedo * pdf;
                     if (!diffuse) response = evalGPISBSDF(bsdf,n,-d,l,pdf);
                     if (continuous) light *= rcPower(lightPdf,pdf);
-                    L += weight * response * light / max(1.e-20f,lightPdf);
+                    float3 direct = weight * response * light / max(1.e-20f,lightPdf);
+#ifdef RC_FCC_WAVE
+                    uint bin = fccRayBin(o,l,shadowLimit);
+                    if (bin == kFccMissBin) L += direct;
+                    else
+                    {
+                        FCCShadow query;
+                        query.origin = float4(o,shadowLimit);
+                        query.direction = float4(l,0.f);
+                        query.contribution = float4(direct,0.f);
+                        gFccShadows[pixelID] = query;
+                        ranks.zw = fccEnqueue(bin,1u);
+                    }
+#else
+                    L += direct;
+#endif
                 }
             }
         }
@@ -592,6 +649,73 @@ void main(uint3 thread : SV_DispatchThreadID)
 #endif
         weight *= bsdfWeight;
         d = next;
+#ifdef RC_FCC_WAVE
+        survived = true;
+#endif
     }
+#ifdef RC_FCC_WAVE
+    while (false);
+    if (survived && bounce + 1u == CB.maxScatters)
+    {
+        // At the depth limit a surface or ground contributes nothing.
+        // Evaluate the remaining radiance once and queue only visibility.
+        float plane = rcGround(o,d);
+        float limit = 1.e30f;
+        float3 terminal = float3(0.f);
+#ifdef RC_QUAD
+        limit = rcLightDistance(o,d);
+        if (limit < plane)
+        {
+            float mis = lastPdf > 0.f ? rcPower(lastPdf,(1.f-pEnv)*rcLightPdf(limit,d.y)) : 1.f;
+            terminal = weight * mis * CB.quadLe;
+        }
+        else
+#endif
+        if (plane >= 1.e30f) terminal = weight * escapeWeight * rcSky(d);
+        if (any(terminal != 0.f))
+        {
+            uint bin = fccRayBin(o,d,limit);
+            if (bin == kFccMissBin && ranks.z == 0u) L += terminal;
+            else
+            {
+                // Same 3 x float4 layout as FCCShadow. Stream 0 is
+                // resolved after direct light, preserving addition order.
+                FCCPath path;
+                path.origin = float4(o,limit);
+                path.direction = float4(d,0.f);
+                path.throughput = float4(terminal,0.f);
+                gFccPaths[pixelID] = path;
+                if (bin == kFccMissBin) bin += pixelID & 127u;
+                ranks.xy = fccEnqueue(bin,0u);
+            }
+        }
+    }
+    else if (survived)
+    {
+        uint bin = fccRayBin(o,d,1.e30f);
+        // Keep a queued path when a pending light sample must be added
+        // first, or when the ground or the emitter is still reachable.
+        bool escape = bin == kFccMissBin && ranks.z == 0u && rcGround(o,d) >= 1.e30f;
+#ifdef RC_QUAD
+        escape = escape && rcLightDistance(o,d) >= 1.e30f;
+#endif
+        if (escape) L += weight * escapeWeight * rcSky(d);
+        else
+        {
+            FCCPath path;
+            path.origin = float4(o,0.f);
+#ifdef RC_QUAD
+            path.origin.w = lastPdf;
+#endif
+            path.direction = float4(d,0.f);
+            path.throughput = float4(weight,escapeWeight);
+            gFccPaths[pixelID] = path;
+            if (bin == kFccMissBin) bin += pixelID & 127u;
+            ranks.xy = fccEnqueue(bin,0u);
+        }
+    }
+    // A terminated path can still have a pending direct-light sample.
+    gFccRanks[pixelID] = ranks;
+#endif
     gOutput[pixel] = float4(L,1.f);
 }

@@ -37,8 +37,12 @@ python -B Scene/Statue/RenderGPIS.py --renderer recache --width 1024 --samples 2
 ### FCC 稀疏缓存
 
 ```powershell
-python -B Scene/DragonGPIS/RenderReCache.py --fcc-mode cached --fcc-sparse --width 192 --samples 8
-python -B Scene/DragonGPIS/RenderReCache.py --fcc-mode cached --fcc-sparse --no-fcc-realization-cull --no-fcc-adaptive --width 192 --samples 8
+$fcc = @("--fcc-mode", "cached", "--fcc-sparse", "--fcc-tile-size", "8", "--directional", "--width", "1024", "--samples", "8")
+python -B Scene/DragonGPIS/RenderReCache.py @fcc
+python -B Scene/DragonGPIS/RenderReCache.py @fcc --no-fcc-piece-bounds
+python -B Scene/DragonGPIS/RenderReCache.py @fcc --no-fcc-piece-cache --no-fcc-hierarchy
+python -B Scene/DragonGPIS/RenderReCache.py @fcc --no-fcc-realization-cull --no-fcc-adaptive --no-fcc-piece-cache --no-fcc-piece-bounds --no-fcc-hierarchy
+python -B Scene/DragonGPIS/RenderReCache.py @fcc --fcc-wavefront --max-scatters 2
 python -B Scene/ChessSet/RenderGPIS.py --renderer recache --fcc-mode cached --fcc-sparse --fcc-tile-size 16 --octree-sigma 3 --width 192 --samples 8
 ```
 
@@ -48,10 +52,19 @@ python -B Scene/ChessSet/RenderGPIS.py --renderer recache --fcc-mode cached --fc
 * `--octree-sigma` 设置静态筛选的半带宽，默认 3σ。窄带外仍可能出现低概率交点。可增大带宽并与稠密缓存对照，详见 [Iris 验证](../CorrelatedLayers/README.md#非平稳-fcc-稀疏缓存对照)。
 * `--fcc-realization-cull` 在静态筛选之后，按本次采样的随机场进一步剔除块。默认开启，可用 `--no-fcc-realization-cull` 关闭。
 * `--fcc-adaptive` 启用自适应遍历。默认开启，可用 `--no-fcc-adaptive` 关闭。
+* `--fcc-piece-cache` 在生成随机场后预计算 FCC 四面体的三次多项式，让相机、反弹和阴影射线复用。默认开启，可用 `--no-fcc-piece-cache` 改回沿射线组装多项式。评估速度时应把建缓存的时间计入每个样本的成本。
+* `--fcc-piece-bounds` 在多项式缓存和逐场裁剪同时启用时生效。GPU 对每个四面体的 20 个三次 Bernstein 控制值取最小值和最大值，再合并同一 FCC 立方体内 5 个四面体的范围。细格裁剪将相交立方体的噪声范围与细格均值范围相加，排除不含零的区间。默认开启，可用 `--no-fcc-piece-bounds` 保留多项式缓存并改用原始卷积系数范围。
+* `--fcc-hierarchy` 在开启逐场裁剪且当前物体每个块沿每轴至少划分 4 个细格时启用两级 DDA。每组 4³ 个细格若全部被裁为同一符号，射线可一次跳过整组。默认开启，可用 `--no-fcc-hierarchy` 切回单级遍历。
 
-后两项仅用于稀疏缓存。上面两条 Dragon 命令可对比同时开启和同时关闭时的结果。单独关闭其中一项可测量各自的影响，实际加速取决于场景。
+上面五条 Dragon 命令固定方向光和 GGX，前四条依次使用默认优化、仅关闭 Bernstein 范围裁剪、仅保留逐场裁剪和自适应、关闭这五项加速。静态 3σ 筛选始终保留。最后一条额外开启 GPU 射线重排。对照实验见 [FCC 追踪缓存与两级遍历](../CorrelatedLayers/README.md#fcc-追踪缓存与两级遍历)。
 
-默认结果位于 `build/TungstenGPIS`。稀疏模式的文件名包含 `sparse`、块边长、半带宽、图像尺寸和采样数。关闭上述加速项会在默认文件名中附加 `-no-realization-cull` 或 `-no-adaptive`。PNG 与线性 RGBA 的 NPY 旁会保存同名 JSON，其中 `pass_settings` 记录渲染通道实际使用的 `fccRealizationCull`、`fccAdaptive` 等设置。使用 `--output` 可指定 PNG 路径。
+`--fcc-wavefront` 仅对稀疏 FCC Cached 的完整光照生效，默认关闭。每次散射后，GPU 按物体包围盒的射线入口位置和方向八分区分别组织阴影射线和后续路径。队列存储像素编号，路径随机数仍由原像素和帧号确定。每一帧的所有射线共享同一份随机场。先累加直接光，再处理后续路径。启用多项式缓存时，普通路径与队列路径在最后一次散射后都只检查到环境或面光源的遮挡。逐射线组装多项式的普通路径保留原有的首碰求交，以避免在系数重建过程中动态切换求交模式。首碰法线、深度和反照率预览保持原有调度。
+
+队列和路径状态额外占用每像素 120 字节和约 64 KiB 的固定空间，1024 × 512 时约为 60.06 MiB。小图中每次反弹的分桶和额外调度可能抵消遍历收益。可用 `--no-fcc-wavefront` 作同场景对照。
+
+多项式缓存预算上限为 256 MiB，含目录、索引和可选的范围数据，并受稀疏缓存总预算 4 GiB 限制。目录最多容纳 2²⁴ 项。超限时自动退回稀疏卷积系数路径，逐射线组装多项式，停用 Bernstein 范围裁剪。可查看启动日志中的 `FCC polynomial cache` 确认实际分配或回退情况。
+
+默认结果位于 `build/TungstenGPIS`。稀疏模式的文件名包含 `sparse`、块边长、半带宽、图像尺寸和采样数。关闭加速项时，文件名按设置附加 `-no-realization-cull`、`-no-adaptive`、`-no-piece-cache`、`-no-piece-bounds` 或 `-no-hierarchy`。PNG 与线性 RGBA 的 NPY 旁会保存同名 JSON，其中 `pass_settings` 记录通道请求的 `fccRealizationCull`、`fccAdaptive`、`fccPieceCache`、`fccPieceBounds` 和 `fccHierarchy`。使用 `--output` 可指定 PNG 路径。
 
 ## 可复现实验
 

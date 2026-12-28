@@ -312,6 +312,52 @@ bool fccTraceObject(float3 local, float3 d, float start, float stop, uint id,
     int tag = fccTileLevel(id, tile);
     [loop] while (lo < lengthT)
     {
+#ifdef RC_FCC_HIERARCHY
+        // All 64 children carry the same certificate. Use the child at
+        // the outgoing corner as a representative while stepping whole
+        // macrocells, and switch back to individual children only once
+        // at the end of the empty run. Plane times stay in fine units.
+        if (tag <= -3)
+        {
+            int3 remaining = select(step < 0, tile, ~tile) & 3;
+            int3 corner = tile + step * remaining;
+            float3 farEdge = edge + float3(remaining);
+            float baseT = lo;
+            [loop] for (;;)
+            {
+                bool3 live = (step != 0) & (uint3(corner + step) < dims);
+                float3 t = select(live, farEdge * stride, float3(lengthT));
+                float exitT = min(lengthT, min(t.x, min(t.y, t.z)));
+                if (tag == -4 && start == 0.f && lo == 0.f && exitT > 0.f)
+                {
+                    hit.id = kRCAbsorbed;
+                    return true;
+                }
+                if (exitT >= lengthT) return false;
+                int3 jump = select(t <= exitT, int3(4), int3(0));
+                corner += jump * step;
+                farEdge += float3(jump);
+                lo = exitT;
+                tag = fccTileLevel(id, corner);
+                if (tag >= -2) break;
+            }
+            if (lo > baseT)
+            {
+                boundary.connected = false;
+                boundary.positiveOnLeft = false;
+            }
+            // Estimate the nearest fine plane, then test its actual time
+            // with the same multiply and <= tie rule as the flat DDA.
+            // Clamp to the newly entered macrocell on each axis, including
+            // the stationary coordinates of an axis-aligned shadow ray.
+            float3 last = float3(abs(corner - tile));
+            float3 crossed = clamp(round(lo * (abs(d) / width) - edge), max(0.f, last - 3.f), last);
+            crossed = min(last, crossed + select((edge + crossed) * stride <= lo, float3(1.f), float3(0.f)));
+            tile += int3(crossed) * step;
+            edge += crossed;
+            tag = fccTileLevel(id, tile);
+        }
+#endif
         // One shared coefficient lattice per level. Do not split a cubic
         // at a tile face if the next tile uses the very same lattice.
         float hi;
@@ -354,6 +400,19 @@ bool fccTraceObject(float3 local, float3 d, float start, float stop, uint id,
 #endif
 }
 
+// The wavefront scheduler must use exactly the same closed box and
+// half-open ray interval as traversal, including parallel rays on a face.
+bool fccIntersectBox(float3 offset, float3 size, bool3 parallel, float3 invDir, float limit,
+                     out float start, out float stop)
+{
+    float3 low = -offset * invDir, high = (size - offset) * invDir;
+    float3 nearT = select(parallel, float3(-1.e30f), min(low, high));
+    float3 farT = select(parallel, float3(1.e30f), max(low, high));
+    start = max(0.f, max(nearT.x, max(nearT.y, nearT.z)));
+    stop = min(limit, min(farT.x, min(farT.y, farT.z)));
+    return start < stop && !any(parallel & ((offset < 0.f) | (offset > size)));
+}
+
 bool rcTrace(float3 o, float3 d, float limit, bool shadow, uint fieldSeed, out RCHit hit)
 {
     hit = {};
@@ -366,14 +425,8 @@ bool rcTrace(float3 o, float3 d, float limit, bool shadow, uint fieldSeed, out R
         float4 object = gField.clipLevels[id];
         float3 offset = o - object.xyz;
         float3 size = gField.validCells[id] * object.w;
-        // A parallel ray lying on the upper face also has a valid slab.
-        if (any(parallel & ((offset < 0.f) | (offset > size)))) continue;
-        float3 low = -offset * invDir, high = (size - offset) * invDir;
-        float3 nearT = select(parallel, float3(-1.e30f), min(low, high));
-        float3 farT = select(parallel, float3(1.e30f), max(low, high));
-        float start = max(0.f, max(nearT.x, max(nearT.y, nearT.z)));
-        float stop = min(hit.t, min(farT.x, min(farT.y, farT.z)));
-        if (start >= stop) continue;
+        float start, stop;
+        if (!fccIntersectBox(offset, size, parallel, invDir, hit.t, start, stop)) continue;
         if (fccTraceObject(offset + start * d, d, start, stop, id, shadow, fieldSeed, hit))
         {
             if (shadow || hit.id == kRCAbsorbed) return true;

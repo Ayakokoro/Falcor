@@ -25,7 +25,7 @@ python -B Scene/CorrelatedLayers/ValidateSparseFCC.py --scene Iris --tile-size 4
 
 ### 稀疏 FCC 逐场裁剪与自适应跳过
 
-`ValidateSparseFCC.py` 固定关闭两项运行时加速，单独检查缓存布局。正常渲染中，启用稀疏 FCC 后两项加速默认都开启。使用 [ValidateFCCSkipping.py](ValidateFCCSkipping.py) 按同一稀疏布局、相同种子比较四种组合。
+`ValidateSparseFCC.py` 固定关闭逐场裁剪和自适应跳过，单独检查缓存布局。正常渲染中，启用稀疏 FCC 后这两项加速默认都开启。使用 [ValidateFCCSkipping.py](ValidateFCCSkipping.py) 按同一稀疏布局、相同种子比较四种组合。
 
 ```powershell
 python -B Scene/CorrelatedLayers/ValidateFCCSkipping.py --scene DragonGPIS --width 1024 --tile-size 8 --warmup 5 --frames 11 --spp 4 --require-close
@@ -33,6 +33,35 @@ python -B Scene/CorrelatedLayers/ValidateFCCSkipping.py --scene Iris --width 128
 ```
 
 结果放在 `build/FCC/Skipping`。每组比较首碰距离、法线、透射率和两次散射光照，GPU 计时分为 FCCGenerate、可选的 FCCFlags 与 ReCacheTrace。`--timing-only` 只测光照时间。`--require-close` 复用 ValidateFCC 的逐样本阈值。见[推导和开关](../../tools/GlobalLattice/README.md#逐场裁剪与跨均值体素跳过)。
+
+### FCC 追踪缓存与两级遍历
+
+[ValidateFCCTraceCache.py](ValidateFCCTraceCache.py) 固定开启逐场裁剪和自适应跳过。各组重放同一批随机种子，比较首碰距离、法线、命中掩码和完整光照。对比 `pieces` 与 `bounded`、`both` 与 `all` 可分别测量单级和两级遍历下 Bernstein 范围裁剪的影响。
+
+| `--modes` | 四面体多项式缓存 | 两级 DDA | Bernstein 范围裁剪 |
+|---|---|---|---|
+| `baseline` | 关 | 关 | 关 |
+| `pieces` | 开 | 关 | 关 |
+| `hierarchy` | 关 | 开 | 关 |
+| `both` | 开 | 开 | 关 |
+| `bounded` | 开 | 关 | 开 |
+| `all` | 开 | 开 | 开 |
+| `wave`（另开 GPU 射线重排） | 开 | 开 | 开 |
+
+默认运行前六组。传入 `--modes all wave` 时以 `all` 为基准，检查完整光照逐样本线性 RGB，比较同一随机场下两种调度的开销。首碰预览不经过队列。多项式缓存生效时，两种调度都在散射次数耗尽后仅检查可见性。关闭多项式缓存或超出预算后，普通调度保持原有的首碰求交。`--max-scatters` 默认为 2。
+
+比较前先核对运行日志。多项式缓存连同目录最多占 256 MiB，目录限 2²⁴ 项，超限时自动回退到卷积系数路径。只有实际启用多项式缓存和逐场裁剪时，默认开启的 `fccPieceBounds` 才生效。每次生成随机场时，GPU 将每个四面体 20 个 Bernstein 控制值的范围按立方体合并，用于细格裁剪。在 Dragon 等场景的渲染入口中，添加 `--no-fcc-piece-bounds` 可单独关闭该项。两级 DDA 还要求逐场裁剪开启且每块沿每轴至少有 4 个细格，才能按 4³ 个细格聚合。
+
+```powershell
+python -B Scene/CorrelatedLayers/ValidateFCCTraceCache.py --scene DragonGPIS --width 1024 --tile-size 8 --spp 4 --require-close
+python -B Scene/CorrelatedLayers/ValidateFCCTraceCache.py --scene DragonGPIS --width 1024 --tile-size 8 --warmup 6 --frames 31 --rounds 2 --timing-only
+python -B Scene/CorrelatedLayers/ValidateFCCTraceCache.py --scene Iris --width 128 --tile-size 4 --spp 8 --require-close
+python -B Scene/CorrelatedLayers/ValidateFCCTraceCache.py --scene DragonGPIS --width 1024 --modes all wave --max-scatters 2 --warmup 6 --frames 31 --rounds 2 --spp 4 --require-close
+```
+
+结果位于 `build/FCC/TraceCache`。报告中的 `trace_speedup` 只比较追踪时间，`speedup` 计入每个随机场的缓存构建与分类开销。`--rounds 2` 在第二轮逆序测试各组，以减少测量顺序的影响。见 [Tungsten 场景的渲染选项](../TungstenGPIS/ReCache.md#fcc-稀疏缓存)。
+
+队列模式下 `ReCacheTrace` 包含 `FCCCamera`、`FCCQueue`、`FCCShadow` 和 `FCCContinuation`。其中 `FCCQueue` 只统计前缀和、队列整理与下一轮计数清零。入队时的分类、原子计数和路径状态写入计入产生射线的阶段。各事件独立取中位数，比较整体性能时直接读取 `GPIS`。
 
 ## 主要结果
 

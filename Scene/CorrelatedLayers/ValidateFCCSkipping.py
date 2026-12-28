@@ -82,7 +82,8 @@ def timings(app, args):
 
 def capture(app, graph, gp, args, primary, mode):
     cull, adaptive = MODES[mode]
-    settings = dict(fccRealizationCull=cull, fccAdaptive=adaptive, seed=args.seed, sdfPrimaryNormals=primary,
+    settings = dict(fccRealizationCull=cull, fccAdaptive=adaptive, fccPieceCache=False, fccHierarchy=False,
+                    seed=args.seed, sdfPrimaryNormals=primary,
                     sdfPrimaryDistance=primary, sdfGroundEnabled=not primary, sdfSunEnabled=not primary)
     # Start each profile from the same path and realization, including baseline.
     gp.set_properties(dict(seed=args.seed ^ 1))
