@@ -1,7 +1,7 @@
 """Build an offline comparison from four ValidateMirrorTime.py captures.
 
     python -B Scene/CorrelatedLayers/ReportMirrorTime.py
-    python -B Scene/CorrelatedLayers/ReportMirrorTime.py --folder build/FCC/MirrorGradient/time300
+    python -B Scene/CorrelatedLayers/ReportMirrorTime.py --folder build/FCC/MirrorGradient/time10
 """
 import argparse
 from html import escape
@@ -12,7 +12,7 @@ from string import Template
 import numpy as np
 
 
-DEFAULT = Path(__file__).resolve().parents[2] / "build/FCC/MirrorGradient/time300"
+DEFAULT = Path(__file__).resolve().parents[2] / "build/FCC/MirrorGradient/time10"
 NAMES = {"fcc": "FCC Cached", "recache": "ReCache", "bsdf": "一维 Lattice · 原始", "mis": "一维 Lattice · MIS"}
 METRICS = ("elapsed_s", "spp", "ms_per_spp", "spp_per_s", "mean_y", "se_y", "variance_mean_y", "rms_noise_y")
 
@@ -58,7 +58,23 @@ def has_preview(folder, report):
         return False
 
 
-def render(report, preview):
+def other_budgets(folder, report):
+    """Only compare complete runs of this setup with a different wall-time budget."""
+    for path in sorted(folder.parent.glob("time*/report.json")):
+        if path.parent.resolve() == folder.resolve():
+            continue
+        try:
+            peer = json.loads(path.read_text(encoding="utf-8"))
+            seconds = float(peer["budget_s"])
+            if (path.parent.name == f"time{seconds:g}" and 0 < seconds < np.inf and seconds != report["budget_s"]
+                    and all(peer[k] == report[k] for k in ("scene", "width", "height", "size", "env_scale", "seed", "gpu"))
+                    and all((path.parent / f"{k}.png").is_file() and peer["results"][k]["spp"] > 0 for k in NAMES)):
+                yield seconds, peer["results"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+
+def render(report, preview, peers=()):
     rows = report["results"]
     duration = report["budget_s"]
     budget = f"{duration / 60:g} 分钟" if duration % 60 == 0 else f"{duration:g} 秒"
@@ -66,6 +82,10 @@ def render(report, preview):
     def options(default):
         items = [f'<option value="{k}.png"{" selected" if k == default else ""}>{name} · {rows[k]["spp"]:,} spp</option>'
                  for k, name in NAMES.items()]
+        for seconds, runs in peers:
+            choices = ''.join(f'<option value="../time{seconds:g}/{k}.png">{name} · {seconds:g} 秒 · {runs[k]["spp"]:,} spp</option>'
+                              for k, name in NAMES.items())
+            items.append(f'<optgroup label="同场景 · {seconds:g} 秒">{choices}</optgroup>')
         if preview:
             old = ''.join(f'<option value="../global64/{k}.png">{name} · 64 spp</option>' for k, name in NAMES.items())
             items.append(f'<optgroup label="同场景 · 64 spp">{old}</optgroup>')
@@ -149,7 +169,7 @@ split.oninput();
 
 def main(folder):
     report = read_results(folder)
-    page = render(report, has_preview(folder, report))
+    page = render(report, has_preview(folder, report), list(other_budgets(folder, report)))
     (folder / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     (folder / "index.html").write_text(page, encoding="utf-8")
     print(folder / "index.html")

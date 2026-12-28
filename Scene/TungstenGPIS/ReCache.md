@@ -155,17 +155,17 @@ python -B Scene/CorrelatedLayers/ValidateGlobalMirror.py --reference build/FCC/M
 
 ### Dragon 镜面等时测量
 
-按下面的顺序在同一块 GPU 上串行运行，各方法独立计时 300 秒。默认配置为 512 × 256，方灯边长 1，黑色环境，无地面，首个计时种子为 4031301。
+按下面的顺序在同一块 GPU 上串行运行，各方法独立计时 10 秒。默认配置为 512 × 256，方灯边长 1，黑色环境，无地面，首个计时种子为 4031301。
 
 ```powershell
 foreach ($method in @("recache", "fcc", "mis", "bsdf")) {
-    python -B Scene/CorrelatedLayers/ValidateMirrorTime.py $method --seconds 300
+    python -B Scene/CorrelatedLayers/ValidateMirrorTime.py $method --seconds 10
     if ($LASTEXITCODE -ne 0) { throw "Render failed for $method" }
 }
 python -B Scene/CorrelatedLayers/ReportMirrorTime.py
 ```
 
-脚本使用墙钟时间。加载、编译和预热不计时。每种方法单独启动进程，执行 8 帧预热并等待 GPU 完成，再计入场生成、路径追踪、GPU 补偿求和、分批同步和中间读回。使用截止时已完成的最后一批结果，扣除预热帧的累计贡献。若已有同配置的 64 spp 报告，`first64_check` 会给出前 64 个计时样本的线性 RGB 差异。输出保存在 `build/FCC/MirrorGradient/time300`。
+脚本使用墙钟时间。加载、编译和预热不计时。每种方法单独启动进程，执行 8 帧预热并等待 GPU 完成，再计入场生成、路径追踪、GPU 补偿求和、分批同步和中间读回。使用截止时已完成的最后一批结果，扣除预热帧的累计贡献。若已有同配置的 64 spp 报告，`first64_check` 会给出前 64 个计时样本的线性 RGB 差异。输出保存在 `build/FCC/MirrorGradient/time10`。
 
 对每个像素，令 $y_j$ 为第 $j$ 批的平均线性亮度，$n_j$ 为该批样本数，$B$ 为批数，$N=\sum_j n_j$。最终图像的随机误差可由批均值估计。
 

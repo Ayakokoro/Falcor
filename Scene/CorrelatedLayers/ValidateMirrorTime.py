@@ -1,6 +1,6 @@
 """Time a single Dragon mirror estimator, including generation, tracing and accumulation.
 
-    python -B Scene/CorrelatedLayers/ValidateMirrorTime.py fcc --seconds 300
+    python -B Scene/CorrelatedLayers/ValidateMirrorTime.py fcc --seconds 10
 
 Use a separate invocation for each method to release its GPU resources.
 The first 64 timed samples can be checked against ValidateGlobalMirror.
@@ -142,14 +142,16 @@ def measure(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("method", choices=METHODS)
-    p.add_argument("--seconds", type=float, default=300.)
+    p.add_argument("--seconds", type=float, default=10.)
     p.add_argument("--width", type=int, default=512)
     p.add_argument("--seed", type=int, default=4031301)
     p.add_argument("--size", type=float, default=1.)
-    p.add_argument("--out", type=Path, default=BASE / "time300")
+    p.add_argument("--out", type=Path)
     a = p.parse_args()
     if a.width < 2 or not 0 < a.seconds < np.inf or not 0 < a.size < np.inf or not WARMUP <= a.seed < 2**32:
         p.error("Invalid resolution, time budget, light size or seed.")
     a.height = round(a.width / 2)
+    if a.out is None:
+        a.out = BASE / f"time{a.seconds:g}"
     a.out.mkdir(parents=True, exist_ok=True)
     measure(a)
