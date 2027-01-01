@@ -57,13 +57,11 @@ ComPtr<gfx::IPipelineState> loadPipeline(gfx::IDevice* device, const std::filesy
     std::ifstream file(shaderPath, std::ios::binary);
     if (!file) throw std::runtime_error("Cannot open Slang bake shader: " + shaderPath.string());
     std::ostringstream source;
-    // The raster and fit entry points share a module and a depth buffer stride.
-    if (std::strcmp(moduleName, "lsv_visible_material") == 0 || std::strcmp(entryName, "bakeMask") == 0) {
+    if (std::strcmp(entryName, "bakeMask") == 0) {
         source << "#define LSV_MASK_RESOLUTION " << VisibilityMask::Resolution << "\n";
         if constexpr (VisibilityMask::SelectionOffset != 0) source << "#define LSV_MASK_PAIRED 1\n";
-    }
-    if (std::strcmp(entryName, "bakeMask") == 0)
         source << "#define LSV_MASK_SAMPLES " << VisibilityMask::SampleCount << "\n";
+    }
     source << file.rdbuf();
     ComPtr<slang::ISession> session;
     check(device->getSlangSession(session.writeRef()), "get compiler session");
@@ -239,7 +237,7 @@ struct SlangProjection::Impl {
     BatchOutput coefficients;
     std::filesystem::path primitiveShaderPath;
     uint32_t sampleFrequency;
-    ComPtr<gfx::IPipelineState> rasterMaterial, fitMaterial, rasterMask, bakeMask;
+    ComPtr<gfx::IPipelineState> rasterMaterial, fitMaterial, bakeMask;
     BatchInput visibleNodes, visibleSurfaces;
     WorkingBuffer depthOwners, materialWords, maskCdf, maskWords;
     ComPtr<gfx::IBufferResource> visibleReadback;
@@ -304,8 +302,8 @@ struct SlangProjection::Impl {
             if (!polygons.buffer) polygons = makeInput(device, polygonCapacity, sizeof(SlangPolygonInput));
             visibleNodes = makeInput(device, batchCapacity, sizeof(SlangVisibleNode));
             visibleSurfaces = makeInput(device, polygonCapacity, sizeof(SlangVisibleSurface));
-            // Each pixel stores a float depth and the node-local owner. Reuse these maps after fitting.
-            depthOwners = makeWorkingBuffer(device, visibleWindowCapacity * VisibilityMask::ProjectionCount * 64 * 64, 2 * sizeof(uint32_t));
+            // Depth/owner maps are only needed for the eight principal material views.
+            depthOwners = makeWorkingBuffer(device, visibleWindowCapacity * 8 * 64 * 64, 2 * sizeof(uint32_t));
             materialWords = makeWorkingBuffer(device, batchCapacity * 90, sizeof(uint32_t));
             visibleReadback = makeBuffer(device, batchCapacity * (sizeof(VisibleMaterialFile::Data) + sizeof(MaskRecord)),
                                          0, gfx::MemoryType::ReadBack, ResourceState::CopyDestination, ResourceState::CopyDestination);
@@ -315,7 +313,6 @@ struct SlangProjection::Impl {
         if (withMasks && !bakeMask) {
             maskCdf = makeWorkingBuffer(device, polygonCapacity * 8, sizeof(double));
             maskWords = makeWorkingBuffer(device, batchCapacity * (VisibilityMask::WordsPerRecord + 4), sizeof(uint32_t));
-            rasterMask = loadPipeline(device, materialPath, "lsv_visible_material", "rasterMask");
             bakeMask = loadPipeline(device, primitiveShaderPath.parent_path() / "VisibilityMask.cs.slang",
                                     "lsv_visibility_mask", "bakeMask");
         }
@@ -345,13 +342,10 @@ struct SlangProjection::Impl {
                 {{"nodes", visibleNodes.view}, {"surfaces", visibleSurfaces.view},
                  {"depthOwners", depthOwners.view}, {"materialWords", materialWords.view}});
             if (withMasks) {
-                // The mask directions replace the principal material views in the same scratch allocation.
-                uavBarrier(commands, {depthOwners.buffer, materialWords.buffer});
-                dispatchVisibleKernel(commands, rasterMask, base, 64, VisibilityMask::ProjectionCount, window, rasterBindings);
-                uavBarrier(commands, {depthOwners.buffer});
+                uavBarrier(commands, {materialWords.buffer});
                 dispatchVisibleKernel(commands, bakeMask, base, window, 1, 1,
                     {{"nodes", visibleNodes.view}, {"polygons", polygons.view}, {"surfaces", visibleSurfaces.view},
-                     {"depthOwners", depthOwners.view}, {"materialWords", materialWords.view},
+                     {"materialWords", materialWords.view},
                      {"maskCDF", maskCdf.view}, {"maskWords", maskWords.view}});
             }
         }
@@ -493,7 +487,8 @@ void SlangProjection::computeVisible(std::span<const SlangVisibleNode> nodes, st
         previousEnd = node.offset + node.count;
         for (uint32_t i = node.offset; i < previousEnd; ++i) {
             if (polygons[i].vertexCount < 3 || polygons[i].vertexCount > 6 || (surfaces[i].lobePair & ~0x77u) ||
-                (!masks.empty() && surfaces[i].sortedIndex >= node.count))
+                (!masks.empty() && (surfaces[i].sortedIndex >= node.count || surfaces[i].polygonIndex >= node.count ||
+                                    !surfaces[i].subtreeSize || surfaces[i].subtreeSize > previousEnd - i)))
                 throw std::invalid_argument("Invalid Slang visible polygon");
         }
     }

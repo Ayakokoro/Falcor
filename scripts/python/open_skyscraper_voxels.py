@@ -25,17 +25,17 @@ def camera_aspect():
     return doc["cameras"][node["camera"]]["perspective"]["aspectRatio"]
 
 
-def open_skyscraper(mogwai, bounces=MAX_BOUNCE, manifest=ASSETS / "instances.json"):
+def open_skyscraper(mogwai, bounces=MAX_BOUNCE, manifest=ASSETS / "instances.json", *, square_size=None):
     for path in (manifest, ASSETS / "ground.glb"):
         if not path.is_file():
             raise FileNotFoundError(f"Run scripts/python/bake_skyscraper.py first. Missing {path}")
-    aspect = camera_aspect()
-    height = 896
+    aspect = 1.0 if square_size else camera_aspect()
+    height = square_size or 896
     mogwai.resizeFrameBuffer(round(height * aspect), height)
     mogwai.loadScene(str(ROOT / SCENE))
     graph = RenderGraph("Skyscraper - Mirror Court")
     graph.addPass(createPass("RayMarchingPass", {
-        "voxelScene": str(manifest), "autoLoad": True, "outputResolution": 1024, "useSceneMeshes": True,
+        "voxelScene": str(manifest), "autoLoad": True, "outputResolution": square_size or 1024, "useSceneMeshes": True,
         "showEnvironmentBackground": True, "internalVisibilityMode": 1, "drawMode": 0, "maxBounce": bounces,
     }), "Ray")
     graph.addPass(createPass("RenderToViewportPass"), "Viewport")

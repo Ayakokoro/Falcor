@@ -5,6 +5,8 @@
 #include "Polygon.h"
 #if defined(LSV_MASK_BVH)
 #include "MaskBVHExperiment.h"
+#else
+#include "MaskRay.h"
 #endif
 #include <limits>
 #include <stdexcept>
@@ -12,15 +14,21 @@
 
 namespace VisibilityMaskBake {
 
-// The mask projections can reuse the material maps without another arena.
+// Only the original CPU ablation needs depth maps for the mask directions.
 struct ProjectionMaps {
     static constexpr uint32_t PixelCount = PROJ_RES * PROJ_RES;
+#if defined(LSV_MASK_BVH)
+    static constexpr uint32_t ViewCount = VisibilityMask::ProjectionCount;
+#else
+    static constexpr uint32_t ViewCount = VISIBLE_LOBE_COUNT;
+    std::vector<MaskRay::Node> tree;
+#endif
     std::vector<float> depths;
     std::vector<uint32_t> ids;
     std::vector<float3> directions;
     std::vector<Basis2> bases;
 
-    explicit ProjectionMaps(uint32_t count = VisibilityMask::ProjectionCount)
+    explicit ProjectionMaps(uint32_t count = ViewCount)
         : depths(size_t(count) * PixelCount), ids(size_t(count) * PixelCount),
           directions(count), bases(count) {}
 
@@ -29,6 +37,7 @@ struct ProjectionMaps {
     const float* depthData(uint32_t k) const { return depths.data() + size_t(k) * PixelCount; }
     const uint32_t* idData(uint32_t k) const { return ids.data() + size_t(k) * PixelCount; }
 
+#if defined(LSV_MASK_BVH)
     void rasterize(uint32_t k, const PolygonRange& range,
                    const std::vector<Polygon>& polygons, const float3& dir) {
         directions[k] = dir;
@@ -37,8 +46,10 @@ struct ProjectionMaps {
         std::fill_n(idData(k), PixelCount, UINT32_MAX);
         range.rasterizeDepth(polygons, dir, depthData(k), idData(k));
     }
+#endif
 };
 
+#if defined(LSV_MASK_BVH)
 // The only occluder available is the polygon owning this depth texel. Correct
 // its depth to the query location using its plane; do not use a large slope
 // bias that would merge nearby layers. Empty texels / uncovered texel corners
@@ -74,6 +85,20 @@ inline bool visible(const ProjectionMaps& maps, uint32_t d,
         if (pointInTriangle(p, projected[0], projected[v], projected[v + 1])) return false;
     return true;
 }
+#else
+struct MaskDirections {
+    std::array<float3, VisibilityMask::ProjectionCount> directions;
+    std::vector<MaskRay::Ray> rays;
+    MaskDirections() {
+        rays.reserve(directions.size());
+        for (uint32_t d = 0; d < directions.size(); ++d) {
+            directions[d] = d < VisibilityMask::DirectionCount ? VisibilityMask::direction(d)
+                : VisibilityMask::direction(d - VisibilityMask::SelectionOffset, 4);
+            rays.emplace_back(directions[d]);
+        }
+    }
+};
+#endif
 
 struct Stats {
     uint64_t candidates = 0;
@@ -143,9 +168,8 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
                                  ProjectionMaps& maps, uint32_t seed, Stats& stats,
                                  BakeTiming::Worker* timings = nullptr) {
     BakeTiming::Scope timer(timings, BakeTiming::Task::MaskSetup);
-    if (range.localHead != 0 || range.count != polygons.size() || lobePairs.size() != polygons.size() ||
-        maps.directions.size() < VisibilityMask::ProjectionCount)
-        throw std::invalid_argument("Visibility masks require a complete node polygon block and all direction maps.");
+    if (range.localHead != 0 || range.count != polygons.size() || lobePairs.size() != polygons.size())
+        throw std::invalid_argument("Visibility masks require a complete node polygon block.");
     VisibilityMask::Data result;
     std::array<uint32_t, VISIBLE_LOBE_COUNT> sourceLobes{};
     uint32_t lobeCount = 0;
@@ -168,6 +192,20 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
 
     constexpr uint32_t firstView = VisibilityMask::SelectionOffset;
     const float3 center = float3(range.cellInt) + float3(0.5f);
+#if !defined(LSV_MASK_BVH)
+    timer.next(timings, BakeTiming::Task::MaskAcceleration);
+    static const MaskDirections views;
+    const auto& directions = views.directions;
+    MaskRay::build(polygons, center, maps.tree);
+    const auto isVisible = [&](uint32_t d, float3 point, uint32_t source) {
+        return views.rays[d].visible(maps.tree, polygons, center, point, source);
+    };
+#else
+    if (maps.directions.size() < VisibilityMask::ProjectionCount)
+        throw std::invalid_argument("The raster ablation requires all direction maps.");
+    const auto isVisible = [&](uint32_t d, float3 point, uint32_t source) {
+        return visible(maps, d, polygons, center, point, source);
+    };
 #if defined(LSV_MASK_PROJECTION)
     timer.next(timings, BakeTiming::Task::MaskSampling);
     std::vector<float3> directions(VisibilityMask::DirectionCount);
@@ -177,7 +215,8 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
                                                      center, bvh, seed, result.sourceLobes(), probe.sampling);
     maps.directions = directions;
 #else
-    timer.next(timings, BakeTiming::Task::MaskRaster);
+    timer.next(timings, BakeTiming::Task::MaskAcceleration);
+    const auto& directions = maps.directions;
     std::vector<uint8_t> eligible(polygons.size(), 0);
     for (uint32_t d = 0; d < VisibilityMask::ProjectionCount; ++d) {
         const auto dir = d < VisibilityMask::DirectionCount ? VisibilityMask::direction(d)
@@ -189,13 +228,14 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
             if (owners[p] != UINT32_MAX) eligible[owners[p]] = 1;
     }
 #endif
+#endif
 
     timer.next(timings, BakeTiming::Task::MaskSampling);
     // Shard merge order depends on clip-worker partitioning. Give the area
     // CDF a stable source-triangle order before drawing deterministic samples.
     std::vector<uint32_t> candidates;
     for (uint32_t p = 0; p < polygons.size(); ++p) {
-#if !defined(LSV_MASK_PROJECTION)
+#if defined(LSV_MASK_BVH) && !defined(LSV_MASK_PROJECTION)
         if (!eligible[p]) continue;
 #endif
         candidates.push_back(p);
@@ -219,14 +259,14 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
         const uint32_t desired = VisibilityMask::SampleCount * (k + 1) / lobeCount - begin;
         uint64_t front = 0;
         for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
-            if (dot(absdf.lobes[original].normal, maps.directions[d]) > 1e-5f)
+            if (dot(absdf.lobes[original].normal, directions[d]) > 1e-5f)
                 front |= uint64_t(1) << d;
         stats.frontDirections += std::popcount(front);
         uint64_t selectionFront = front;
         if constexpr (firstView != 0) {
             selectionFront = 0;
             for (uint32_t d = 0; d < VisibilityMask::SelectionCount; ++d)
-                if (dot(absdf.lobes[original].normal, maps.directions[firstView+d]) > 1e-5f)
+                if (dot(absdf.lobes[original].normal, directions[firstView+d]) > 1e-5f)
                     selectionFront |= uint64_t(1) << d;
         }
 
@@ -270,19 +310,26 @@ inline VisibilityMask::Data bake(const VisibleABSDF& absdf, const PolygonRange& 
             }
             const float root = float(std::sqrt(random.next()));
             const float v = float(random.next());
+#if defined(LSV_MASK_BVH)
+            // Retain the archived raster/BVH comparison's absolute-coordinate rounding.
             const float3 point = (1.0f - root) * polygon.vertices[0] +
                 root * (1.0f - v) * polygon.vertices[fan] + root * v * polygon.vertices[fan + 1];
+#else
+            // Interpolate locally so large grid coordinates do not shift the ray origin.
+            const float3 point = (1.0f - root) * (polygon.vertices[0] - center) +
+                root * (1.0f - v) * (polygon.vertices[fan] - center) + root * v * (polygon.vertices[fan + 1] - center);
+#endif
             uint64_t signature = 0;
 #if defined(LSV_MASK_BVH)
             if (full) signature = bvh.signature(point, entry->polygon);
             else
 #endif
             for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d)
-                if (visible(maps, d, polygons, center, point, entry->polygon)) signature |= uint64_t(1) << d;
+                if (isVisible(d, point, entry->polygon)) signature |= uint64_t(1) << d;
             if constexpr (firstView != 0) {
                 bool accept = false;
                 for (uint32_t d = 0; d < VisibilityMask::SelectionCount && !accept; ++d)
-                    accept = (selectionFront & (uint64_t(1) << d)) && visible(maps, firstView+d, polygons, center, point, entry->polygon);
+                    accept = (selectionFront & (uint64_t(1) << d)) && isVisible(firstView+d, point, entry->polygon);
                 if (!accept) continue;
             } else if (!(signature & front)) continue;
 #if defined(LSV_MASK_DENSITY)

@@ -41,7 +41,7 @@ static_assert(sizeof(SlangPolygonRange) == 8);
 
 struct alignas(16) SlangPolygonInput {
     float vertices[6][4]; // Relative to the center of this voxel.
-    float normal[4]; // Geometric normal for visibility-mask occlusion.
+    float normal[4]; // Geometric normal.
     uint32_t vertexCount;
     uint32_t padding[3];
 };
@@ -65,8 +65,13 @@ struct alignas(16) SlangVisibleSurface {
     uint32_t sortedIndex;         // Node-local index in stable source triangle order for mask sampling.
     uint32_t padding;
     float fanAreas[4];
+    // One MaskRay preorder entry per surface. Tree order is independent of the CDF.
+    float lower[3];
+    uint32_t subtreeSize;
+    float upper[3];
+    uint32_t polygonIndex;
 };
-static_assert(sizeof(SlangVisibleSurface) == 64);
+static_assert(sizeof(SlangVisibleSurface) == 96);
 
 struct SlangMaskStats {
     uint32_t candidates, acceptedSamples, activeLobes, invalidLobes;

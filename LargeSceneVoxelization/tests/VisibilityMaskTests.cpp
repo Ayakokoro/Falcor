@@ -166,6 +166,7 @@ void testLayers() {
     }
 }
 
+#if defined(LSV_MASK_BVH)
 void testThinLayersAndEdges() {
     for (float slope : {0.0f, 0.2f}) {
         std::vector<Polygon> polygons{quad(0.1f, 0.1f, 0.9f, 0.9f, 0.5f, slope),
@@ -190,6 +191,67 @@ void testThinLayersAndEdges() {
         }
     }
 }
+#else
+void testRayTraversal() {
+    // The same clipped geometry in source order, without subtree skips, is
+    // the reference for the accelerated queries, including axis-parallel rays.
+    const float3 center(2048.5f, 1024.5f, 512.5f);
+    std::vector<Polygon> polygons;
+    for (int i = 0; i < 37; ++i) {
+        const float x = (i * 7 % 13) / 16.f, y = (i * 11 % 13) / 16.f;
+        auto p = quad(x, y, x + .1875f, y + .1875f, (i + 1) / 40.f);
+        for (uint32_t j = 0; j < p.count; ++j) p.vertices[j] += center - float3(.5f);
+        polygons.push_back(p);
+    }
+    std::vector<MaskRay::Node> tree, flat;
+    MaskRay::build(polygons, center, tree);
+    for (uint32_t i = 0; i < polygons.size(); ++i) flat.push_back({{}, 1, {}, i});
+    require(tree.front().size == polygons.size(), "The BVH root must span the cell.");
+    for (uint32_t d = 0; d < VisibilityMask::DirectionCount; ++d) {
+        const MaskRay::Ray ray(VisibilityMask::direction(d));
+        for (uint32_t i = 0; i < polygons.size(); ++i) {
+            const auto& p = polygons[i];
+            const float3 origin = ((p.vertices[0] - center) + (p.vertices[2] - center)) * .5f;
+            require(ray.visible(tree, polygons, center, origin, i) == ray.visible(flat, polygons, center, origin, i),
+                    "BVH traversal skipped an occluder or changed source polygon identity.");
+        }
+    }
+}
+
+void testSubpixelBlocker() {
+    // Viewed along center00 the source and blocker both project between
+    // sample centers of a 64x64 depth map. Every ray in that direction hits.
+    const auto dir = VisibilityMask::direction(center00);
+    const float x = 0.5f + 0.2f * dir.x / dir.z;
+    const float y = 0.5f + 0.2f * dir.y / dir.z;
+    for (float halfWidth : {0.004f, -0.004f}) {
+        // Flip the winding to exercise both sides of the triangle fan.
+        std::vector<Polygon> polys{quad(.498f, .498f, .502f, .502f, .5f),
+                                   quad(x-halfWidth, y-.004f, x+halfWidth, y+.004f, .7f)};
+        if (halfWidth < 0) polys[1].normal.z = -1;
+        // Include unrelated faces so the same query must traverse the BVH.
+        for (uint32_t i = 0; i < 24; ++i) {
+            const float z = .55f + .01f * float(i);
+            polys.push_back(quad(.85f, .85f, .86f, .86f, z));
+        }
+        PolygonRange range;
+        range.init(int3(0));
+        range.count = uint32_t(polys.size());
+        std::vector<uint32_t> pairs(polys.size(), 0x10u);
+        pairs[0] = 0x32u; // Only the source contributes samples to the Z lobe.
+        VisibilityMaskBake::ProjectionMaps maps;
+        VisibilityMaskBake::Stats stats;
+        const auto data = VisibilityMaskBake::bake(oneLobe(), range, polys, pairs, maps, 1234, stats);
+        require(data.validLobes() == 1 && stats.acceptedSamples == VisibilityMask::SampleCount,
+                "A subpixel source with visible front directions was rejected.");
+        for (uint32_t w = 0; w < VisibilityMask::WordCount; ++w) {
+            const auto offset = w * VisibilityMask::DirectionCount;
+            require(data.masks[offset + center00] == 0, "A subpixel blocker leaked light.");
+            require(data.masks[offset + center00 + 1] == UINT32_MAX, "A neighboring clear direction was occluded.");
+        }
+    }
+}
+#endif
 
 void testOppositeShadows() {
     std::vector<Polygon> polygons{quad(0.1f, 0.45f, 0.9f, 0.55f, 0.1f)};
@@ -210,23 +272,25 @@ void testOppositeShadows() {
     require(data.masks == repeated.masks && data.metadata == repeated.metadata, "Repeated bake is not deterministic.");
 }
 
-void testUnsupportedLobe() {
+void testSubpixelSource() {
     VisibilityMaskBake::Stats stats;
     const auto data = bake({quad(0.54321f, 0.51234f, 0.543211f, 0.512341f, 0.5f)}, oneLobe(), stats);
+#if defined(LSV_MASK_BVH)
     require(data.lobeCount() == 1 && data.validLobes() == 0 && stats.invalidLobes == 1,
             "Unresolved subpixel geometry must invalidate the lobe.");
     for (uint32_t mask : data.masks) require(mask == 0, "Invalid lobe has sample bits.");
-#if defined(LSV_MASK_BVH)
     const auto& probe = MaskBVHExperiment::pending;
     require(probe.paired.metadata == data.metadata && probe.paired.masks == data.masks,
             "A paired query cannot add points rejected by the original raster candidate filter.");
-    require(probe.full.validLobes() == 1, "All-geometry sampling lost the subpixel triangle.");
-    for (auto mask : probe.full.masks) require(mask == UINT32_MAX, "An isolated surface occluded itself.");
+    const auto& traced = probe.full;
+#else
+    const auto& traced = data;
 #endif
+    require(traced.validLobes() == 1, "All-geometry sampling lost the subpixel quad.");
+    for (auto mask : traced.masks) require(mask == UINT32_MAX, "An isolated surface occluded itself.");
 }
 
-#if defined(LSV_MASK_BVH)
-void testPairedOccluder() {
+void testCloseOccluder() {
     // A gap smaller than the raster depth bias. The upper plate occludes
     // every front direction. Give it an independent shading group so only
     // points on the lower plate are sampled in the +Z lobe.
@@ -239,23 +303,28 @@ void testPairedOccluder() {
     range.count = 2;
     VisibilityMaskBake::ProjectionMaps maps;
     VisibilityMaskBake::Stats stats;
-    auto raster = VisibilityMaskBake::bake(oneLobe(), range, {lower, upper}, {0x32u, 0x10u},
-                                            maps, 1234, stats);
+    const auto data = VisibilityMaskBake::bake(oneLobe(), range, {lower, upper}, {0x32u, 0x10u},
+                                              maps, 1234, stats);
+#if defined(LSV_MASK_BVH)
     const auto& probe = MaskBVHExperiment::pending;
-    require(raster.validLobes() == 1 && probe.paired.metadata == raster.metadata,
+    require(data.validLobes() == 1 && probe.paired.metadata == data.metadata,
             "Paired metadata changed when front samples became occluded.");
-    require(!probe.full.validLobes(), "Full BVH accepted fully occluded front samples.");
     for (uint32_t d = 0; d < 16; ++d) {
-        require(!probe.full.masks[d], "A fully rejected lobe retained samples.");
         if (VisibilityMask::direction(d).z > 0) {
-            require(raster.masks[d] == UINT32_MAX && probe.paired.masks[d] == 0,
+            require(data.masks[d] == UINT32_MAX && probe.paired.masks[d] == 0,
                     "BVH did not resolve the hidden surface on the same raster-accepted points.");
         } else if (VisibilityMask::direction(d).z < 0) {
             require(probe.paired.masks[d] == UINT32_MAX, "Unoccluded back samples were dropped.");
         }
     }
-}
+    const auto& traced = probe.full;
+#else
+    const auto& traced = data;
+    require(stats.invalidLobes == 1 && !stats.acceptedSamples, "Incorrect rejection statistics for a hidden lobe.");
 #endif
+    require(traced.lobeCount() == 1 && !traced.validLobes(), "Rays missed a blocker closer than the raster bias.");
+    for (auto mask : traced.masks) require(!mask, "A fully rejected lobe retained samples.");
+}
 
 void testAreaMeasure() {
     // Two coplanar patches with areas 0.02 and 0.03. Both are visible from
@@ -499,12 +568,15 @@ int main(int argc, char** argv) {
         testMaterialFiles(argc > 1 ? argv[1] : "visibility-mask-test-output");
         testPackedMaterials(argc > 1 ? argv[1] : "visibility-mask-test-output");
         testLayers();
-        testThinLayersAndEdges();
-        testOppositeShadows();
-        testUnsupportedLobe();
 #if defined(LSV_MASK_BVH)
-        testPairedOccluder();
+        testThinLayersAndEdges();
+#else
+        testRayTraversal();
+        testSubpixelBlocker();
 #endif
+        testOppositeShadows();
+        testSubpixelSource();
+        testCloseOccluder();
         testAreaMeasure();
         testFiles(argc > 1 ? argv[1] : "visibility-mask-test-output");
         std::cout << "Visibility mask tests passed.\n";

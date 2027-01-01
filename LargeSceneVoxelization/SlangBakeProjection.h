@@ -4,6 +4,7 @@
 #include "BakeTiming.h"
 #include "SlangProjection.h"
 #include "VisibleMaterialBake.h"
+#include "MaskRay.h"
 
 #include <algorithm>
 #include <mutex>
@@ -135,6 +136,7 @@ private:
         for (int axis = 0; axis < 3; ++axis)
             node.cellCenter[axis] = center[axis];
         if (visible.mask) {
+            MaskRay::build(polygons, center, mTree);
             mSourceOrder.resize(polygons.size());
             std::iota(mSourceOrder.begin(), mSourceOrder.end(), 0u);
             std::stable_sort(mSourceOrder.begin(), mSourceOrder.end(), [&](uint32_t a, uint32_t b) {
@@ -155,6 +157,13 @@ private:
             surface.metalness = input.specular.b;
             surface.lobePair = accumulateVisibleView(input, normalSums, normalAreas, node.cellCenter[3]);
             if (visible.mask) {
+                const auto& entry = mTree[i];
+                for (int axis = 0; axis < 3; ++axis) {
+                    surface.lower[axis] = entry.lower[axis];
+                    surface.upper[axis] = entry.upper[axis];
+                }
+                surface.subtreeSize = entry.size;
+                surface.polygonIndex = entry.polygon;
                 surface.sortedIndex = mSourceOrder[i];
                 for (uint32_t fan = 1; fan + 1 < polygons[i].count; ++fan)
                     surface.fanAreas[fan - 1] = static_cast<float>(VisibilityMaskBake::triangleArea(polygons[i], fan));
@@ -188,4 +197,5 @@ private:
     std::vector<VisibilityMask::Data> mMaskResults;
     std::vector<SlangMaskStats> mMaskStats;
     std::vector<uint32_t> mSourceOrder;
+    std::vector<MaskRay::Node> mTree;
 };

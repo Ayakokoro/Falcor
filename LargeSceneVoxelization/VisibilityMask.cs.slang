@@ -23,7 +23,6 @@ static const uint sampleCount = LSV_MASK_SAMPLES;
 static const uint dataWords = directionCount * (sampleCount / 32);
 static const uint maskRecordWords = dataWords + 5;
 
-groupshared uint eligible[16384 / 32];
 groupshared uint sourceBits, unfinished;
 groupshared double totalArea[8];
 groupshared DirectionSet frontDirections[8], signatures[groupSize];
@@ -53,40 +52,62 @@ float barycentricRoot(double u)
     return float(double(root) + residual * double(0.5f / root));
 }
 
-float maskEdge(float2 a, float2 b, float2 p)
+// Same ray-space triangle test as MaskRay::Ray. Keep the shared fan edges
+// consistent even for triangles much smaller than a material depth texel.
+float3 shearVertex(float3 v, uint z, float3 shear)
 {
-    return (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x);
+    float3 p = z == 0 ? v.yzx : (z == 1 ? v.zxy : v);
+    return float3(p.xy - shear.xy * p.z, p.z * shear.z);
 }
 
-bool maskVisible(uint nodeIndex, uint dir, float3 relative, uint sourcePolygon)
+bool hitTriangle(float3 a, float3 b, float3 c)
 {
-    VisibleView view = maskView(dir);
-    float2 p = float2(dot(relative, view.u), dot(relative, view.w));
-    int2 pixel = int2(floor((p + 1.0f) * 32.0f));
-    if (any(pixel < 0) || any(pixel >= 64)) return false;
+    precise float u = b.x * c.y - b.y * c.x;
+    precise float v = c.x * a.y - c.y * a.x;
+    precise float w = a.x * b.y - a.y * b.x;
+    if ((u < 0 || v < 0 || w < 0) && (u > 0 || v > 0 || w > 0)) return false;
+    float det = u + v + w;
+    if (det == 0.0f) return false;
+    float t = (u * a.z + v * b.z + w * c.z) / det;
+    return t >= 1e-7f && t <= 2.0f;
+}
 
-    uint address = depthMapOffset(nodeIndex - nodeBase, dir) + uint(pixel.y * 64 + pixel.x);
-    uint2 nearest = depthOwners[address];
-    if (nearest.y == 0xffffffffu || nearest.y == sourcePolygon) return true;
-
-    ProjectionPolygon occluder = polygons[nodes[nodeIndex].offset + nearest.y];
-    float3 normal = occluder.normal.xyz;
-    float nd = dot(normal, view.direction);
-    if (abs(nd) < 1e-6f) return true;
-    float2 texel = -1.0f + (float2(pixel) + 0.5f) / 32.0f;
-    float3 offset = (p.x - texel.x) * view.u + (p.y - texel.y) * view.w;
-    float depth = asfloat(nearest.x) + dot(normal, offset) / nd;
-    if (-dot(relative, view.direction) <= depth + 1e-5f) return true;
-
-    // A polygon owning a texel center may not cover the query itself.
-    float2 a = float2(dot(occluder.vertices[0].xyz, view.u), dot(occluder.vertices[0].xyz, view.w));
-    float2 b = float2(dot(occluder.vertices[1].xyz, view.u), dot(occluder.vertices[1].xyz, view.w));
-    for (uint i = 2; i < occluder.vertexCount; ++i)
+bool maskVisible(uint nodeIndex, uint dir, float3 origin, uint sourcePolygon)
+{
+    VisibleNode node = nodes[nodeIndex];
+    float3 d = maskDirection(dir);
+    float3 inv = float3(d.x == 0 ? 1e18f : 1.0f / d.x,
+                        d.y == 0 ? 1e18f : 1.0f / d.y,
+                        d.z == 0 ? 1e18f : 1.0f / d.z);
+    uint z = abs(d.y) > abs(d.x) ? 1 : 0;
+    if (abs(d.z) > abs(d[z])) z = 2;
+    float3 shear = float3(z == 0 ? d.yz : (z == 1 ? d.zx : d.xy), 1.0f) * inv[z];
+    // A miss skips a whole subtree. On a hit, test its polygon then descend.
+    for (uint i = 0; i < node.count; )
     {
-        float2 c = float2(dot(occluder.vertices[i].xyz, view.u), dot(occluder.vertices[i].xyz, view.w));
-        float3 e = float3(maskEdge(a, b, p), maskEdge(b, c, p), maskEdge(c, a, p));
-        if (!(any(e < -1e-6f) && any(e > 1e-6f))) return false;
-        b = c;
+        VisibleSurface entry = surfaces[node.offset + i];
+        if (entry.subtreeSize > 1)
+        {
+            float3 a = (entry.lower - origin) * inv;
+            float3 b = (entry.upper - origin) * inv;
+            float3 lo = min(a, b), hi = max(a, b);
+            if (max(max(0.0f, lo.x), max(lo.y, lo.z)) > min(min(2.0f, hi.x), min(hi.y, hi.z)))
+            {
+                i += entry.subtreeSize;
+                continue;
+            }
+        }
+        ++i;
+        if (entry.polygonIndex == sourcePolygon) continue;
+        uint index = node.offset + entry.polygonIndex;
+        float3 a = shearVertex(polygons[index].vertices[0].xyz - origin, z, shear);
+        float3 b = shearVertex(polygons[index].vertices[1].xyz - origin, z, shear);
+        for (uint j = 2; j < polygons[index].vertexCount; ++j)
+        {
+            float3 c = shearVertex(polygons[index].vertices[j].xyz - origin, z, shear);
+            if (hitTriangle(a, b, c)) return false;
+            b = c;
+        }
     }
     return true;
 }
@@ -117,17 +138,14 @@ DirectionSet sampleSignature(uint nodeIndex, uint original, uint attempt, uint l
     }
     float root = barycentricRoot(uniformSample(seed, 3 * attempt + 1));
     float v = float(uniformSample(seed, 3 * attempt + 2));
-    // Match the reference's interpolation in absolute grid coordinates before
-    // subtracting the cell center; cancellation affects texels on large grids.
-    float3 center = node.cellCenter.xyz;
-    precise float3 a = polygon.vertices[0].xyz + center;
-    precise float3 b = polygon.vertices[fan].xyz + center;
-    precise float3 c = polygon.vertices[fan + 1].xyz + center;
+    // The uploaded vertices already use the voxel center as their origin.
+    float3 a = polygon.vertices[0].xyz;
+    float3 b = polygon.vertices[fan].xyz;
+    float3 c = polygon.vertices[fan + 1].xyz;
     precise float middle = mad(-root, v, root);
-    precise float3 point = mad(root * v, c, mad(1.0f - root, a, middle * b));
-    float3 relative = point - center;
+    precise float3 relative = mad(root * v, c, mad(1.0f - root, a, middle * b));
 #if defined(LSV_MASK_PAIRED)
-    // Keep exactly the 4x4 eligibility and front-facing rejection rule.
+    // Use the extra 4x4 rays for front-facing sample selection only.
     // A retained point can legitimately have an all-zero fine signature.
     bool keep = false;
     for (uint d = 0; d < selectionCount && !keep; ++d)
@@ -163,7 +181,6 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         sourceBits = bits;
         unfinished = bits;
     }
-    for (uint w = lane; w < (node.count + 31) / 32; w += groupSize) eligible[w] = 0;
     for (uint w = row; w < dataWords; w += attemptsPerBlock) lobeMasks[original][w] = 0;
     if (row == 0)
     {
@@ -177,16 +194,6 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         return;
     }
 
-    uint previous = 0xffffffffu;
-    for (uint p = lane; p < selectionCount * visiblePixels; p += groupSize)
-    {
-        uint owner = depthOwners[depthMapOffset(group.x, selectionOffset) + p].y;
-        if (owner != previous && owner != 0xffffffffu)
-            InterlockedOr(eligible[owner / 32], 1u << (owner % 32));
-        previous = owner;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
     uint lobeBit = 1u << original;
     uint lobeCount = countbits(sourceBits);
     uint compact = countbits(sourceBits & (lobeBit - 1));
@@ -198,7 +205,7 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         float3 normal = asfloat(uint3(materialWords[i + 1], materialWords[i + 2], materialWords[i + 3]));
         DirectionSet front = 0;
         for (uint d = 0; d < selectionCount; ++d)
-            if (dot(normal, maskView(selectionOffset+d).direction) > 1e-5f) front |= directionBit(d);
+            if (dot(normal, maskDirection(selectionOffset+d)) > 1e-5f) front |= directionBit(d);
         frontDirections[original] = front;
 
         double sum = 0.0L;
@@ -207,8 +214,7 @@ void bakeMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         {
             uint p = surfaces[node.offset + j].sortedIndex;
             VisibleSurface surface = surfaces[node.offset + p];
-            if ((eligible[p / 32] & (1u << (p % 32))) != 0 &&
-                ((surface.lobePair & 15u) == original || (surface.lobePair >> 4) == original))
+            if ((surface.lobePair & 15u) == original || (surface.lobePair >> 4) == original)
             {
                 double area = 0.0L;
                 uint fanCount = polygons[node.offset + p].vertexCount - 2;

@@ -113,8 +113,7 @@ inline VisibleMaterialFile::Data bakeVisibleMaterial(
     timer.stop();
 
     if (visibilityMask) {
-        // Finish material fitting before reusing its maps. Every octree level
-        // samples its own clipped polygons; child bit identities cannot merge.
+        // Each level traces its own clipped polygons. Child sample identities cannot merge.
         const uint32_t seed = VisibilityMaskBake::nodeSeed(cellInt, level);
         VisibilityMaskBake::Stats stats;
         *visibilityMask = VisibilityMaskBake::bake(material, range, nodePolys, lobePairs,

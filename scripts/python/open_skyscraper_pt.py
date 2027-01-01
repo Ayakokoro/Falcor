@@ -9,11 +9,11 @@ ROOT = next(p for p in Path(__file__).resolve().parents if (p / SCENE).is_file()
 SPP = 512
 
 
-def pt_graph(bounces):
+def pt_graph(bounces, resolution=1024):
     name = "Direct" if bounces == 0 else f"{bounces} bounces"
     graph = RenderGraph("Skyscraper PT - " + name)
     # Use the same ray buffer and viewport filtering as the voxel renderer.
-    size = dict(outputSize="Fixed", fixedOutputSize=uint2(1024, 1024))
+    size = dict(outputSize="Fixed", fixedOutputSize=uint2(resolution, resolution))
     graph.addPass(createPass("VBufferRT", {
         **size,
         "samplePattern": "Stratified", "sampleCount": SPP, "useDOF": False, "useAlphaTest": True,
@@ -42,14 +42,15 @@ def pt_graph(bounces):
     return graph
 
 
-def open_skyscraper_pt(mogwai, scene_path=ROOT / SCENE):
-    mogwai.resizeFrameBuffer(960, 896)  # 15:14, the GLB perspective camera aspect ratio.
+def open_skyscraper_pt(mogwai, scene_path=ROOT / SCENE, *, square_size=None):
+    width, height = (square_size, square_size) if square_size else (960, 896)
+    mogwai.resizeFrameBuffer(width, height)
     mogwai.loadScene(str(scene_path))
-    graphs = {n: pt_graph(n) for n in (0, 3)}
+    graphs = {n: pt_graph(n, square_size or 1024) for n in (0, 3)}
     for graph in graphs.values():
         mogwai.addGraph(graph)
     mogwai.setActiveGraph(graphs[0])
-    mogwai.scene.camera.aspectRatio = 15.0 / 14.0
+    mogwai.scene.camera.aspectRatio = width / height
     return graphs
 
 

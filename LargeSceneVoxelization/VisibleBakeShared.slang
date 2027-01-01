@@ -22,6 +22,10 @@ struct VisibleSurface
     float metalness;
     uint lobePair, sortedIndex, padding;
     float4 fanAreas;
+    float3 lower;
+    uint subtreeSize;
+    float3 upper;
+    uint polygonIndex;
 };
 
 StructuredBuffer<VisibleNode> nodes;
@@ -50,7 +54,6 @@ static const uint selectionCount = 16;
 static const uint selectionOffset = 0;
 static const uint selectionCount = directionCount;
 #endif
-static const uint projectionCount = selectionOffset + selectionCount;
 
 struct VisibleView
 {
@@ -63,18 +66,8 @@ float3 normalizeOrZero(float3 n)
     return norm > 0.0f ? n / norm : float3(0);
 }
 
-VisibleView makeView(float3 direction, float3 basisNormal)
-{
-    VisibleView result;
-    result.direction = direction;
-    float3 axis = abs(basisNormal.z) < 0.999f ? float3(0, 0, 1) : float3(1, 0, 0);
-    result.u = normalizeOrZero(cross(axis, basisNormal));
-    result.w = normalizeOrZero(cross(basisNormal, result.u));
-    return result;
-}
-
 // Full-sphere octahedral texel centers used by VisibilityMask::direction.
-VisibleView maskView(uint d)
+float3 maskDirection(uint d)
 {
     uint res = maskResolution;
 #if defined(LSV_MASK_PAIRED)
@@ -85,11 +78,10 @@ VisibleView maskView(uint d)
     if (z < 0.0f)
         xy = (1.0f - abs(xy.yx)) * float2(xy.x >= 0.0f ? 1.0f : -1.0f,
                                             xy.y >= 0.0f ? 1.0f : -1.0f);
-    float3 direction = normalizeOrZero(float3(xy, z));
-    return makeView(direction, direction);
+    return normalizeOrZero(float3(xy, z));
 }
 
 uint depthMapOffset(uint node, uint direction)
 {
-    return (node * projectionCount + direction) * visiblePixels;
+    return (node * 8 + direction) * visiblePixels;
 }

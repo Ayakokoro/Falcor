@@ -118,16 +118,6 @@ void rasterMaterial(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     rasterView(group.z, group.y, view, 8 * uint2(group.x % 8, group.x / 8), lane, principal.w > 0.0f);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void rasterMask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
-{
-    VisibleView view = maskView(group.y);
-    // PolygonRange::rasterizeDepth normalizes its basis normal once more.
-    view = makeView(view.direction, normalizeOrZero(view.direction));
-    rasterView(group.z, group.y, view, 8 * uint2(group.x % 8, group.x / 8), lane, true);
-}
-
 static const uint lobeCount = 8;
 static const float pixelArea = visiblePixelSize * visiblePixelSize;
 

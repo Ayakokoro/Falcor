@@ -35,6 +35,9 @@ inline std::filesystem::path directory(const std::filesystem::path& root,
     add(ctx.sampleFrequency);
     add(ctx.mirrorNormalSpread);
     add(ctx.visibilityMasks != nullptr);
+#if !defined(LSV_MASK_BVH)
+    if (ctx.visibilityMasks) add("VBM1-cell-rays-v1");
+#endif
     if (ctx.visibilityMasks && VisibilityMask::SampleCount != 32) add(VisibilityMask::SampleCount);
     if (ctx.visibilityMasks && VisibilityMask::Resolution != 4) add(VisibilityMask::Resolution);
     if (ctx.visibilityMasks && VisibilityMask::SelectionOffset) add(VisibilityMask::SelectionOffset);

@@ -67,7 +67,7 @@ enum class Task : size_t
     VisibleAccumulate,
     VisibleFinalize,
     MaskSetup,
-    MaskRaster,
+    MaskAcceleration,
     MaskSampling,
     Count
 };
@@ -77,7 +77,7 @@ inline constexpr std::array<const char*, size_t(Task::Count)> TaskNames = {
     "texture/material inputs", "ellipsoid fit",
     "primitive projection samples", "visible-area raster",
     "visible material setup", "visible material depth raster", "visible material pixel accumulation",
-    "visible material finalize/pack", "mask setup", "mask depth raster + eligibility",
+    "visible material finalize/pack", "mask setup", "mask acceleration setup",
     "mask CDF/rejection/visibility"
 };
 

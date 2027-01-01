@@ -295,6 +295,7 @@ int main(int argc, char* argv[]) {
                   << "  --in-memory       Bake leaves in memory; multi-level bakes use disk-backed clipping\n"
                   << "  --spec-gloss      Explicitly use SpecGloss input conversion (default: MetalRough)\n";
         std::cout << "  --projected-area-visibility  Also bake total projected areas for ratio visibility (.vpa)\n";
+        std::cout << "  --visibility-bitmask     Bake per-voxel ray visibility into paired .vbm masks (default)\n";
         std::cout << "  --no-visibility-bitmask  Write geometry and 8-lobe visible material without the default .vbm masks\n";
         return 0;
     }
@@ -346,6 +347,11 @@ int main(int argc, char* argv[]) {
     std::cout << "  Samples:     " << sampleFrequency << std::endl;
     std::cout << "  Clip:        " << (useSlangClip ? "slang" : "cpu") << std::endl;
     std::cout << "  Projection:  " << (useSlangProjection ? "slang" : "cpu") << std::endl;
+#if !defined(LSV_MASK_BVH)
+    if (visibilityBitmask)
+        std::cout << "  Bitmask:     voxel-local ray tracing, " << VisibilityMask::SampleCount
+                  << " sample slots x " << VisibilityMask::DirectionCount << " directions\n";
+#endif
     std::cout << "  Octa SPP:    " << OCTA_SAMPLES_PER_TEXEL << std::endl;
     std::cout << "  LOD levels:  " << lodLevels << std::endl;
     if (clipTileSize) std::cout << "  Clip tiles:  " << clipTileSize << " leaf cells per side\n";

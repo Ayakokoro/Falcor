@@ -114,6 +114,30 @@ def check_layered_material(executable, root):
     assert any(0 < w < 0xffffffff for w in struct.unpack_from('<16I', masks))
 
 
+def check_close_layers(executable, root):
+    # All ten triangles fit inside the old 1e-5 depth bias. Adjacent layers
+    # are 2^-21 voxel edges apart, so a ray can still resolve each gap.
+    scene = root / 'close-layers.obj'
+    lines = ['vn 0 0 1']
+    for i in range(10):
+        z = 512 + i / 2048
+        lines.extend([f'v 128 128 {z}', f'v 896 128 {z}', f'v 128 896 {z}'])
+        start = 3 * i + 1
+        lines.append(f'f {start}//1 {start+1}//1 {start+2}//1')
+    scene.write_text('\n'.join(lines) + '\n', encoding='ascii')
+    bake_pair(executable, scene, root, ['--grid-layout', '0', '0', '0', '1024', '1', '1', '1',
+                                      '-s', '64', '-l', '0', '--visibility-bitmask', '--timings'])
+    compare_extensions(root, 0, True)
+    material, masks = extension(root / 'slang.bin', 0)
+    assert len(material) == 1 and sorted(material[0].lobes) == [2, 3]
+    # Compact slot 0 (+Z) can sample only the top layer, slot 1 (-Z) only
+    # the bottom. The inward rays on each layer must hit its neighbor.
+    *directions, metadata = struct.unpack('<17I', masks)
+    assert metadata == 0x030c
+    assert all(directions[d] == 0x0000ffff for d in (5, 6, 9, 10)), directions
+    assert all(directions[d] == 0xffff0000 for d in (0, 3, 12, 15)), directions
+
+
 def check_oversized_node(executable, root):
     # Put 16,385 overlapping faces in one voxel, and a single face in a second
     # voxel. Both the CPU fallback and a real GPU dispatch must run in this bake.
@@ -163,6 +187,7 @@ def main():
             summary = ', '.join(f'{name}={value:.8g}' for name, value in errors.items())
             print(f'{scene.name} {pipeline} LOD{lods}: {leaves} leaves, max leaf error {summary}')
         check_layered_material(executable, root)
+        check_close_layers(executable, root)
         check_oversized_node(executable, root)
 
 
