@@ -285,7 +285,7 @@ void computeNDF(uint3 tid)
             float3 sampleNormal = tri.lerpNormal(leafCoord);
 
             // Sample roughness from texture
-            float4 spec = sampleTexture(mat.texSpecular, uv, mat.specular);
+            float4 spec = mat.applyMetalRoughFactors(sampleTexture(mat.texSpecular, uv, mat.getSpecularDefault()));
             float rough = max(spec.g, 0.01f);
             float alpha2 = rough * rough;
 
@@ -419,7 +419,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 
             // Sample material textures at interpolated UV
             float3 baseColor = sampleTexture(mat.texBaseColor, uv, mat.baseColor).rgb;
-            float4 spec = sampleTexture(mat.texSpecular, uv, mat.specular);
+            float4 spec = mat.applyMetalRoughFactors(sampleTexture(mat.texSpecular, uv, mat.getSpecularDefault()));
 
             float3 lobeDiffuse = lerp(baseColor, float3(0), spec.b);
             float3 lobeSpecular = lerp(float3(F0), baseColor, spec.b);

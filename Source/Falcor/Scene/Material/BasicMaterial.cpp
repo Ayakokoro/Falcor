@@ -375,7 +375,7 @@ namespace Falcor
             if (texInfo.isConstant(channelMask))
             {
                 clearTexture(Material::TextureSlot::Specular);
-                setSpecularParams(texInfo.value);
+                setSpecularParams(mData.applyMetalRoughFactors(texInfo.value));
                 stats.texturesRemoved[(size_t)slot]++;
             }
             break;

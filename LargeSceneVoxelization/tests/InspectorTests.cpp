@@ -105,7 +105,7 @@ struct Fixture {
     InstancedScene scene;
     NodeData node;
     GridData grid{};
-    std::vector<Texture2D> empty, normalMaps;
+    std::vector<Texture2D> empty, specularMaps, metallicMaps, normalMaps;
 
     Fixture() {
         grid.gridMin = float3(0);
@@ -137,7 +137,7 @@ struct Fixture {
     }
 
     AnalysisResult analyze(bool mirrorSpread = false) const {
-        const TextureSet textures{empty, empty, empty, normalMaps};
+        const TextureSet textures{empty, specularMaps, metallicMaps, normalMaps};
         const AnalysisContext context{scene, grid, 0, textures};
         AnalysisOptions options;
         options.mirrorNormalSpread = mirrorSpread;
@@ -188,6 +188,50 @@ void testReferenceNormalMap() {
                 "Reference ignored or transformed the point normal map differently from the baker.");
 }
 
+void testMetalRoughFactors() {
+    Fixture fixture;
+    fixture.triangle(float3(.1f, .1f, .3f), float3(0, 0, 1));
+    auto& triangle = fixture.scene.meshes[0];
+    auto& polygon = fixture.node.polygons[0];
+    polygon.vertices[1].x = triangle.positions[1].x = .85f;
+    polygon.vertices[2].y = triangle.positions[2].y = .85f;
+    Fixture uniform = fixture;
+    auto& material = fixture.scene.materials[0];
+    material.gltfMetalRough = true;
+    material.specular = float4(0, .5f, .25f, 1);
+    const auto check = [&](float roughness, float metallic) {
+        uniform.scene.materials[0].specular = float4(0, roughness, metallic, 1);
+        const auto a = fixture.analyze(), b = uniform.analyze();
+        require(a.visibleMaterial.sourceLobes() != 0, "Empty metal-rough fixture.");
+        require(std::memcmp(&a.visibleMaterial, &b.visibleMaterial, sizeof(a.visibleMaterial)) == 0,
+                "Area-filtered metal-rough material differs from its uniform equivalent.");
+        for (size_t i = 0; i < a.splittingError.values.size(); ++i)
+            require(std::abs(a.splittingError.values[i].x - b.splittingError.values[i].x) < 2e-6f,
+                    "Point-sampled metal-rough material differs from its uniform equivalent.");
+    };
+    check(.5f, .25f);
+    fixture.specularMaps.resize(1); // Unloaded slots fall back to the uniform factors.
+    fixture.metallicMaps.resize(1);
+    check(.5f, .25f);
+    Texture2D packed;
+    packed.width = packed.height = packed.levels = 1;
+    packed.mipLevels = {{.125f, .75f, 1.f, 1.f}};
+    fixture.specularMaps[0] = packed;
+    check(.375f, .25f);
+    material.specular.b = 0.f; // Avenue asphalt has a white metallic channel.
+    check(.375f, 0.f);
+    material.specular.b = .25f;
+    fixture.metallicMaps[0] = packed; // Separate metal uses R in place of packed B.
+    check(.375f, .03125f);
+    fixture.specularMaps.clear();
+    check(.5f, .03125f);
+    material.gltfMetalRough = false;
+    fixture.specularMaps.push_back(packed);
+    check(.75f, .125f);
+    fixture.metallicMaps.clear();
+    check(.75f, 1.f);
+}
+
 void testMirrorNormalSpread() {
     Fixture fixture;
     fixture.scene.materials[0].specular.g = 0;
@@ -224,6 +268,7 @@ int main() {
         testSurfaceModes();
         testReferenceDenominator();
         testReferenceNormalMap();
+        testMetalRoughFactors();
         testMirrorNormalSpread();
         std::cout << "Inspector tests passed.\n";
         return 0;

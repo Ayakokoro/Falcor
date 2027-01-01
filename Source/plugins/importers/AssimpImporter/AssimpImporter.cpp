@@ -980,6 +980,12 @@ ref<Material> createMaterial(
         }
 
         float4 specularParams = pMaterial->getSpecularParams();
+        if (shadingModel == ShadingModel::MetalRough)
+        {
+            // glTF defaults both factors to one. Texture loading may still be pending here.
+            specularParams.g = specularParams.b = 1.f;
+            pMaterial->setUseMetalRoughFactors(true);
+        }
 
         float metallic;
         if (pAiMaterial->Get(AI_MATKEY_METALLIC_FACTOR, metallic) == AI_SUCCESS)

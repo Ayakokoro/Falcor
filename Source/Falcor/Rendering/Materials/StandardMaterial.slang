@@ -72,7 +72,7 @@ struct StandardMaterial : MaterialBase, IMaterial
 
         // Sample the specular texture.
         // Depending on the shading model this encodes the material parameters differently.
-        const float4 spec = ms.sampleTexture(data.texSpecular, s, sd.uv, data.specular, lod);
+        const float4 spec = data.applyMetalRoughFactors(ms.sampleTexture(data.texSpecular, s, sd.uv, data.getSpecularDefault(), lod));
 
 #if MATERIAL_SYSTEM_HAS_SPEC_GLOSS_MATERIALS
         if (data.getShadingModel() == ShadingModel::MetalRough)
@@ -166,15 +166,22 @@ struct StandardMaterial : MaterialBase, IMaterial
 
         // Sample the specular texture.
         // Depending on the shading model this encodes the material parameters differently.
-        const float4 _spec = no_diff ms.sampleTexture(data.texSpecular, s, sd.uv, data.specular, lod);
+        const float4 _spec = no_diff ms.sampleTexture(data.texSpecular, s, sd.uv, data.getSpecularDefault(), lod);
 
 #if MATERIAL_SYSTEM_HAS_SPEC_GLOSS_MATERIALS
         if (data.getShadingModel() == ShadingModel::MetalRough)
 #endif
         {
             // G - Roughness; B - Metallic
-            float roughness = gradIO.getFloat(_spec.g, StandardMaterialParamLayout.roughness);
-            float metallic = gradIO.getFloat(_spec.b, StandardMaterialParamLayout.metallic);
+            // Differentiate the uniform factors, keeping the texture sample fixed.
+            bool useFactors = no_diff data.getUseMetalRoughFactors();
+            float roughness = gradIO.getFloat(useFactors ? float(data.specular.g) : _spec.g, StandardMaterialParamLayout.roughness);
+            float metallic = gradIO.getFloat(useFactors ? float(data.specular.b) : _spec.b, StandardMaterialParamLayout.metallic);
+            if (useFactors)
+            {
+                roughness *= _spec.g;
+                metallic *= _spec.b;
+            }
             d.diffuse = lerp(baseColor, float3(0), metallic);
             d.specular = lerp(float3(F0), baseColor, metallic);
             d.roughness = roughness;

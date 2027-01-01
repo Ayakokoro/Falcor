@@ -149,6 +149,16 @@ namespace Falcor
         }
     }
 
+    void StandardMaterial::setUseMetalRoughFactors(bool enabled)
+    {
+        FALCOR_CHECK(!enabled || getShadingModel() == ShadingModel::MetalRough, "Expected a metallic-roughness material.");
+        if (mData.getUseMetalRoughFactors() != enabled)
+        {
+            mData.setUseMetalRoughFactors(enabled);
+            markUpdates(UpdateFlags::DataChanged);
+        }
+    }
+
     void StandardMaterial::setRoughness(float roughness)
     {
         if (getShadingModel() != ShadingModel::MetalRough)

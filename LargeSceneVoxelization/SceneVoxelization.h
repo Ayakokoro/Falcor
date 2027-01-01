@@ -374,8 +374,9 @@ private:
 
     void loadTextures(const std::vector<MaterialData>& materials) {
         mBaseColorTextures.resize(materials.size());
-        mSpecularTextures.resize(materials.size());
-        mMetallicTextures.resize(materials.size());
+        // A missing or failed map must leave an empty slot on scene reload.
+        mSpecularTextures.assign(materials.size(), Texture2D{});
+        mMetallicTextures.assign(materials.size(), Texture2D{});
         mNormalMapTextures.resize(materials.size());
         for (size_t i = 0; i < materials.size(); i++) {
             if (!materials[i].texBaseColor.empty())

@@ -61,6 +61,7 @@ inline std::filesystem::path directory(const std::filesystem::path& root,
         add(material.baseColor);
         add(material.specular);
         add(material.isSpecGloss);
+        add(material.gltfMetalRough);
     }
     for (const auto* maps : {&ctx.baseColorTextures, &ctx.specularTextures, &ctx.metallicTextures, &ctx.normalMapTextures}) {
         add(maps->size());

@@ -43,7 +43,7 @@ namespace Falcor
         /** Specfies the current cache file version.
             This needs to be incremented every time the file format changes!
         */
-        const uint32_t kVersion = 25;
+        const uint32_t kVersion = 26; // Reimport glTF metallic-roughness factors, including folded constant textures.
 
         /** Scene cache directory (subdirectory in the application data directory).
         */

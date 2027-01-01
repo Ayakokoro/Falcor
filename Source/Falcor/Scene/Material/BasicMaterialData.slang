@@ -85,7 +85,30 @@ struct BasicMaterialData
     static constexpr uint kMinSamplerIDOffset = kEntryPointVolumePropertiesOffset + kEntryPointVolumePropertiesBits;
     static constexpr uint kMaxSamplerIDOffset = kMinSamplerIDOffset + MaterialHeader::kSamplerIDBits;
 
-    static constexpr uint kTotalFlagsBits = kMaxSamplerIDOffset + MaterialHeader::kSamplerIDBits;
+    static constexpr uint kMetalRoughFactorsOffset = kMaxSamplerIDOffset + MaterialHeader::kSamplerIDBits;
+    static constexpr uint kTotalFlagsBits = kMetalRoughFactorsOffset + 1;
+
+    // glTF uses the uniform G/B values as multipliers, even when a texture is bound.
+    SETTER_DECL void setUseMetalRoughFactors(bool enabled) { flags = PACK_BITS(1, kMetalRoughFactorsOffset, flags, enabled ? 1 : 0); }
+    bool getUseMetalRoughFactors() CONST_FUNCTION { return IS_BIT_SET(flags, kMetalRoughFactorsOffset); }
+
+    // Missing and optimized-away textures must contribute the multiplicative identity.
+    float4 getSpecularDefault() CONST_FUNCTION
+    {
+        float4 value = (float4)specular;
+        if (getUseMetalRoughFactors()) value.g = value.b = 1.f;
+        return value;
+    }
+
+    float4 applyMetalRoughFactors(float4 value) CONST_FUNCTION
+    {
+        if (getUseMetalRoughFactors())
+        {
+            value.g *= (float)specular[1];
+            value.b *= (float)specular[2];
+        }
+        return value;
+    }
 
     /** Set shading model. This is only used for the standard material.
     */

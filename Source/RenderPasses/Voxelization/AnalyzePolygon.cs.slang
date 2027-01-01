@@ -121,7 +121,7 @@ void sampleTexture(Polygon polygon, int3 cellInt, float nodeScale, int offset, i
     BasicMaterialData data = ms.getBasicMaterialData(triRef.materialID);
 
     float3 baseColor = sampleTextureArea(data.texBaseColor, center, area, data.baseColor).rgb;
-    float4 spec = sampleTextureArea(data.texSpecular, center, area, data.specular);
+    float4 spec = data.applyMetalRoughFactors(sampleTextureArea(data.texSpecular, center, area, data.getSpecularDefault()));
     float3 normal;
 
 #if LERP_NORMAL

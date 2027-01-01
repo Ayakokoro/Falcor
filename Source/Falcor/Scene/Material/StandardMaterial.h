@@ -88,6 +88,9 @@ namespace Falcor
         */
         ShadingModel getShadingModel() const { return mData.getShadingModel(); }
 
+        /** Multiply the metallic-roughness texture by the material factors (glTF convention). */
+        void setUseMetalRoughFactors(bool enabled);
+
         /** Set the roughness.
             Only available for metallic/roughness shading model.
         */

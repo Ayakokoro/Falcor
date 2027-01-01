@@ -112,6 +112,31 @@ float4 sampleTextureLod0(const std::vector<Texture2D>& textures, uint32_t materi
     return textures[materialId].sample(0, uv);
 }
 
+// Shared by area-filtered baking and point-sampled reference evaluation.
+// Missing textures leave the uniform channels intact. A separate metallic
+// map supplies R instead of the packed B, with the same material factor.
+template<typename Sample>
+float4 sampleMetalRough(const MaterialData& material, const TextureSet& textures,
+                        uint32_t id, Sample sample)
+{
+    const auto loaded = [id](const std::vector<Texture2D>& maps) {
+        return id < maps.size() && maps[id].width > 0 && maps[id].levels > 0;
+    };
+    float4 result = material.specular;
+    const bool packed = loaded(textures.specular);
+    const bool separate = loaded(textures.metallic);
+    if (packed)
+        result = sample(textures.specular[id]);
+    if (separate)
+        result.b = sample(textures.metallic[id]).r;
+    if (material.gltfMetalRough)
+    {
+        if (packed) result.g *= material.specular.g;
+        if (packed || separate) result.b *= material.specular.b;
+    }
+    return result;
+}
+
 struct PreparedPolygon
 {
     const Polygon* polygon = nullptr;
@@ -259,26 +284,11 @@ VisibleABSDFInput makeVisibleInput(const PreparedPolygon& prepared,
     }
     else
     {
-        if (materialId < context.textures.specular.size() &&
-            context.textures.specular[materialId].width > 0)
-        {
-            const float4 sampled = sampleTextureArea(
-                context.textures.specular[materialId], uvInfo.center, uvInfo.area,
-                float4(0.0f, roughness, metallic, 1.0f));
-            roughness = sampled.y;
-            if (materialId >= context.textures.metallic.size() ||
-                context.textures.metallic[materialId].width == 0)
-                metallic = sampled.z;
-        }
-
-        if (materialId < context.textures.metallic.size() &&
-            context.textures.metallic[materialId].width > 0)
-        {
-            const float4 sampled = sampleTextureArea(
-                context.textures.metallic[materialId], uvInfo.center, uvInfo.area,
-                float4(metallic, 0.0f, 0.0f, 1.0f));
-            metallic = sampled.x;
-        }
+        const float4 sampled = sampleMetalRough(material, context.textures, materialId, [&](const Texture2D& map) {
+            return sampleTextureArea(map, uvInfo.center, uvInfo.area, float4(1.f));
+        });
+        roughness = sampled.g;
+        metallic = sampled.b;
     }
 
     if (materialId < context.textures.baseColor.size() &&
@@ -333,31 +343,19 @@ PointMaterial samplePointMaterial(const PreparedPolygon& prepared,
 {
     const MaterialData& material = context.scene.materials[prepared.materialId];
     PointMaterial result;
-    result.baseColor = material.baseColor;
-    result.specular = material.specular;
-
     const float4 base = sampleTextureLod0(
         context.textures.baseColor, prepared.materialId, uv,
         float4(material.baseColor, 1.0f));
-    const float4 spec = sampleTextureLod0(
-        context.textures.specular, prepared.materialId, uv, material.specular);
     result.baseColor = float3(base);
-    result.specular = spec;
-
-    // The GPU debug shader samples the BasicMaterialData specular handle at
-    // LOD 0.  The CPU loader additionally supports a separate metallic map;
-    // applying it here preserves the CPU voxelizer's material convention when
-    // such a map exists.
-    if (!material.isSpecGloss && prepared.materialId < context.textures.metallic.size() &&
-        context.textures.metallic[prepared.materialId].width > 0)
+    if (!material.isSpecGloss)
     {
-        const float4 metallic = sampleTextureLod0(
-            context.textures.metallic, prepared.materialId, uv,
-            float4(result.specular.b, 0, 0, 1));
-        result.specular.b = metallic.x;
+        result.specular = sampleMetalRough(material, context.textures, prepared.materialId,
+            [&](const Texture2D& map) { return map.sample(0, uv); });
     }
-    else if (material.isSpecGloss)
+    else
     {
+        result.specular = sampleTextureLod0(
+            context.textures.specular, prepared.materialId, uv, material.specular);
         const float specularLuminance =
             result.specular.x * 0.2126f + result.specular.y * 0.7152f + result.specular.z * 0.0722f;
         result.specular = float4(
@@ -1284,8 +1282,8 @@ bool loadSceneResources(const std::filesystem::path& scenePath,
     }
 
     baseColorTextures.resize(scene.materials.size());
-    specularTextures.resize(scene.materials.size());
-    metallicTextures.resize(scene.materials.size());
+    specularTextures.assign(scene.materials.size(), Texture2D{});
+    metallicTextures.assign(scene.materials.size(), Texture2D{});
     normalMapTextures.resize(scene.materials.size());
 
     for (size_t i = 0; i < scene.materials.size(); ++i)

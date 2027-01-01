@@ -227,6 +227,7 @@ Properties RayMarchingPass::getProperties() const
     props["stochasticTraversal"] = mStochasticTraversal;
     props["stochasticTraversalReference"] = mStochasticTraversalReference;
     props["maxTransmission"] = mMaxTransmission;
+    props["coverageBlend"] = mCoverageBlend;
     props["internalVisibilityMode"] = mInternalVisibilityMode;
     props["waterD"] = mWaterD;
     props["waterDistance"] = mWaterDistance;
@@ -250,6 +251,8 @@ void RayMarchingPass::setProperties(const Properties& props)
     const bool reference = props.get("stochasticTraversalReference", mStochasticTraversalReference);
     const uint32_t maxTransmission = props.get("maxTransmission", mMaxTransmission);
     FALCOR_CHECK(maxTransmission <= 1024u, "maxTransmission must be in [0, 1024].");
+    const float coverageBlend = props.get("coverageBlend", mCoverageBlend);
+    FALCOR_CHECK(std::isfinite(coverageBlend) && coverageBlend >= 0.f && coverageBlend <= 1.f, "coverageBlend must be in [0, 1].");
     const bool waterD = props.get("waterD", mWaterD);
     const bool terrainHeightBlend = props.get("terrainHeightBlend", mTerrainHeightBlend);
     const float terrainBlendOffset = props.get("terrainBlendOffset", mTerrainBlendOffset);
@@ -278,6 +281,8 @@ void RayMarchingPass::setProperties(const Properties& props)
     mTerrainBlendOffset = terrainBlendOffset;
     mOptionsChanged |= visibility != mInternalVisibilityMode;
     mInternalVisibilityMode = visibility;
+    mOptionsChanged |= coverageBlend != mCoverageBlend;
+    mCoverageBlend = coverageBlend;
     mOptionsChanged |= stochastic != mStochasticTraversal || reference != mStochasticTraversalReference ||
                        maxTransmission != mMaxTransmission;
     mStochasticTraversal = stochastic;

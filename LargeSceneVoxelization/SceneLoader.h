@@ -10,6 +10,7 @@
 #include <iostream>
 #include <assimp/scene.h>
 #include <assimp/Importer.hpp>
+#include <assimp/GltfMaterial.h>
 #include <assimp/postprocess.h>
 
 struct MeshData {
@@ -33,6 +34,7 @@ struct MaterialData {
     std::string texMetallic;     // path to separate metallic texture (FBX Blender PBR)
     std::string texNormalMap;
     bool isSpecGloss = false;    // Explicitly selected SpecGloss input; converted to metal-rough for ABSDF
+    bool gltfMetalRough = false; // In glTF, specular.g/b scale the roughness/metallic texture channels.
 };
 
 enum class MaterialImportMode {
@@ -406,13 +408,13 @@ private:
                 if (aimat->Get(AI_MATKEY_BASE_COLOR, color) == AI_SUCCESS)
                     mat.baseColor = float3(color.r, color.g, color.b);
 
-                float metallic = 0.0f;
-                if (aimat->Get(AI_MATKEY_METALLIC_FACTOR, metallic) == AI_SUCCESS)
-                    mat.specular.b = metallic;
-
-                float roughness = 0.0f;
-                if (aimat->Get(AI_MATKEY_ROUGHNESS_FACTOR, roughness) == AI_SUCCESS)
-                    mat.specular.g = roughness;
+                if (!mUseSpecGlossMaterials) {
+                    mat.gltfMetalRough = true;
+                    // Both glTF defaults are one, even when Assimp omits a key.
+                    float factor = 1.f;
+                    mat.specular.g = aimat->Get(AI_MATKEY_ROUGHNESS_FACTOR, factor) == AI_SUCCESS ? factor : 1.f;
+                    mat.specular.b = aimat->Get(AI_MATKEY_METALLIC_FACTOR, factor) == AI_SUCCESS ? factor : 1.f;
+                }
             }
 
             if (mUseSpecGlossMaterials) {
@@ -449,6 +451,15 @@ private:
                 return mSceneDir + "/" + s;
             };
 
+            // Assimp exposes the packed glTF map under multiple slots. Prefer
+            // the canonical slot and never infer a second red-channel map
+            // from the same texture's filename.
+            if (mat.gltfMetalRough) {
+                aiString packed;
+                if (aimat->GetTexture(AI_MATKEY_GLTF_PBRMETALLICROUGHNESS_METALLICROUGHNESS_TEXTURE, &packed) == AI_SUCCESS)
+                    mat.texSpecular = resolvePath(packed);
+            }
+
             // Enumerate texture slots. For the Default path, keep the exact
             // mappings used by AssimpImporter::kTextureMappings[Default].
             // GLTF/OBJ retain the broader legacy handling below.
@@ -460,6 +471,10 @@ private:
                     if (aimat->GetTexture((aiTextureType)texType, slot, &texPath) != AI_SUCCESS)
                         continue;
                     std::string rawPath(texPath.C_Str());
+                    const bool specularSlot = mat.gltfMetalRough
+                        ? (texType == aiTextureType_METALNESS || texType == aiTextureType_DIFFUSE_ROUGHNESS)
+                        : (texType == aiTextureType_SPECULAR || (!useGpuDefaultTextureMapping &&
+                           (texType == aiTextureType_SHININESS || texType == aiTextureType_METALNESS)));
 
                     if (texType == aiTextureType_DIFFUSE ||
                         (!useGpuDefaultTextureMapping && texType == aiTextureType_BASE_COLOR)) {
@@ -470,12 +485,10 @@ private:
                                 (texType == aiTextureType_HEIGHT || texType == aiTextureType_DISPLACEMENT))) {
                         if (mat.texNormalMap.empty())
                             mat.texNormalMap = resolvePath(texPath);
-                    } else if (texType == aiTextureType_SPECULAR ||
-                               (!useGpuDefaultTextureMapping &&
-                                (texType == aiTextureType_SHININESS || texType == aiTextureType_METALNESS))) {
+                    } else if (specularSlot) {
                         if (mat.texSpecular.empty())
                             mat.texSpecular = resolvePath(texPath);
-                    } else if (!useGpuDefaultTextureMapping && texType == aiTextureType_UNKNOWN) {
+                    } else if (!useGpuDefaultTextureMapping && !mat.gltfMetalRough && texType == aiTextureType_UNKNOWN) {
                         // Heuristic: match by filename keywords.
                         // For embedded textures (*N), use the original filename from aiScene.
                         std::string matchName = rawPath;
